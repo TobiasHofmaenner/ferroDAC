@@ -233,6 +233,7 @@ def test_the_apps_sync_and_manual_pull_read_a_pulled_project_json(
     w._on_project_synced(PID, ["project.json"])
     assert hp.name == "Renamed by A"
 
+    from ferrodac.core.projectgit import SyncResult
     from ferrodac.ui import history_view
     made = {}
 
@@ -248,34 +249,37 @@ def test_the_apps_sync_and_manual_pull_read_a_pulled_project_json(
     w._switch_project(PID)
     w._open_history()
     _pull_meta(hp, name="Pulled by hand")
-    made["on_pulled"]()
+    made["on_pulled"](SyncResult(True, "Merged.", pulled=["project.json"]))
     assert hp.name == "Pulled by hand"
 
 
 @pytest.mark.ui
-def test_the_history_dialogs_pull_calls_on_pulled_once_it_succeeded(
-        qapp, tmp_path, git_isolated):
+def test_the_history_dialogs_pull_hands_on_what_it_has_done(qapp, tmp_path, git_isolated):
+    """Also when it fails: what it had put into the folder by then no later one names again. A
+    push does nothing in the folder."""
     import types
 
-    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.core.projectgit import ProjectRepo, SyncResult
     from ferrodac.ui.history_view import HistoryDialog
     (tmp_path / "p").mkdir()
-    calls, outcome = [], {"ok": True}
+    took, results = [], [SyncResult(True, "Merged.", pulled=["a"]),
+                         SyncResult(False, "Not pulled: the disk is full", pulled=["b"])]
+    wanted = list(results)
 
     def run(path, fn, *, title, why="", on_done=None, on_error=None):
         on_done(fn(types.SimpleNamespace(
             last_error=None, remote_url=lambda: "",
-            pull=lambda cred, **kw: (outcome["ok"], "x"),
+            pull=lambda cred, **kw: results.pop(0),
             push=lambda cred: (True, "Pushed."))))
     dlg = HistoryDialog(ProjectRepo(str(tmp_path / "p")), "P", None,
                         git_ops=types.SimpleNamespace(run=run),
-                        on_pulled=lambda: calls.append("pulled"))
+                        on_pulled=lambda res: took.append(res) or [])
     try:
         dlg._push()
         dlg._pull()
-        outcome["ok"] = False
         dlg._pull()
-        assert calls == ["pulled"]
+        assert took == wanted
+        assert "the disk is full" in dlg._result.text()
     finally:
         dlg.deleteLater()
 

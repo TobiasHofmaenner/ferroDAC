@@ -118,7 +118,8 @@ def test_every_file_the_app_leaves_in_a_project_has_a_row(qapp, control_surface,
     git = ProjectRepo(p.path)
     git.init()
     git.ensure_ignore()
-    found = sorted(git._names("ls-files", "-co", "--exclude-standard", "-z"))
+    found = sorted(filter(None, git._git("ls-files", "-co", "--exclude-standard",
+                                         "-z").stdout.split("\0")))
     assert {"project.json", "sources.json", "source_names.json", "source_colors.json",
             "procedures/instances.json", ".gitignore", "README.md"} <= set(found)
     assert any(f.startswith("layouts/") for f in found) and len(found) > 14, found
