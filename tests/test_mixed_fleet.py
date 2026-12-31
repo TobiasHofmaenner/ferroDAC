@@ -16,7 +16,8 @@ need the released sources, so they run only when asked for: ``-m fleet`` or
 ``FERRODAC_FLEET=1`` (``tests/conftest.py``). CI runs them in their own job, with
 the release tags fetched. ``FERRODAC_FLEET_CURRENT=<tree>`` runs another build as
 the new bench: with the 1.4.2 tree there, every test of the arrangement fails, and with
-the 1.4.6 tree every one of the merged records and of git's merge.
+the 1.4.6 tree every one of the merged records and of git's merge, but the one that nobody
+merges for ever: that was so before, and has to stay so.
 """
 
 from __future__ import annotations

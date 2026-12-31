@@ -730,7 +730,7 @@ def test_only_what_differs_is_read_and_a_large_file_never(h, start, monkeypatch)
     assert names == {"docs/1.md", MAIN, "project.json"} and len(plan.copies) == 4
 
 
-def test_what_a_merge_costs(h, start, capsys):
+def test_what_a_merge_costs(h, start, record_property):
     """The number of processes counts on Windows, where one takes 30 ms. With 100 commits on
     each side it is the same as with one."""
     many = {f"layouts/{x}.json": layout(ONE, TWO) for x in "abcdef"}
@@ -743,6 +743,6 @@ def test_what_a_merge_costs(h, start, capsys):
         t = time.perf_counter()
         GitMerge(git, (), ("T", "t@x")).plan(a, b)
         took = time.perf_counter() - t
-    with capsys.disabled():
-        print(f"\n[a merge of 100 and 100 commits: {took:.2f} s, {git.calls} git processes]")
+    record_property("measured", f"a merge of 100 and 100 commits, computed: {took:.2f} s, "
+                                f"{git.calls} git processes")
     assert git.calls <= 14

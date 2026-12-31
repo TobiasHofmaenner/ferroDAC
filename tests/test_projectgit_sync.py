@@ -5,6 +5,7 @@ both sides have changed: core/gitmerge.py, and here what the user sees of it."""
 import json
 import os
 import subprocess
+import time
 
 import pytest
 
@@ -434,3 +435,41 @@ def test_a_first_sync_that_fails_midway_changes_nothing(tmp_path, git_isolated, 
     [(_rel, copy, _whose)] = res.copies
     assert res.ok and (b / copy).read_text() == "bench\n"
     assert (b / "notes.md").read_text() == "team\n"
+
+
+def test_what_a_sync_costs(tmp_path, git_isolated, monkeypatch, record_property):
+    """How many git processes, and how long: a process takes 2 ms on Linux and 20 to 50 on
+    Windows, where every bench syncs every two minutes. The time is only printed (at the end of
+    the test run), as it says more about the machine."""
+    started, real = [], subprocess.Popen.__init__
+
+    def popen(self, args, *more, **kw):
+        started.append(args)
+        real(self, args, *more, **kw)
+
+    def sync(repo, what, at_most):
+        del started[:]
+        t = time.perf_counter()
+        res = repo.sync()
+        took = time.perf_counter() - t
+        assert res.ok, res.message
+        record_property("measured", f"a sync {what}: {took:.2f} s, {len(started)} git processes")
+        assert len(started) <= at_most, started
+        return res
+    bare = _bare(tmp_path)
+    notes = {f"docs/{i}.md": f"{i}\n" * 20 for i in range(50)}
+    a, ra = _repo(tmp_path, "A", bare, {"project.json": "{}\n", "docs/both.md": "1\n2\n3\n4\n5\n",
+                                        **notes})
+    assert ra.sync().ok
+    b, rb = _clone(tmp_path, "B", bare)
+    assert rb.sync().ok
+    monkeypatch.setattr(subprocess.Popen, "__init__", popen)
+    sync(rb, "with nothing to do", 14)
+    _write(a, "docs/1.md", "new\n")
+    sync(ra, "that publishes a file", 28)
+    assert sync(rb, "that brings a file", 28).pulled == ["docs/1.md"]
+    _write(a, "docs/both.md", "A\n2\n3\n4\n5\n")
+    assert ra.sync().ok
+    _write(b, "docs/both.md", "1\n2\n3\n4\nB\n")
+    sync(rb, "after which a file has the changes of both sides", 48)
+    assert (b / "docs" / "both.md").read_text(encoding="utf-8") == "A\n2\n3\n4\nB\n"
