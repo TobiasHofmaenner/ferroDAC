@@ -164,13 +164,17 @@ def common(lines: Lines, key: Callable[[Any], Hashable]) -> "tuple[list, list] |
             if x[0] == y[0]:
                 upto[i + 1][j + 1] = upto[i][j] + 1
                 if not lines.limited or x[3] and y[3]:
-                    ends.append((-upto[i][j], min(x[2], y[2]), i, j))
+                    ends.append((-upto[i][j], *sorted((x[2], y[2])), i, j))
             else:
                 upto[i + 1][j + 1] = max(upto[i][j + 1], upto[i + 1][j])
     if not ends:
         return None
-    _length, _at, i, j = min(ends)      # of two equally long ones the older state: the other
-    return a[i][1], b[j][1]             # one was made after it
+    best = min(ends)[:3]                # of two equally long ones the older state: the other
+    same = [(i, j) for *how, i, j in ends if tuple(how) == best]        # one was made after it
+    if len(same) > 1:                   # in the same second: any, but the same on both benches
+        same.sort(key=lambda at: min(map(repr, (*a[at[0]][1], *b[at[1]][1]))))
+    i, j = same[0]
+    return a[i][1], b[j][1]
 
 
 def _said(line: list, key: Callable[[Any], Hashable]) -> list:
