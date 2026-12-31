@@ -1,8 +1,9 @@
 # ferroDAC document view — web bundle
 
 The in-app document renderer (markdown + LaTeX + code highlighting), hosted by
-QtWebEngine in `ferrodac/ui/docs.py`. **The `.md` file is the source of truth**;
-this only renders it.
+QtWebEngine in `ferrodac/ui/docs.py`. **The `.md` file is the source of truth**: this
+shows it, edits it, and hands every save to Qt together with the text it was made from
+(`docwrite.save_text`), as the file can change while somebody types.
 
 ## Node is BUILD-TIME ONLY
 
@@ -26,5 +27,4 @@ npm run build    # esbuild → dist/ (commit the result)
 ## Stack
 
 unified (remark/rehype) + remark-gfm + remark-math + rehype-katex + rehype-highlight,
-bundled with esbuild. Later slices add CodeMirror 6 (in-app editing) and a Yjs live
-overlay — same `dist/` component, grown.
+CodeMirror 6 (the editor) and Yjs (live sessions), bundled with esbuild.

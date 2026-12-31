@@ -4632,6 +4632,44 @@ in the future web client**.
   **solo** (edit/render, LaTeX, highlighting), reusable in the web client;
   (3) Yjs + Hocuspocus **collaboration** as a server-backend phase-2.
 
+**A save leaves in the file what came while somebody typed (decided 2026-12-31, 1.5.0).**
+The editor writes its whole text, 0.6 s after the last key. Up to 1.4.6 that took out what
+git, a colleague or another program had brought into the file since the editor last read
+it, and the next sync took it out for everybody.
+
+- **The page says from which text its own was made, and Python puts the three together**
+  (`docwrite.save_text`, with `sharedstate/text3.py`: lines, no git process, as it runs in
+  the GUI thread). The answer is what the file holds then, and the page takes it in if
+  nobody has typed on. If somebody has, the next save does the same again, so the page
+  needs no merge of its own. It holds the project's lock for that moment (§8.2), or git
+  could put a file in between the reading and the writing.
+- **The same line on both sides: the editor's stays,** as whoever types sees what is on the
+  screen. The file's version goes to `conflicts/` beside the project's other copies, and
+  the header says so. Only if a line of it is neither in the text nor in what the text was
+  made from: a copy with nothing new in it would be noise. Lines that both added at one
+  place, as at the end of a log, count as the same line until it is decided whether both
+  stay (`KEEP_BOTH_ADDITIONS`).
+- **What came in is no step of the undo history.** Ctrl+Z took a colleague's lines off the
+  page, and the next save out of the file. And it comes in as many small changes, not as
+  one large one: the cursor and an open selection stay where they are.
+- **A deleted file does not empty the page.** The page shows all there is of the document;
+  the header says "deleted", and with the next change the file is whole again.
+- **A save that failed is not forgotten:** the page goes on from a text that is not in the
+  file. So Python keeps the base of the first one that failed, and the page tries again
+  after 5 s, and when it closes.
+- **Closing waits for the page.** Closing a window, removing the panel or quitting within
+  0.6 s of the last key lost that text. Now the view goes when the page has saved, after a
+  second at most.
+- **In a live session** the file gets both, and the session does not take in by itself what
+  git brought: every member would do that, and the lines would be there once for each.
+  The *Reload from disk* button offers them. **Joining a session** is no edit: the hub keeps
+  the text of the last session, which can be older than the file. So the first save after
+  joining is made from the room's text. Without a git remote nothing else brings what the
+  others wrote, and the room's text replaces the file as before.
+
+`test_docwrite.py` has the save, `test_docs_save.py` the real page: a slow one, a file that
+changes at every letter, a full disk, a session that knows less than the file.
+
 ### 10.2 Plans — the experiment as an object (decided 2026-06-20)
 
 The headline answer to "people don't document their experiments": make the

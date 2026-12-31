@@ -59,6 +59,13 @@ def test_what_a_colleague_took_out_stays_out(doc):
         "# Run 7\n\nleak found\n\ndone\nmore\n"
 
 
+def test_what_the_editor_took_out_is_no_other_version(doc, tmp_path):
+    path = doc(BASE + "by Bob\n")
+    mine = BASE.replace("pressure 1e-6\n\n", "")
+    assert save_text(path, BASE, mine) == (mine + "by Bob\n", "")
+    assert _copies(tmp_path) == {}
+
+
 def test_the_same_line_the_editor_s_stays_and_the_other_is_kept(doc, tmp_path):
     theirs = BASE.replace("1e-6", "2e-6").replace("done\n", "done\nby Bob\n")
     path = doc(theirs)

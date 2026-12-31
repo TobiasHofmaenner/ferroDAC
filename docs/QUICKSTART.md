@@ -438,6 +438,16 @@ benches you don't use: remove them once in **Sources ▸ ✔ Curate**.
 **📄 Docs** opens the project's Markdown notes. Plots of a recording can be
 exported straight into a document, so the lab book and the data stay together.
 
+A document saves itself while you type. If its file changes meanwhile, because a colleague's
+lines arrive or you have it open in another program too, you see both. If you both change the
+same line, yours stays, the header says **another version is in conflicts/**, and the whole
+document as it was in the file is in the folder `conflicts` of the project. Copy from it what
+you need and delete it.
+
+While you edit a document **together with others** (👥 Collaborate), lines that arrive in the
+file from elsewhere are not put into the session by themselves. The button **↻ Reload from disk**
+appears; one of you clicks it, and everybody has them.
+
 ## 8. Procedures: measurements that write the report
 
 A procedure is a short Python file that waits for a tag or a condition in your data,
