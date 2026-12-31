@@ -439,10 +439,10 @@ benches you don't use: remove them once in **Sources ▸ ✔ Curate**.
 exported straight into a document, so the lab book and the data stay together.
 
 A document saves itself while you type. If its file changes meanwhile, because a colleague's
-lines arrive or you have it open in another program too, you see both. If you both change the
-same line, yours stays, the header says **another version is in conflicts/**, and the whole
-document as it was in the file is in the folder `conflicts` of the project. Copy from it what
-you need and delete it.
+lines arrive or you have it open in another program too, you see both, also if you both write at
+the end of a log. If you both change the same line, yours stays, the header says **another
+version is in conflicts/**, and the whole document as it was in the file is in the folder
+`conflicts` of the project. Copy from it what you need and delete it.
 
 While you edit a document **together with others** (👥 Collaborate), lines that arrive in the
 file from elsewhere are not put into the session by themselves. The button **↻ Reload from disk**
@@ -517,9 +517,10 @@ has Push and Pull for when you want it at once.
 **When you and a colleague change the same file**, nothing is lost and nothing stops:
 
 - Layouts, names, colours and the project's settings are merged, setting by setting.
-- Notes and other text are merged line by line. If you both changed the same lines, yours stay,
-  and the colleague's whole document is in the project's folder `conflicts`, with the name of
-  their computer and the day in its name. Copy from it what you need and delete it.
+- Notes and other text are merged line by line. If you both added lines at the same place, all of
+  them stay, the earlier ones first. If you both changed the same lines, yours stay, and the
+  colleague's whole document is in the project's folder `conflicts`, with the name of their
+  computer and the day in its name. Copy from it what you need and delete it.
 - Of a picture, a data file or a procedure's script yours stays, and theirs is in `conflicts`.
 - Of a plot that a procedure makes, everybody has the later one.
 - A file that one of you deleted and the other changed stays.

@@ -1160,8 +1160,9 @@ index and no branch changes until the result is complete. Then it is put in (bel
   (`sharedstate/table.py`). The project's own files (`project.json`, `sources.json`, layouts,
   names, colours, procedures) are merged value by value with the engine of §8.6, the same as
   for a hub record; where both sides gave the same thing another value, one is in force and
-  the other is kept in the file as an open question. Documents are merged by lines, and where
-  the same lines were changed, ours stays and theirs is copied. A procedure's script is never
+  the other is kept in the file as an open question. Documents are merged by lines; lines that both
+  only added at one place all stay, the earlier ones first, and where the same lines were
+  changed, ours stays and theirs is copied. A procedure's script is never
   mixed: ours stays, theirs is copied. Its plots (`reports/procedures/`) are made again by the
   next run, so the later one stays, without a copy. Of pictures, data and everything else
   ours stays and theirs is copied. A file that one side deleted and the other changed stays.
@@ -1346,9 +1347,10 @@ benches had in common last.
   program holds open, one that is missing. A layout that was deleted here is an edit.
 - *A merge* names the record only if it says just what that says; else the highest one that a
   commit below it names (`record_line`, `below`).
-- `17 exact`, "and nothing else", would tell a bench that was away about the records in
-  between. That is off (`gitbase.SAY_EXACT`) until it is decided, because the word stays in the
-  history for good. It is read either way.
+- *`17 exact` (decided 2026-12-31): and nothing else.* A bench that was away gets only the
+  newest record from the hub; from such commits it learns what the ones in between said. In the
+  simulation 4 instead of 9 of 6,580 edits were lost with it, and 1 instead of 11 charts was
+  there twice.
 - No hub, no line. The hub's own folders are never committed.
 
 **Putting a merge into the folder (built 2026-12-31, 1.5.0).**
@@ -4910,9 +4912,11 @@ it, and the next sync took it out for everybody.
 - **The same line on both sides: the editor's stays,** as whoever types sees what is on the
   screen. The file's version goes to `conflicts/` beside the project's other copies, and
   the header says so. Only if a line of it is neither in the text nor in what the text was
-  made from: a copy with nothing new in it would be noise. Lines that both added at one
-  place, as at the end of a log, count as the same line until it is decided whether both
-  stay (`KEEP_BOTH_ADDITIONS`).
+  made from: a copy with nothing new in it would be noise.
+- **Lines that both only added at one place all stay** (decided 2026-12-31), as at the end of a
+  log: those in the file first, they are older. A merge of git does the same, the earlier
+  commit first. Else whoever keeps the log together with a colleague would find his lines in
+  `conflicts/` every few minutes.
 - **What came in is no step of the undo history.** Ctrl+Z took a colleague's lines off the
   page, and the next save out of the file. And it comes in as many small changes, not as
   one large one: the cursor and an open selection stay where they are.

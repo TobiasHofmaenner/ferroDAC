@@ -15,7 +15,6 @@ from git_history import T0, History, layout, panels, project
 from ferrodac.core import gitbase, gitmerge
 from ferrodac.core import recordmerge as R
 from ferrodac.core.gitmerge import Git, GitMerge, Refused, copy_name
-from ferrodac.core.sharedstate import text3
 
 MAIN = "layouts/Main.json"
 ONE, TWO, THREE = ("chart-1", "One"), ("chart-2", "Two"), ("chart-3", "Three")
@@ -180,30 +179,42 @@ def test_two_benches_in_the_same_live_document(h, start, less, more):
 
 
 @pytest.mark.parametrize("one, other", [
-    (b"5 V\n", b"15 V\n"), (b"U = 1", b"U = 15 V\n"), (b"the pump\n", b"a pump\n"),
-    (b"a\nb\n", b"b\na\n"),
+    (b"5 V", b"15 V"), (b"U = 1", b"U = 15 V"), (b"the pump", b"a pump"), (b"a\nb", b"b\na"),
 ])
 def test_two_texts_of_which_none_is_the_other_one_later(h, start, one, other):
-    a = h.commit({"docs/notes.md": NOTES + one}, start)
-    b = h.commit({"docs/notes.md": NOTES + other}, start, by="B")
+    one, other = (NOTES.replace(b"two", x) for x in (one, other))
+    a = h.commit({"docs/notes.md": one}, start)
+    b = h.commit({"docs/notes.md": other}, start, by="B")
     m = h.merge(a, b)
-    assert m.files["docs/notes.md"] == NOTES + one and [*m.copies.values()] == [NOTES + other]
+    assert m.files["docs/notes.md"] == one and [*m.copies.values()] == [other]
 
 
-@pytest.mark.parametrize("on", [False, True])
-def test_two_people_add_lines_at_the_end_of_a_log(h, start, monkeypatch, on):
-    monkeypatch.setattr(text3, "KEEP_BOTH_ADDITIONS", on)
+def test_two_people_add_lines_at_the_end_of_a_log(h, start):
     a = h.commit({"docs/notes.md": NOTES + b"10:00 pump on\n"}, start)
     b = h.commit({"docs/notes.md": NOTES + b"10:05 valve open\n"}, start, by="B")
-    if on:                                      # the earlier commit first, on both benches
-        assert h.both(b, a).files["docs/notes.md"] == \
-            NOTES + b"10:00 pump on\n10:05 valve open\n"
-    else:
-        assert len(h.merge(a, b).copies) == 1
+    got = h.both(b, a)                          # the earlier commit first, on both benches
+    assert got.files["docs/notes.md"] == NOTES + b"10:00 pump on\n10:05 valve open\n"
+    assert not got.copies
     # Lines that both have changed are a conflict with it, too.
     a = h.commit({"docs/notes.md": NOTES.replace(b"two", b"2")}, start)
     b = h.commit({"docs/notes.md": NOTES.replace(b"two", b"zwei")}, start, by="B")
     assert len(h.merge(a, b).copies) == 1
+
+
+@pytest.mark.parametrize("end, one, other, got", [
+    (b"", b"\nby Anna", b"\nby Bob", b"\nby Anna\nby Bob"),
+    (b"\n", b"\nby Anna", b"\nby Bob", b"\nby Anna\nby Bob"),
+    (b"\n", b"\nby Anna", b"\nby Bob\n", b"\nby Anna\nby Bob\n"),
+    (b"", b"\nby Anna\n", b"\nby Bob", b"\nby Anna\nby Bob\n"),
+    (b"\n", b"\n5 V", b"\n15 V", b"\n5 V\n15 V"),
+])
+def test_the_last_line_of_a_log_has_no_end_yet(h, end, one, other, got):
+    """Who types there has not pressed Return when the document saves itself."""
+    o = h.commit({"docs/log.md": b"log" + end})
+    a = h.commit({"docs/log.md": b"log" + one}, o)
+    b = h.commit({"docs/log.md": b"log" + other}, o, by="B")
+    m = h.both(a, b)
+    assert m.files["docs/log.md"] == b"log" + got and not m.copies
 
 
 def test_a_document_that_both_sides_created(h, start):

@@ -42,20 +42,16 @@ from .sharedstate.text import loose, read
 
 COLOURS = "source_colors.json"
 
-#: Whether a commit that holds what record N says and nothing else says that, too:
-#: ``ferroDAC-Record: N exact``. A bench that was away gets only the newest record; from such
-#: commits it learns the ones in between. The word is in the history for good, so the project's
-#: owner decides, and until then it is off. It is read either way.
-SAY_EXACT = False
-
 MOST = 60                       # different states of a file that are compared, the newest
 SLACK = 60.0                    # s that a commit may look older than the record it names
 _LINE = re.compile(r"ferroDAC-Record:[ \t]*(\d{1,9})(?:[ \t]+(exact))?(?:[ \t].*)?\Z")
 
 
 def record_line(n: int, exact: bool = False) -> str:
-    """The line for the end of a commit's message."""
-    return f"ferroDAC-Record: {n}" + (" exact" if exact and SAY_EXACT else "")
+    """The line for the end of a commit's message. ``exact``: the commit holds what record N
+    says and nothing else, and says that, too. A bench that was away gets only the newest
+    record; from such commits it learns the ones in between (``learnt``)."""
+    return f"ferroDAC-Record: {n}" + (" exact" if exact else "")
 
 
 def record_named(message: str, written: float = 0.0, committed: float = 0.0) -> tuple:

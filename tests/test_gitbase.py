@@ -41,15 +41,11 @@ def test_a_commit_that_was_made_again_says_nothing():
     assert B.record_named(text, 100.0, 5000.0) == (None, False)
 
 
-@pytest.mark.parametrize("say", [False, True])
-def test_the_word_exact(monkeypatch, say):
-    """Off until the project's owner has decided. It is read either way."""
-    assert B.SAY_EXACT is False
-    monkeypatch.setattr(B, "SAY_EXACT", say)
-    assert B.record_line(17, True) == "ferroDAC-Record: 17" + " exact" * say
+def test_the_word_exact():
+    assert B.record_line(17, True) == "ferroDAC-Record: 17 exact"
     assert B.record_line(17) == "ferroDAC-Record: 17"
     for exact in (False, True):
-        assert B.record_named("x\n\n" + B.record_line(17, exact)) == (17, exact and say)
+        assert B.record_named("x\n\n" + B.record_line(17, exact)) == (17, exact)
 
 
 # --- a folder's line, and the records in it ----------------------------------------------------

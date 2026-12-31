@@ -5,8 +5,9 @@ For the editor, which saves on the GUI thread and must not start a process, and 
 
     merge(base, ours, theirs)               None: both changed the same lines
     merge(..., favour_ours=True)            there ours stays
-    merge(..., both="ours")                 where both only added lines at one place, all of
-                                            them stay, ours first ("theirs": theirs first)
+    merge(..., both="ours")                 where both only added lines at one place (the end
+                                            of a log), all of them stay, ours first
+                                            ("theirs": theirs first)
     typed_further(more, less, base)         ``less`` is ``more`` as it was a moment before
 
 Lines end with ``\\n``: the caller takes ``\\r\\n`` out before.
@@ -16,12 +17,6 @@ from __future__ import annotations
 
 from collections import Counter
 from difflib import SequenceMatcher
-
-#: Whether two that add lines at the same place of a document (the end of a log) both keep
-#: theirs, the earlier ones first: for the callers, the editor and git's merge alike. Else one
-#: version stays and the other is copied, as with any other conflict. The project's owner
-#: decides, and until then it is off.
-KEEP_BOTH_ADDITIONS = False
 
 #: Lines. The time grows faster than the text: one of 10,000 takes 0.3 s at worst.
 MOST = 20_000
@@ -88,6 +83,12 @@ def merge(base: str, ours: str, theirs: str, favour_ours: bool = False,
         else:
             return None
     return "\n".join(out + b[at:])
+
+
+def ended(text: str) -> str:
+    """With an end to the last line. One without is still being typed, or its writer has not
+    pressed Return, and to a merge it would be another line than the same one with an end."""
+    return text + "\n" if text and text[-1] != "\n" else text
 
 
 def _with(base: list, lo: int, hi: int, changes: list) -> list:

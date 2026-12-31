@@ -136,15 +136,14 @@ def _taken_in(base: str, text: str, now: str) -> "tuple[str, bool]":
     if now == base:                                          # nearly always
         return text, False
     base, now = _own_lines(base, text, now)
-    # (a last line without its end is still being typed. To a merge it would be another line)
-    b, ours, theirs = (x + "\n" if x and x[-1] != "\n" else x for x in (base, text, now))
+    b, ours, theirs = map(text3.ended, (base, text, now))
     out = text3.merge(b, ours, theirs)
     if out is None:
         for further, less in ((text, now), (now, text)):     # one is the other a moment later:
             if text3.typed_further(further, less, base):     # a live session on two benches
                 return further, False
-    if out is None and text3.KEEP_BOTH_ADDITIONS:
-        out = text3.merge(b, ours, theirs, both="theirs")
+    if out is None:                          # both only added lines at one place: all stay, and
+        out = text3.merge(b, ours, theirs, both="theirs")    # those in the file are older
     if out is None:
         out = text3.merge(b, ours, theirs, favour_ours=True)
     if out is None or out == ours:                           # (None: too long to compare)

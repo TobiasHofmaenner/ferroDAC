@@ -40,7 +40,6 @@ def git_isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setattr(ProjectRepo, "record_note", None)
-    monkeypatch.setattr(gitbase, "SAY_EXACT", False)
     return cfg
 
 
@@ -523,19 +522,17 @@ def _noted(monkeypatch, bench, n, files=None):
     monkeypatch.setattr(ProjectRepo, "record_note", staticmethod(note))
 
 
-@pytest.mark.parametrize("exact", [False, True])
-def test_a_commit_says_which_record_is_in_it(pair, monkeypatch, exact):
-    """"exact" only when it is asked for: what the record says, and nothing else."""
+def test_a_commit_says_which_record_is_in_it(pair, monkeypatch):
+    """"exact": what the record says, and nothing else."""
     a, _b = pair
-    monkeypatch.setattr(gitbase, "SAY_EXACT", exact)
     a.write({"README.md": b"0\n"})
     assert a.repo.commit("no hub") and a.line() == ""
     _noted(monkeypatch, a, 8)
     a.write({"README.md": b"1\n"})
-    assert a.repo.commit("as the record") and a.line() == "ferroDAC-Record: 8" + " exact" * exact
+    assert a.repo.commit("as the record") and a.line() == "ferroDAC-Record: 8 exact"
     message = a.git("log", "-1", "--format=%B")
     at = float(a.git("log", "-1", "--format=%at"))
-    assert gitbase.record_named(message, at, at) == (8, exact)
+    assert gitbase.record_named(message, at, at) == (8, True)
     a.write({"layouts/Main.json": _layout("Mine")})
     assert a.repo.commit("an edit") and a.line() == "ferroDAC-Record: 8"
     _noted(monkeypatch, a, 0)
@@ -577,19 +574,17 @@ def test_a_record_that_comes_in_while_git_stages(pair, monkeypatch):
         _noted(monkeypatch, a, 9)
         return out
     monkeypatch.setattr(a.repo, "_stage", stage)
-    assert a.repo.commit("one") and a.line() == "ferroDAC-Record: 8"
+    assert a.repo.commit("one") and a.line() == "ferroDAC-Record: 8 exact"
 
 
-@pytest.mark.parametrize("exact", [False, True])
-def test_the_line_of_a_merge(pair, monkeypatch, exact):
+def test_the_line_of_a_merge(pair, monkeypatch):
     """Only what is known for sure: the record of the note if the merge says just that, else
     the highest one that a commit below it names."""
     a, _b = pair
-    monkeypatch.setattr(gitbase, "SAY_EXACT", exact)
     _noted(monkeypatch, a, 9)
     note = a.repo._record_note()
     files = {rel: raw for rel, raw in FILES.items() if rel.endswith(".json")}
-    full = "ferroDAC-Record: 9" + " exact" * exact
+    full = "ferroDAC-Record: 9 exact"
     assert a.repo.record_line(note, files, below=7) == full == a.repo.record_line(note, files, below=0)
     edited = {**files, "layouts/Main.json": _layout("Mine")}
     assert a.repo.record_line(note, edited, below=7) == "ferroDAC-Record: 7"
@@ -624,7 +619,7 @@ def test_two_projects_at_the_same_time(pair, monkeypatch):
         t.start()
     for t in threads:
         t.join()
-    assert said == {"a": {"ferroDAC-Record: 8"}, "b": {"ferroDAC-Record: 21"}}
+    assert said == {"a": {"ferroDAC-Record: 8 exact"}, "b": {"ferroDAC-Record: 21 exact"}}
 
 
 # -- the disk, and what a power cut leaves -------------------------------------------------------------------

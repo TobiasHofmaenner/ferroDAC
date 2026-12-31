@@ -14,7 +14,8 @@ sharedstate/table.py):
 
 * the project's own files (typed): the library merges them, value by value. Also if git sees
   a change on one side only, and with a base of their own (gitbase.py).
-* documents: by lines. If both changed the same lines, ours stays and theirs is copied.
+* documents: by lines. Lines that both have added at one place all stay. If both changed the
+  same lines, ours stays and theirs is copied.
 * scripts: never mixed. Ours stays, theirs is copied.
 * what a procedure writes again with every run: the later one.
 * pictures, data and all others: ours stays, theirs is copied.
@@ -656,7 +657,8 @@ def merge_text(git: Git, was: bytes, mine: bytes, other: bytes, earlier: str = "
 
     ``earlier``: which side wrote first, "ours" or "theirs". With it, of two texts of which one
     is the other a moment later that one is taken: two benches that have a live document open
-    together both save it. ``union``: where both changed the same lines, both stay."""
+    together both save it. And lines that both only added at the same place, the end of a log,
+    all stay, the earlier ones first. ``union``: also where both changed the same lines."""
     if any(b"\0" in raw[:8000] for raw in (was, mine, other)):      # (how git tells, too)
         return None
     b, o, t = (raw.replace(b"\r\n", b"\n") for raw in (was, mine, other))
@@ -675,9 +677,12 @@ def merge_text(git: Git, was: bytes, mine: bytes, other: bytes, earlier: str = "
             return mine
         if text3.typed_further(other_, mine_, was_):
             return other
-        both = text3.merge(was_, mine_, other_, both=earlier) \
-            if text3.KEEP_BOTH_ADDITIONS and b else None
-        merged = None if both is None else both.encode("utf-8", "surrogateescape")
+        both = text3.merge(text3.ended(was_), text3.ended(mine_), text3.ended(other_),
+                           both=earlier) if b else None
+        if both is not None:
+            merged = both.encode("utf-8", "surrogateescape")
+            if not (o.endswith(b"\n") or t.endswith(b"\n")):
+                merged = merged[:-1]
     if merged is not None and crlf(mine) and crlf(other):
         merged = merged.replace(b"\n", b"\r\n")
     return merged

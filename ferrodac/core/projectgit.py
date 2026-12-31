@@ -913,7 +913,6 @@ class ProjectRepo:
         """``record_line`` for what is staged."""
         if note is None:
             return ""
-        from . import gitbase
         from .gitmerge import TYPED_MAX, travels
         git, files = self.plumbing(), {}
         try:
@@ -921,9 +920,7 @@ class ProjectRepo:
                                              "sources.json", "layouts").split("\0")):
                 (mode, sha, _stage), rel = row.partition("\t")[0].split(" "), row.partition("\t")[2]
                 if travels(rel) and mode != "120000":
-                    # (what is in them only matters for the word "exact")
-                    files[rel] = git.blob(sha, TYPED_MAX) or b"" \
-                        if gitbase.SAY_EXACT else b""
+                    files[rel] = git.blob(sha, TYPED_MAX) or b""
             return self.record_line(note, files, held)
         finally:
             git.close()
@@ -935,9 +932,9 @@ class ProjectRepo:
         commit that records carry, {file: bytes}. ``held``: files that it has as the last commit
         had them, because the folder has not (``_hold_back``).
 
-        ``N``: the commit has all of record N, and maybe more. ``N exact`` (gitbase.SAY_EXACT):
-        and nothing else. No line when a part of the record is not in it: a layout that this PC
-        cannot have, or that nobody has deleted.
+        ``N``: the commit has all of record N, and maybe more. ``N exact``: and nothing else. No
+        line when a part of the record is not in it: a layout that this PC cannot have, or that
+        nobody has deleted.
 
         ``below``: for a merge, the highest record that a commit below it names, 0 for none. A
         record can come in after the commit that the merge was made from. So a merge is only
@@ -945,13 +942,12 @@ class ProjectRepo:
         from . import gitbase
         from .gitmerge import travels
         from .recordmerge import is_layout, news
-        exact = gitbase.SAY_EXACT
         if note is not None and not any(map(travels, held)):
             deleted = gitnotes.marks(self.path) or ()
             if all(rel in files or rel in deleted for rel in _documents(note) if is_layout(rel)):
-                same = (exact or below is not None) and not news(files, note["record"], True)
-                if same or below is None:
-                    return gitbase.record_line(note["version"], same)
+                exact = not news(files, note["record"], True)
+                if exact or below is None:
+                    return gitbase.record_line(note["version"], exact)
         return gitbase.record_line(below) if below else ""
 
     def _status(self) -> list:

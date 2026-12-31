@@ -13,7 +13,6 @@ import pytest
 
 from ferrodac.core import gitmerge
 from ferrodac.core.projectlock import project_lock
-from ferrodac.core.sharedstate import text3
 from ferrodac.ui import docwrite
 from ferrodac.ui.docwrite import project_of, save_text
 
@@ -85,15 +84,11 @@ def test_the_same_line_the_editor_s_stays_and_the_other_is_kept(doc, tmp_path):
     assert _copies(tmp_path) == copies
 
 
-@pytest.mark.parametrize("both", [True, False])
-def test_both_write_at_the_end_of_the_log(doc, tmp_path, monkeypatch, both):
+def test_both_write_at_the_end_of_the_log(doc, tmp_path):
     """Where nobody changed a line of the other: the colleague's lines first, they are older."""
-    monkeypatch.setattr(text3, "KEEP_BOTH_ADDITIONS", both)
-    path = doc(BASE + "by Bob\n")
-    now, copy = save_text(path, BASE, BASE + "typed")          # (the line is not finished yet)
-    assert now == (BASE + "by Bob\ntyped\n" if both else BASE + "typed")
-    assert list(_copies(tmp_path).values()) == ([] if both else [BASE + "by Bob\n"])
-    assert bool(copy) != both
+    path = doc(BASE + "by Bob\n")                              # (the line is not finished yet)
+    assert save_text(path, BASE, BASE + "typed") == (BASE + "by Bob\ntyped\n", "")
+    assert _copies(tmp_path) == {}
 
 
 def test_a_line_below_the_one_that_is_being_typed(doc, tmp_path):
@@ -108,11 +103,9 @@ def test_a_line_below_the_one_that_is_being_typed(doc, tmp_path):
 
 
 @pytest.mark.parametrize("seed", range(20))
-@pytest.mark.parametrize("both", [True, False])
-def test_two_people_keep_a_log(doc, tmp_path, monkeypatch, both, seed):
+def test_two_people_keep_a_log(doc, tmp_path, seed):
     """One types at the end of the log, with pauses, and may not have got the answer to the
     last save when he types on. The other one's lines come by git, at the end as well."""
-    monkeypatch.setattr(text3, "KEEP_BOTH_ADDITIONS", both)
     rnd = random.Random(seed)
     path, base = doc("log\n"), "log\n"
     text, typed, by_bob = base, "", []
@@ -128,14 +121,12 @@ def test_two_people_keep_a_log(doc, tmp_path, monkeypatch, both, seed):
                 fh.write(log + "\n" * (not log.endswith("\n")) + by_bob[-1] + "\n")
         else:
             now, copy = save_text(path, base, text)
-            assert not (copy and both)
+            assert not copy
             base = text
             if rnd.random() < 0.6 and now.endswith(typed.split("\n")[-1]):
                 base = text = now                              # the page has taken it
     now = save_text(path, base, text)[0].split("\n")
-    kept = "\n".join(_copies(tmp_path).values()).split("\n")
-    assert [x for x in now if x in by_bob] == [x for x in by_bob if both or x in now]
-    assert set(by_bob) <= {*now, *kept} and (kept == [""] or not both)
+    assert [x for x in now if x in by_bob] == by_bob and _copies(tmp_path) == {}
     assert [x for x in now if x and x not in ("log", *by_bob)] == [
         x for x in typed.split("\n") if x]
 
@@ -178,11 +169,9 @@ def test_a_live_session_is_saved_by_every_member(doc, tmp_path):
 
 
 @pytest.mark.parametrize("seed", range(40))
-@pytest.mark.parametrize("both", [True, False])
-def test_nobody_s_line_gets_lost(doc, tmp_path, monkeypatch, both, seed):
+def test_nobody_s_line_gets_lost(doc, tmp_path, seed):
     """Two sides change, add and take out lines anywhere. Whatever a side wrote is in the
     document afterwards, or, if it is the file's, in the copy; and nothing is there twice."""
-    monkeypatch.setattr(text3, "KEEP_BOTH_ADDITIONS", both)
     rnd = random.Random(seed)
     base = [rnd.choice(["", f"line {i}"]) for i in range(30)]
 

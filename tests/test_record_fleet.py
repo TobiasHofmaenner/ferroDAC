@@ -38,7 +38,7 @@ def test_no_edit_is_lost(name, seeds):
 @pytest.mark.parametrize("line", [True, "exact"])
 def test_no_edit_is_lost_when_records_and_commits_cross(line):
     """The project is open, and each edit goes out on both ways. The commits name the record
-    that is in them, and with the word "exact" (gitbase.SAY_EXACT) a bench also learns from
+    that is in them, and with the word "exact" a bench also learns from
     them the records that it was too late for."""
     rows = three("git", range(10, 20), line=line)
     total = T.total(rows)
