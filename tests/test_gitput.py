@@ -92,7 +92,7 @@ class Bench:
             mode, sha = raw if isinstance(raw, tuple) else ("0", "0" * 40) if raw is None \
                 else ((modes or {}).get(rel, "100644"), self.git.write(raw))
             rows.append(f"{mode} {sha}\t{rel}\0")
-        self.git.cmd("read-tree", head, env=env)
+        self.git.cmd("read-tree", head, env=env, config=gitput.ANY_NAME)
         self.git.cmd("update-index", "-z", "--index-info", env=env, config=gitput.ANY_NAME,
                      data="".join(sorted(rows, key=lambda r: r[0] != "0")).encode())
         commit = self.git.line("commit-tree", "-p", head, "-m", "merge", self.git.line(
