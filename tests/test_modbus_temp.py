@@ -14,6 +14,7 @@ import pytest
 
 from faults import fake_clock
 from modbus_fake import ChattySerial, FakeModbusSerial, FakePort, MuteSerial
+from port_looks import others_kept_away
 from winserial_fake import access_denied
 
 import ferrodac.devices.modbus_temp as mod
@@ -305,6 +306,7 @@ def test_discover_probes_each_port_once_skips_held_ports_and_ids_by_usb_serial(
 def test_discover_forgets_a_port_that_went_away(module, monkeypatch):
     _ports(monkeypatch, ("COM9", "", None))
     assert len(ModbusTempDevice.discover()) == 1
+    assert not others_kept_away("COM9")                  # any slave may have answered
     _ports(monkeypatch)
     assert ModbusTempDevice.discover() == []
     assert ModbusTempDevice._cache == {}

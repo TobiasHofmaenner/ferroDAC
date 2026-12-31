@@ -23,6 +23,7 @@ import usb.core
 import usb.util
 
 from faults import fake_clock
+from port_looks import others_kept_away
 
 import ferrodac.devices.edwards_next as mod
 from ferrodac.core.device import Status
@@ -546,6 +547,7 @@ def test_discovers_a_serial_port_pump_and_never_opens_foreign_ports(env):
     env.ports["COM3"] = FakePump()                  # an FTDI port with some other instrument
     (dev,) = discover(env)
     assert env.opens == ["COM5"]
+    assert others_kept_away("COM5") and not others_kept_away("COM3")
     d = dev.describe()
     assert d.instance_id == "edwards_next:COM5"
     assert d.hardware_id == f"EDWARDS-NEXT:{SERIAL_NO}"
