@@ -13,6 +13,7 @@ import pytest
 
 from ferrodac.core import gitmerge
 from ferrodac.core.projectlock import project_lock
+from ferrodac.core.sharedstate import text3
 from ferrodac.ui import docwrite
 from ferrodac.ui.docwrite import project_of, save_text
 
@@ -87,7 +88,7 @@ def test_the_same_line_the_editor_s_stays_and_the_other_is_kept(doc, tmp_path):
 @pytest.mark.parametrize("both", [True, False])
 def test_both_write_at_the_end_of_the_log(doc, tmp_path, monkeypatch, both):
     """Where nobody changed a line of the other: the colleague's lines first, they are older."""
-    monkeypatch.setattr(docwrite, "KEEP_BOTH_ADDITIONS", both)
+    monkeypatch.setattr(text3, "KEEP_BOTH_ADDITIONS", both)
     path = doc(BASE + "by Bob\n")
     now, copy = save_text(path, BASE, BASE + "typed")          # (the line is not finished yet)
     assert now == (BASE + "by Bob\ntyped\n" if both else BASE + "typed")
@@ -111,7 +112,7 @@ def test_a_line_below_the_one_that_is_being_typed(doc, tmp_path):
 def test_two_people_keep_a_log(doc, tmp_path, monkeypatch, both, seed):
     """One types at the end of the log, with pauses, and may not have got the answer to the
     last save when he types on. The other one's lines come by git, at the end as well."""
-    monkeypatch.setattr(docwrite, "KEEP_BOTH_ADDITIONS", both)
+    monkeypatch.setattr(text3, "KEEP_BOTH_ADDITIONS", both)
     rnd = random.Random(seed)
     path, base = doc("log\n"), "log\n"
     text, typed, by_bob = base, "", []
@@ -181,7 +182,7 @@ def test_a_live_session_is_saved_by_every_member(doc, tmp_path):
 def test_nobody_s_line_gets_lost(doc, tmp_path, monkeypatch, both, seed):
     """Two sides change, add and take out lines anywhere. Whatever a side wrote is in the
     document afterwards, or, if it is the file's, in the copy; and nothing is there twice."""
-    monkeypatch.setattr(docwrite, "KEEP_BOTH_ADDITIONS", both)
+    monkeypatch.setattr(text3, "KEEP_BOTH_ADDITIONS", both)
     rnd = random.Random(seed)
     base = [rnd.choice(["", f"line {i}"]) for i in range(30)]
 

@@ -413,9 +413,8 @@ class Bench15:
         """A git sync put ``files`` there."""
         self._look(files)
         self.gone += R.unanswered(self.store.files, files)
-        was = self.store.files
         self.put(files)
-        self._post("synced", [r for r in was.keys() | files.keys() if was.get(r) != files.get(r)])
+        self._post("synced")
 
     def api(self, kind, *a):
         """An edit of something that is not in a layout: read, change, write the file."""

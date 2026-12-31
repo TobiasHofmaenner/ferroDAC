@@ -16,6 +16,12 @@ from __future__ import annotations
 
 from difflib import SequenceMatcher
 
+#: Whether two that add lines at the same place of a document (the end of a log) both keep
+#: theirs, the earlier ones first: for the callers, the editor and git's merge alike. Else one
+#: version stays and the other is copied, as with any other conflict. The project's owner
+#: decides, and until then it is off.
+KEEP_BOTH_ADDITIONS = False
+
 #: Lines. The time grows faster than the text: one of 10,000 takes 0.3 s at worst.
 MOST = 20_000
 

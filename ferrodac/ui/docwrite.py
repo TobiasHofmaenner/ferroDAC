@@ -26,16 +26,12 @@ from collections import Counter
 from difflib import SequenceMatcher
 
 from ..core.arrangement import has_git_remote
+from ..core.gitmerge import copy_name
 from ..core.projectlock import project_lock
 from ..core.sharedstate import text3
 from ..procedures import NOT_PLACED, docsection
 
 log = logging.getLogger("ferrodac.procedures")
-
-#: Where the editor and a colleague both added lines at one place, as at the end of a log:
-#: True leaves all of them in, the colleague's first. False leaves the editor's in, and the
-#: colleague's version goes to ``conflicts/``.
-KEEP_BOTH_ADDITIONS = False
 
 REPLACE_RETRIES = 10          # a refused os.replace (Windows: file held open) …
 REPLACE_PAUSE_S = 0.05        # … is retried this often, this far apart
@@ -148,7 +144,7 @@ def _taken_in(base: str, text: str, now: str) -> "tuple[str, bool]":
         for further, less in ((text, now), (now, text)):     # one is the other a moment later:
             if text3.typed_further(further, less, base):     # a live session on two benches
                 return further, False
-    if out is None and KEEP_BOTH_ADDITIONS:
+    if out is None and text3.KEEP_BOTH_ADDITIONS:
         out = text3.merge(b, ours, theirs, both="theirs")
     if out is None:
         out = text3.merge(b, ours, theirs, favour_ours=True)
@@ -179,14 +175,9 @@ def _set_aside(folder: str, path: str) -> str:
     with open(path, "rb") as fh:
         raw = fh.read()
     which = hashlib.sha1(b"blob %d\0" % len(raw) + raw, usedforsecurity=False).hexdigest()
-    where, name = os.path.split(os.path.relpath(path, folder))
-    where = re.sub(r"^conflicts(?=$|[\\/])", "", where).strip("\\/")       # of a copy: not deeper
-    stem, ext = os.path.splitext(name)
-    stem = re.sub(r" \([^()]{1,60} \d{4}-\d\d-\d\d [0-9a-f]{8}\)", "", stem) or stem
-    tail = f" (on disk {time.strftime('%Y-%m-%d', time.gmtime())} {which[:8]}){ext}"
-    room = 150 - len(os.fsencode(os.path.join("conflicts", where, tail)))
-    stem = os.fsencode(re.sub(r'[<>:"\\|?*\x00-\x1f]+', "-", stem))[:max(room, 8)]
-    copy = os.path.join(folder, "conflicts", where, stem.decode("utf-8", "ignore") + tail)
+    rel = os.path.relpath(path, folder).replace(os.sep, "/")
+    mark = f"on disk {time.strftime('%Y-%m-%d', time.gmtime())} {which[:8]}"
+    copy = os.path.join(folder, *copy_name(rel, mark).split("/"))
     if not os.path.exists(copy):
         os.makedirs(os.path.dirname(copy), exist_ok=True)
         tmp = f"{copy}.tmp"
