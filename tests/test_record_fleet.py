@@ -52,8 +52,8 @@ def test_no_edit_is_lost_when_the_power_goes_in_every_third_job(tmp_path):
     rows = [r for name in ("busy", "outages")
             for r in three(name, range(2), crash=.3, disk=tmp_path)]
     total = T.total(rows)
-    # A layout that was deleted in the moment before can come back: without a note of the edit
-    # nobody can tell that from one that something else has taken away.
+    # A layout that was deleted in the moment before can come back: the note that it was meant
+    # (gitnotes.deleted) is not flushed, so it may not be on the disk yet.
     lost = [op for r in rows for op in r["why"]["lost"]
             if not (op[0][0] == "lay" and op[1].startswith("DEL"))]
     assert not lost and not total["differ"] and not total["endless"], T.why(rows)
