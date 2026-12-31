@@ -278,8 +278,8 @@ def test_a_held_file_is_not_taken_back_for_the_others(pair, held):
     assert out.ok and out.behind == {"docs/1.md": "docs/1.md is open in another program"}
     assert not out.missing
     held.clear()
-    assert a.repo.late() == ["docs/1.md"] and a.read("docs/1.md") == b"new\n"
-    assert a.behind() == {} and a.repo.late() == [] and not a.repo.is_dirty()
+    assert a.repo.late().pulled == ["docs/1.md"] and a.read("docs/1.md") == b"new\n"
+    assert a.behind() == {} and a.repo.late().pulled == [] and not a.repo.is_dirty()
     assert b.repo.sync().ok and b.read("docs/1.md") == b"new\n"
 
 
@@ -294,7 +294,7 @@ def test_an_edit_of_a_held_file_is_not_lost(pair, held):
     a.write({"docs/1.md": b"mine\n" + long})
     assert a.repo.commit("two") is None
     held.clear()
-    assert a.repo.late() == ["docs/1.md"] and a.read("docs/1.md") == b"mine\n" + long + b"theirs\n"
+    assert a.repo.late().pulled == ["docs/1.md"] and a.read("docs/1.md") == b"mine\n" + long + b"theirs\n"
     assert a.repo.is_dirty() and a.repo.commit("three")
     assert a.git("show", "HEAD:docs/1.md").encode() == b"mine\n" + long + b"theirs\n"
 
@@ -349,10 +349,10 @@ def test_half_a_merge_is_never_committed(pair, monkeypatch):
     assert a.read("docs/3.md") is None and a.read("docs/1.md") == b"new\n" != a.read("docs/2.md")
     a.write({"README.md": b"mine\n"})
     assert a.repo.commit("mine")
-    assert a.repo.pulled == ["docs/1.md", "docs/2.md", "docs/3.md"]
+    assert a.repo.did.pulled == ["docs/1.md", "docs/2.md", "docs/3.md"]
     assert a.git("show", "--name-only", "--format=").split() == ["README.md"]
     assert a.git("log", "-1", "--format=%s", "HEAD~1") == "merge\n"
-    assert a.repo.commit("nothing") is None and a.repo.pulled == []
+    assert a.repo.commit("nothing") is None and a.repo.did.pulled == []
 
 
 def test_a_commit_that_cannot_finish_the_merge_does_nothing(pair, monkeypatch):
@@ -367,7 +367,7 @@ def test_a_commit_that_cannot_finish_the_merge_does_nothing(pair, monkeypatch):
     assert a.repo.commit("mine") is None and "a merge is not in the folder" in a.repo.last_error
     out = a.repo.sync()
     assert not out.ok and "a merge is not in the folder" in out.message
-    assert a.repo.late() == [] and a.git("rev-parse", "HEAD") == head
+    assert a.repo.late().pulled == [] and a.git("rev-parse", "HEAD") == head
     os.remove(a.path.parent / "a.taking")
     assert a.repo.sync().ok and a.read("docs/2.md") == b"new\n"
 
@@ -379,8 +379,8 @@ def test_late_never_raises(pair, monkeypatch, held):
     held.clear()
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(gitput.GitPut, "put", lambda *a, **kw: 1 / 0)
-        assert a.repo.late() == []
-    assert a.repo.late() == ["docs/1.md"]
+        assert a.repo.late().pulled == []
+    assert a.repo.late().pulled == ["docs/1.md"]
     assert ProjectRepo(str(a.path.parent / "no such project")).late() == []
 
 
@@ -390,9 +390,9 @@ def test_nothing_goes_in_while_a_person_resolves_a_conflict(pair, held):
     _bring(a, {"docs/1.md": b"new\n"})
     held.clear()
     (a.path / ".git" / "MERGE_HEAD").write_text(a.git("rev-parse", "HEAD"))
-    assert a.repo.late() == [] and a.behind()
+    assert a.repo.late().pulled == [] and a.behind()
     os.remove(a.path / ".git" / "MERGE_HEAD")
-    assert a.repo.late() == ["docs/1.md"]
+    assert a.repo.late().pulled == ["docs/1.md"]
 
 
 OLD = '''

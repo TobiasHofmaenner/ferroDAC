@@ -47,7 +47,7 @@ from .projectgit import _atomic_write, _on_disk
 from .projectlock import project_lock
 from .recordmerge import PROJECT, VERSION
 from .recordstate import _names_on_disk
-from .sharedstate import Side, classify, merge_file
+from .sharedstate import Side, classify, merge_file, to_switch_off
 from .sharedstate.files import DOCUMENT, TYPED
 from .wirecheck import contained
 
@@ -64,6 +64,7 @@ FLUSHES = 32                    # files flushed at the same time (one by one: 4 
 KEEP_FREE = 16 << 20            # bytes left on the disk
 GIVE_UP = 3600.0                # s; a merge that cannot be finished for so long is dropped
 _WHY = "putting in what git brought"
+PROCEDURES = "procedures/instances.json"
 _ZERO_MODE, _SUBMODULE, _LINK, _RUN = "000000", "160000", "120000", "100755"
 
 
@@ -89,6 +90,8 @@ class Report:
     merged_again: list = field(default_factory=list)    # were edited while the merge was made
     copies: list = field(default_factory=list)      # [(file, its copy in conflicts/)] of those
     aside: list = field(default_factory=list)       # (file, bytes, why) of a broken file
+    missing: list = field(default_factory=list)     # were gone, by nobody's wish: back again
+    switch_off: list = field(default_factory=list)  # procedures that were on here, now off
 
 
 #: Instead of a digest: it is not what the merge was made from; it is a folder; it is large,
@@ -118,6 +121,8 @@ class _Job:
     submodules: dict = field(default_factory=dict)  # {path: whether it is still there}
     merged_again: list = field(default_factory=list)
     copies: list = field(default_factory=list)
+    missing: list = field(default_factory=list)     # see Report, both
+    switch_off: list = field(default_factory=list)
     format: int = 1
 
     @classmethod
@@ -146,10 +151,12 @@ class GitPut:
     #: for the tests: called with the name of each step, before it
     probe: "Callable[[str], None]" = staticmethod(lambda step: None)
 
-    def __init__(self, git: "gitmerge.Git", folder: str, me: "Side | None" = None):
-        """``me``: who edits here, for an edit that is merged with the result."""
+    def __init__(self, git: "gitmerge.Git", folder: str, me: "Side | None" = None,
+                 switches: "Callable[[str, list, bool], list] | None" = None):
+        """``me``: who edits here, for an edit that is merged with the result. ``switches``: the
+        switches of the procedures (``ProjectRepo.switches``)."""
         self.git, self.folder = git, os.path.abspath(folder)
-        self.me = me or Side(version=VERSION)
+        self.me, self.switches = me or Side(version=VERSION), switches
         self.ready = gitnotes.path(folder, "merge")
         self.journal = gitnotes.path(folder, "merge.json")
         self.lock = project_lock(self.folder)
@@ -174,12 +181,15 @@ class GitPut:
                 files[rel] = before, after
         late = self._late(plan.commit)
         files.update(late)
+        job.missing = [r for r, n in gitnotes.behind(self.folder).items()
+                       if r in late and n["kind"] == "missing" and late[r][1]]
         for rel, (_before, after) in files.items():
             if not can_have(rel):
                 if after:
                     job.no[rel] = "name", f"{rel}: this PC cannot have a file of that name"
                 files[rel] = None, after        # (nor does it have one to delete)
         new = {r: after for r, (_b, after) in files.items() if after and r not in job.no}
+        job.switch_off = self._to_switch_off(plan.head, *files.get(PROCEDURES, (None, None)))
         self.probe("ready")
         try:
             shutil.rmtree(self.ready, ignore_errors=True)
@@ -207,6 +217,15 @@ class GitPut:
             raise
         self.probe("journal written")
         return self._carry_out(job, now, own)
+
+    def _to_switch_off(self, head: str, before: "tuple | None", after: "tuple | None") -> list:
+        """The procedures that are switched on on this PC, and that this makes other ones.
+        (``before`` is None also when the list was missing here: the user knows what was in it.)"""
+        if self.switches is None or after is None:
+            return []
+        before = before or self.git.tree(head).get(PROCEDURES)
+        ids = to_switch_off(*(e and self.git.blob(e[1]) for e in (before, after)))
+        return self.switches(self.folder, ids, False) if ids else []
 
     def _late(self, commit: str) -> dict:
         """The files that have not gone in so far: what the folder has is older than the branch."""
@@ -286,7 +305,7 @@ class GitPut:
 
     def _carry_out(self, job: _Job, now: dict, own: "Iterable[str]" = ()) -> Report:
         """Steps 3 to 7. ``now``: what ``_look`` has found."""
-        out = Report(job.head, job.commit)
+        out = Report(job.head, job.commit, switch_off=job.switch_off)
         todo, waits, rounds = job.files.keys() - job.no.keys(), list(HELD), ROUNDS
         while True:
             got = self._replace(job, todo, now, own)
@@ -331,6 +350,7 @@ class GitPut:
         out.behind = {rel: why for rel, (_kind, why) in job.no.items()}
         out.pulled = sorted(job.files.keys() - job.no.keys())
         out.merged_again, out.copies = job.merged_again, job.copies
+        out.missing = [rel for rel in job.missing if rel not in job.no]
         return out
 
     def _head(self) -> str:
@@ -581,6 +601,8 @@ class GitPut:
             elif not ready:
                 out.lost.append(rel)
             else:
+                if rel == PROCEDURES and job.switch_off and self.switches is not None:
+                    self.switches(self.folder, job.switch_off, True)
                 self._move_in(rel, twin)
         except PermissionError:
             out.held[rel] = f"{rel} is open in another program"
