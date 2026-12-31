@@ -24,7 +24,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterable
 
-from .sharedstate.files import TYPED, classify
+from .sharedstate.files import MANAGED, TYPED, classify
 
 FRESH = 60.0                # s; an older journal belongs to somebody who cannot go on
 
@@ -33,8 +33,9 @@ FRESH = 60.0                # s; an older journal belongs to somebody who cannot
 # The project's own files (layouts, settings) only ferroDAC deletes, and it notes that. People
 # delete the others with other programs, too. So these count as deleted, unless a whole lot is
 # gone at the same time:
-AT_ONCE = 5                 # so many of one folder of the project, and nothing is left in it
-SHARE = 0.5                 # or more than this part of all files (and no fewer than AT_ONCE)
+AT_ONCE = 5                 # so many of one folder of the project, and nothing is in it now
+SHARE = 0.5                 # or more than this part of all files (and no fewer than AT_ONCE);
+#                             or, however few there were, all that people had in the project
 
 
 def path(folder: str, *name: str) -> str:
@@ -118,22 +119,21 @@ def unmark(folder: str, rels: Iterable) -> None:
             pass
 
 
-def missing(gone: set, meant: set, every: Iterable) -> set:
+def missing(gone: set, meant: set, every: Iterable, new: Iterable = ()) -> set:
     """Those of the files ``gone`` from the folder that nobody has deleted. ``meant``: what
     is gone on purpose, by a mark or because it now has another name. ``every``: all files of
-    the last commit."""
+    the last commit; ``new``: those that have come since."""
     rest = {r for r in gone - meant if not r.startswith("conflicts/")}
     own = {r for r in rest if classify(r).name == TYPED}
     rest -= own
-    lost: set = set()
-    if len(rest) >= AT_ONCE:
-        every, tops = set(every), defaultdict(set)
-        for rel in every:
-            if "/" in rel:
-                tops[rel.partition("/")[0]].add(rel)
-        for files in tops.values():
-            if files <= gone and len(files & rest) >= AT_ONCE:
-                lost |= files & rest
-        if len(rest) > SHARE * len(every):
-            lost = rest
-    return own | lost
+    every = set(every)
+    here = (every | set(new)) - gone
+    if all(classify(r).name in (TYPED, MANAGED) or r.startswith("conflicts/") for r in here) \
+            or len(rest) >= AT_ONCE and len(rest) > SHARE * len(every):
+        return own | rest
+    in_use, folders = {r.partition("/")[0] for r in here if "/" in r}, defaultdict(set)
+    for rel in rest:
+        top, inside, _name = rel.partition("/")
+        if inside and top not in in_use:
+            folders[top].add(rel)
+    return own.union(*(files for files in folders.values() if len(files) >= AT_ONCE))

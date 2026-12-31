@@ -21,7 +21,7 @@ def folder(tmp_path):
     return str(tmp_path / "p")
 
 
-@pytest.mark.parametrize("gone, meant, lost", [
+@pytest.mark.parametrize("gone, meant, lost", [         # of ALL
     ({"docs/1.md"}, (), ()),                                    # people delete documents
     (DOCS - {"docs/1.md"}, (), ()),                             # tidied up, but one is left
     (DOCS, (), DOCS),                                           # the whole folder is away
@@ -40,9 +40,27 @@ def test_what_is_missing_though_nobody_has_deleted_it(gone, meant, lost):
     assert missing(set(gone), set(meant), ALL) == set(lost)
 
 
-def test_a_small_project_may_lose_more_than_half():
-    """Two of three files: that is a person who tidies up."""
-    assert missing({"a.md", "b.md"}, set(), {"a.md", "b.md", "c.md"}) == set()
+@pytest.mark.parametrize("gone, meant, new, lost", [
+    ({"a.md", "b.md"}, (), (), ()),                             # a person who tidies up
+    ({"a.md", "b.md", "docs/c.md"}, (), (), {"a.md", "b.md", "docs/c.md"}),    # nobody does that
+    ({"a.md", "b.md", "docs/c.md"}, {"a.md"}, (), {"b.md", "docs/c.md"}),
+    ({"a.md", "b.md", "docs/c.md"}, (), {"docs/new.md"}, ()),   # he has written another one
+    ({"a.md", "b.md", "docs/c.md"}, (), {"layouts/New.json"},   # (that was ferroDAC)
+     {"a.md", "b.md", "docs/c.md"}),
+])
+def test_a_small_project(gone, meant, new, lost):
+    """Less than five files are never "a whole lot". But if nothing is left of what people had
+    in the project, its folder was emptied: ferroDAC has written its own files again since."""
+    every = {*OWN, ".gitignore", "a.md", "b.md", "docs/c.md", "conflicts/a.md"}
+    assert missing(gone, set(meant), every, new) == set(lost)
+
+
+@pytest.mark.parametrize("new, lost", [
+    ({"data/new.csv"}, ()), ({"docs/new.md"}, DATA), ({"data.csv"}, DATA)])
+def test_the_files_of_a_folder_that_is_in_use_were_replaced(new, lost):
+    """Last week's tables are gone, and this week's are there."""
+    every = ALL | {f"media/{i}.jpg" for i in range(10)}
+    assert missing(set(DATA), set(), every, new) == set(lost)
 
 
 def test_the_marks_of_deleted_files(folder, tmp_path):

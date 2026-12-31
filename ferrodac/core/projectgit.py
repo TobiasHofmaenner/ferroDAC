@@ -823,7 +823,8 @@ class ProjectRepo:
                     else _documents(self._record_note())    # the hub has it, and no edit is unsent
                 lost = {rel for rel in gone if rel.startswith("layouts/") and rel in known}
             else:
-                lost = gitnotes.missing(gone, marks | self._moved(git, gone, head), head)
+                lost = gitnotes.missing(gone, marks | self._moved(git, gone, head), head,
+                                        {p for xy, p in staged if xy[0] == "A"})
             notes.update({rel: {"has": None, "kind": "missing", "why": f"{rel} was missing"}
                           for rel in sorted(lost)})
             entries = {rel: head.get(rel) for rel in notes}
@@ -869,7 +870,10 @@ class ProjectRepo:
 
     def _tidy_marks(self) -> None:
         """A mark goes when nobody can take its file for missing any more: it is there again, or
-        neither the last commit nor the hub's record has it. Never raises: the commit is made."""
+        neither the last commit nor the hub's record has it. Never raises: the commit is made.
+
+        While the hub has not answered our last publish, or a record is going in, nobody knows
+        yet what the hub's record has (recordstate.py, the notes ``sent`` and ``taking``)."""
         from .gitput import Names
         try:
             if not (marks := gitnotes.marks(self.path)):
@@ -880,6 +884,9 @@ class ProjectRepo:
                 known = git.tree("HEAD").keys() | _documents(self._record_note()).keys()
             finally:
                 git.close()
+            if any(os.path.exists(f"{os.path.abspath(self.path)}.{note}")
+                   for note in ("sent", "taking")):
+                known |= marks
             # (whoever deletes a file marks it and deletes it in one hold of the lock)
             with project_lock(self.path).hold("tidying up notes of deleted files"):
                 there = Names(self.path)

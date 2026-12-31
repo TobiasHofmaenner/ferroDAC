@@ -136,6 +136,25 @@ def test_deleted_for_everybody_after_all(pair):
     assert "layouts/Old.json" not in a.committed() and gitnotes.marks(str(a.path)) == set()
 
 
+@pytest.mark.parametrize("note", ["sent", "taking"])
+def test_a_mark_stays_while_nobody_knows_what_the_hub_has(pair, note):
+    """A layout was published, and the link was gone before the hub answered; then it was
+    deleted. When the hub is back its record has the layout, and only the mark says that it is
+    not missing here."""
+    a, _b = pair
+    a.write({"layouts/New.json": _layout("New"), "layouts/Again.json": _layout("Again")})
+    assert a.repo.commit("one")
+    waits = a.path.parent / f"a.{note}"
+    waits.write_text("{}")
+    _delete(a, "layouts/New.json", "layouts/Again.json")
+    a.write({"layouts/Again.json": _layout("Again")})
+    assert a.repo.commit("two") and "layouts/New.json" not in a.committed()
+    assert gitnotes.marks(str(a.path)) == {"layouts/New.json"}      # (the other one is there)
+    waits.unlink()
+    a.write({"README.md": b"mine\n"})
+    assert a.repo.commit("three") and gitnotes.marks(str(a.path)) == set()
+
+
 def test_a_missing_file_that_the_user_puts_back(pair):
     a, _b = pair
     a.write({"layouts/Old.json": None})
@@ -162,6 +181,33 @@ def test_a_folder_that_was_wiped(pair):
     assert a.repo.commit("x") is None and "project.json is missing" in a.repo.last_error
     assert a.git("rev-parse", "HEAD") == head
     assert b.repo.sync().ok and b.committed() == FILES.keys()
+
+
+def test_a_small_project_is_wiped(pair):
+    """With the app closed, and .git, which one does not see, stays. At the next start the
+    hub's record brings the project's own files back, and nothing else is known of it."""
+    a, b = pair
+    files = {f"docs/{i}.md" for i in (0, 1)} | {"README.md"}
+    _delete(b, *(f"docs/{i}.md" for i in range(2, 6)))
+    assert b.repo.sync().ok and a.repo.sync().ok and a.committed() == {*files, *(
+        rel for rel in FILES if rel.endswith(".json"))}
+    for rel in files:
+        (a.path / rel).unlink()
+    out = a.repo.sync()
+    assert out.ok and set(out.missing) == files and all(a.read(rel) == FILES[rel] for rel in files)
+
+
+def test_the_files_of_a_folder_are_replaced(pair):
+    """By as many others: it is no folder that somebody has lost."""
+    a, b = pair
+    b.write({f"media/{i}.jpg": b"%d" % i for i in range(9)})
+    assert b.repo.sync().ok and a.repo.sync().ok
+    a.write({**{f"docs/{i}.md": None for i in range(6)},
+             **{f"docs/new-{i}.md": b"new %d\n" % i for i in range(6)}})
+    out = a.repo.sync()
+    assert out.ok and not out.missing and b.repo.sync().ok
+    assert {r for r in b.committed() if r.startswith("docs/")} == {
+        f"docs/new-{i}.md" for i in range(6)}
 
 
 @pytest.mark.parametrize("rel", ["docs", "layouts/Main.json"])
