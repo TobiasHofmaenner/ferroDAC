@@ -290,7 +290,7 @@ def test_git_is_not_in_between(doc, tmp_path, monkeypatch, save):
 
 def test_a_long_document_does_not_hold_the_user_interface(doc):
     """The save runs in the GUI thread. 5,000 lines, half of them empty; what a merge of
-    many changes takes: test_sharedstate_text3.py."""
+    many changes takes: test_text3.py."""
     lines = [f"line {i}" if i % 2 else "" for i in range(5000)]
     base = "\n".join(lines)
     mine, theirs = base.replace("line 4001", "typed"), base.replace("line 701", "by Bob")
