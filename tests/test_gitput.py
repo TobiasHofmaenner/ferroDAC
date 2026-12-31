@@ -556,10 +556,17 @@ def test_no_file_gets_into_git(bench):
     assert odd[1] in names <= out.behind.keys() and not (bench.path / "docs" / "git~1").exists()
     assert (long in out.behind) == (bench.read(long) is None)
     assert GitPut(bench.git, str(bench.path)).late() is None
-    bench.write({odd[1]: b"no\n"})                      # (as if Windows had taken .git for it)
     assert not bench.put(bench.plan(dict.fromkeys([*names, long]))).behind
     assert bench.read(".git/config") == config and bench.left() == []
-    assert bench.read(odd[1]) == b"no\n"
+
+
+def test_no_file_is_deleted_in_git(bench):
+    """Where "git~1" is another name of .git, the file is there and nobody has noted anything."""
+    rel = "docs/git~1/config"
+    bench.put(bench.plan({rel: b"same\n"}))
+    os.remove(bench.path / ".git" / "ferrodac" / "behind.json")
+    bench.write({rel: b"same\n"})
+    assert not bench.put(bench.plan({rel: None})).behind and bench.read(rel) == b"same\n"
 
 
 def test_two_names_that_are_one_file_here(bench, tmp_path):

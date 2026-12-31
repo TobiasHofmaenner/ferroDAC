@@ -77,6 +77,18 @@ archive.archive_project(types.SimpleNamespace(path="hub/p1"), "p1.zip")
 with zipfile.ZipFile("p1.zip") as z:
     out["archive"] = {n: hashlib.sha1(z.read(n)).hexdigest() for n in z.namelist()}
 
+# (nobody else has this project: what is gone is deleted, as always. And a commit starts no
+# more programs than before: on Windows each takes 30 ms and more)
+put("hub/p1", "layouts/A.json", "{}\n"), put("hub/p1", "layouts/B.json", "{}\n")
+started, real = [], projectgit.run_hidden
+projectgit.run_hidden = lambda cmd, **kw: started.append(1) or real(cmd, **kw)
+repo.commit("two layouts")
+projectgit.run_hidden = real
+out["git processes"] = len(started)
+for name in ("layouts/A.json", "project.json"):
+    os.remove("hub/p1/" + name)
+out["deleted"] = [bool(repo.commit("gone")), state(repo)]
+
 projectgit.run_hidden(["git", "init", "-q", "--bare", "-b", "main", "origin.git"], check=True)
 a, b, c = (projectgit.ProjectRepo(n) for n in "abc")
 put("a", "layouts/Main.json", "base\n"), put("a", "notes.txt", "base\n")

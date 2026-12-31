@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -16,6 +17,7 @@ import pytest
 from ferrodac.core import gitbase, gitmerge, gitnotes, gitput, projectgit
 from ferrodac.core.projectgit import ProjectRepo
 from ferrodac.core.recordmerge import record_of
+from tests.harness import fleet
 
 PROJECT = json.dumps({"id": "p1", "name": "Bakeout", "version": 7}).encode()
 SOURCES = b'{"sources": [{"key": "a/1"}]}'
@@ -356,6 +358,47 @@ def test_nothing_goes_in_while_a_person_resolves_a_conflict(pair, held):
     assert a.repo.late() == [] and a.behind()
     os.remove(a.path / ".git" / "MERGE_HEAD")
     assert a.repo.late() == ["docs/1.md"]
+
+
+OLD = '''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from ferrodac.core.projectgit import ProjectRepo
+repo = ProjectRepo(sys.argv[2])
+open(sys.argv[2] + "/README.md", "w").write("in 1.4.6")
+done = repo.sync(message="in 1.4.6")
+print(json.dumps([done.ok, done.message, repo.is_dirty()]))
+'''
+
+
+@pytest.mark.parametrize("half", [False, True])
+def test_back_to_1_4_6_and_here_again(pair, held, half):
+    """It knows nothing of these notes, and commits what is in the folder. Nothing hinders it,
+    and the notes do not count any more after that."""
+    if why := fleet.available("1.4.6"):
+        pytest.skip(why)
+    a, b = pair
+    held.add("1.md")
+    news = {"docs/0.md": b"new\n", "docs/1.md": b"new\n", "docs/2.md": b"new\n"}
+    if half:
+        with pytest.MonkeyPatch.context() as mp:
+            _dies_at(mp, "file docs/2.md")
+            with pytest.raises(Dies):
+                _bring(a, news)
+    else:
+        _bring(a, news)
+    held.clear()
+    r = subprocess.run([sys.executable, "-c", OLD, str(fleet.source("1.4.6")), str(a.path)],
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and json.loads(r.stdout)[::2] == [True, False], r.stderr + r.stdout
+    out = a.repo.sync()
+    assert out.ok and not out.behind and not out.missing and not a.repo.is_dirty()
+    a.write({"README.md": b"here again\n"})
+    assert a.repo.sync().ok and b.repo.sync().ok
+    left = set(os.listdir(gitnotes.path(str(a.path))))
+    assert not left & {"merge.json", "behind.json", "merge"}, left
+    assert all(a.read(r) == b.read(r) for r in FILES) and a.read("README.md") == b"here again\n"
+    assert a.read("docs/0.md") == b"new\n"
 
 
 # -- the line ----------------------------------------------------------------------------------------------
