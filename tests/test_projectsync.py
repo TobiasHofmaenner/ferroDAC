@@ -2,6 +2,8 @@
 a sync, how it coalesces, backs off and reports. Real git repos (a bare "hub" repo
 and clones), the app's GitOpQueue over a fake TaskRunner the test completes."""
 
+import json
+import os
 import subprocess
 import time
 import types
@@ -108,6 +110,7 @@ def _rig(qapp, tmp_path, monkeypatch, connected=True, backup_dir=""):
     from ferrodac.ui.gitqueue import GitOpQueue
     from ferrodac.ui.projectsync import ProjectSyncService
     monkeypatch.setattr(ProjectSyncService, "COMMIT_DEBOUNCE_MS", 20)
+    monkeypatch.setattr(ProjectSyncService, "SPREAD_S", 0.0)    # (its own test has it)
     bare = _bare(tmp_path)
     folder = tmp_path / "proj"
     folder.mkdir()
@@ -121,7 +124,7 @@ def _rig(qapp, tmp_path, monkeypatch, connected=True, backup_dir=""):
     runner = FakeRunner()
     ops = GitOpQueue(runner)
     hub = FakeHub()
-    statuses, synced = [], []
+    statuses, notices, synced = [], [], []
     kw = {"backup_dir": str(backup_dir)} if backup_dir else {}
     if backup_dir:                       # the backup keeps the store's free-space
         from ferrodac.store import retention   # floor: not the runner's disk size
@@ -129,12 +132,13 @@ def _rig(qapp, tmp_path, monkeypatch, connected=True, backup_dir=""):
     svc = ProjectSyncService(ops, mgr, hub, identity=lambda: ("Ada", "ada@example.com"),
                              allow_local=True, **kw)
     svc.status.connect(statuses.append)
+    svc.notice.connect(notices.append)
     svc.synced.connect(lambda pid, files: synced.append((pid, list(files))))
     svc.set_connected(connected)
     runner.complete_all()                                 # the connect-time sync
     return types.SimpleNamespace(svc=svc, runner=runner, mgr=mgr, hub=hub, repo=repo,
                                  folder=folder, bare=bare, other=other, statuses=statuses,
-                                 synced=synced, ProjectRepo=ProjectRepo)
+                                 notices=notices, synced=synced, ProjectRepo=ProjectRepo)
 
 
 def test_connect_syncs_the_active_project_and_sets_its_remote(qapp, tmp_path, monkeypatch,
@@ -290,29 +294,21 @@ def _colleague_pushes(r, rel, text):
     assert ro.sync().ok
 
 
-def _write_before_each_merge(r, monkeypatch, rel, times=10 ** 9):
-    """The project's file is written just before git merges, ``times`` times (through
-    the class: the service's repo is made on its worker). Returns the writes made."""
-    real, wrote = r.ProjectRepo._git, []
-
-    def spy(repo, *args, **kw):
-        if "merge" in args and "FETCH_HEAD" in args and repo.path == str(r.folder) \
-                and len(wrote) < times:
-            wrote.append(1)
-            (r.folder / rel).write_text(f"mine {len(wrote)}\n")
-        return real(repo, *args, **kw)
-    monkeypatch.setattr(r.ProjectRepo, "_git", spy)
-    return wrote
-
-
 def test_a_write_during_a_sync_is_no_error_for_the_user(qapp, tmp_path, monkeypatch,
                                                         git_isolated, caplog):
-    """A record or a rename written while the sync merges: synced, nothing said but
-    what a sync always says; the log has the retry. (It was "Project sync: Not
-    synced: the merge did not complete", the chip, and five minutes without a sync.)"""
+    """A rename written while the sync merges: synced, nothing said but what a sync always
+    says; the log has the retry."""
+    from ferrodac.core.gitput import GitPut
     r = _rig(qapp, tmp_path, monkeypatch)
-    _colleague_pushes(r, "project.json", '{"v": 2}\n')
-    _write_before_each_merge(r, monkeypatch, "project.json", times=1)
+    _colleague_pushes(r, "project.json", '{"description": "theirs"}\n')
+    put, wrote = GitPut.put, []
+
+    def spy(self, plan, *a, **kw):
+        if not wrote:
+            wrote.append(1)
+            (r.folder / "project.json").write_text('{"name": "mine"}\n')
+        return put(self, plan, *a, **kw)
+    monkeypatch.setattr(GitPut, "put", spy)
     r.statuses.clear()
     caplog.set_level("INFO", "ferrodac")
     assert r.svc.touch("p1", "activate")
@@ -320,21 +316,24 @@ def test_a_write_during_a_sync_is_no_error_for_the_user(qapp, tmp_path, monkeypa
     assert r.svc.synced_this_session("p1") and not r.svc.last_error("p1")
     assert r.svc.attention("p1") == ("", "") and not r.svc.deferred("p1")
     assert len(r.statuses) == 1 and "synced with the hub" in r.statuses[0], r.statuses
-    assert "committed and merged again 1 time" in caplog.text
+    assert r.notices == [] and "merged again 1 time" in caplog.text
     ro = r.ProjectRepo(str(r.other))
-    assert ro.sync().ok and (r.other / "project.json").read_text() == "mine 1\n"
+    assert ro.sync().ok
+    for folder in (r.folder, r.other):
+        assert json.loads((folder / "project.json").read_text()) == {
+            "name": "mine", "description": "theirs"}
 
 
-def test_a_sync_outrun_by_writes_runs_again_in_seconds(qapp, tmp_path, monkeypatch,
-                                                       git_isolated):
-    """The file is written before every merge, so the sync gives up: no error and no
-    back-off, the sync is armed again for a few seconds later and then succeeds. The
-    user is told once when it happens three times in a row; it is still retried."""
-    from ferrodac.core import projectgit
-    monkeypatch.setattr(projectgit, "SETTLE_QUIET_S", 0.0)
+def test_a_sync_that_somebody_is_in_the_way_of_runs_again_in_seconds(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    """Another git program is at work in the folder: no error and no back-off, the sync is
+    armed again for a few seconds later and then succeeds. The user is told once when it
+    happens three times in a row; it is still retried."""
     r = _rig(qapp, tmp_path, monkeypatch)
     _colleague_pushes(r, "project.json", '{"v": 2}\n')
-    _write_before_each_merge(r, monkeypatch, "project.json")
+    (r.folder / "mine.txt").write_text("x")
+    lock = r.folder / ".git" / "index.lock"
+    lock.write_text("")
     r.statuses.clear()
     r.svc._defer("p1", 25.0)                              # a nudge armed one for later
     assert r.svc.sync("p1", "test")
@@ -350,12 +349,12 @@ def test_a_sync_outrun_by_writes_runs_again_in_seconds(qapp, tmp_path, monkeypat
         r.runner.complete_all()
         assert r.svc.deferred("p1"), n
         assert len(r.statuses) == (0 if n == 2 else 1), (n, r.statuses)
-    assert r.statuses == ["Project sync: Not synced: project.json is still being "
-                          "written here."]
+    assert r.statuses == ["Project sync: Not synced: another git program is working in this "
+                          "folder"]
     assert 5500 < timer.remainingTime() <= 33000
-    assert "project.json is still being written" in r.svc.attention("p1")[0]
+    assert "another git program is working" in r.svc.attention("p1")[0]
     assert "Next try in a few seconds" in r.svc.describe("p1")
-    monkeypatch.undo()                                    # the writer has finished
+    lock.unlink()                                         # it has finished
     timer.timeout.emit()
     r.runner.complete_all()
     assert not r.svc.last_error("p1") and r.svc.attention("p1") == ("", "")
@@ -365,44 +364,34 @@ def test_a_sync_outrun_by_writes_runs_again_in_seconds(qapp, tmp_path, monkeypat
 @pytest.mark.parametrize("end", ["outrun", "push fails"])
 def test_a_sync_that_fails_after_a_merge_still_announces_the_files(
         qapp, tmp_path, monkeypatch, git_isolated, end):
-    """The colleague's project.json was merged, then the sync gave up (written to at its
-    second merge) or the push failed: the app hears of the file all the same, once. It
-    kept the old one in memory, and the next rename here wrote that back."""
-    from ferrodac.core import projectgit
-    monkeypatch.setattr(projectgit, "SETTLE_QUIET_S", 0.0)
+    """The colleague's project.json was merged, then another git program was in the way, or the
+    push failed: the app hears of the file all the same, once. It kept the old one in memory,
+    and the next rename here wrote that back."""
     r = _rig(qapp, tmp_path, monkeypatch)
     _colleague_pushes(r, "project.json", '{"name": "renamed"}\n')
-    _colleague_pushes(r, "shared.md", "1\n")
     (r.folder / "mine.md").write_text("x\n")
-    real, op, merges, pushes = r.ProjectRepo._git, r.ProjectRepo._remote_op, [], []
-
-    def git(repo, *args, **kw):
-        if "merge" in args and "FETCH_HEAD" in args and repo.path == str(r.folder):
-            merges.append(1)
-            if len(merges) > 1:
-                (r.folder / "shared.md").write_text(f"mine {len(merges)}\n")
-        return real(repo, *args, **kw)
+    op, lock = r.ProjectRepo._remote_op, r.folder / ".git" / "index.lock"
 
     def remote(repo, *args, **kw):
         if args[0] == "push" and repo.path == str(r.folder):
-            pushes.append(1)
             if end == "push fails":
                 return False, "fatal: unable to access the hub"
-            if len(pushes) == 1:
+            if not lock.exists():
                 _colleague_pushes(r, "shared.md", "2\n")
+                (r.folder / "mine.md").write_text("y\n")
+                lock.write_text("")
         return op(repo, *args, **kw)
-    monkeypatch.setattr(r.ProjectRepo, "_git", git)
     monkeypatch.setattr(r.ProjectRepo, "_remote_op", remote)
     r.synced.clear()
-    during = []
-    r.svc.synced.connect(lambda pid, _f: during.append(
-        (r.svc.in_flight(pid), r.svc.deferred(pid), bool(r.svc.last_error(pid)))))
+    # what the app does with the files asks for another sync: that one comes afterwards
+    r.svc.synced.connect(lambda pid, _files: r.svc.touch(pid, "activate"))
     assert r.svc.sync("p1", "test")
     r.runner.complete_all()
-    assert r.synced == [("p1", ["project.json", "shared.md"])]
-    # … when the sync's end is settled: what the app does with them may ask for another
-    assert during == [(False, True, False) if end == "outrun" else (False, False, True)]
+    assert r.synced == [("p1", ["project.json"])]
+    assert (r.svc.in_flight("p1"), r.svc.deferred("p1"), bool(r.svc.last_error("p1"))) == \
+        ((False, True, False) if end == "outrun" else (False, False, True))
     monkeypatch.undo()
+    lock.unlink(missing_ok=True)
     r.svc._fail_until.clear()
     assert r.svc.sync("p1", "test")
     r.runner.complete_all()
@@ -589,13 +578,13 @@ def test_the_hub_credential_is_only_used_for_the_hubs_own_repo():
 
 def test_a_remote_set_by_hand_is_synced_without_the_hub_token(
         qapp, tmp_path, monkeypatch, git_isolated):
-    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.core.projectgit import ProjectRepo, SyncResult
     r = _rig(qapp, tmp_path, monkeypatch)
     pid = "c5560ed5" + "1" * 24
     hub_url = f"https://hub.invalid/ferrodac/{pid}.git"
     r.hub.git_credential = lambda p: (hub_url, "ferrodac", "TOKEN")
     ran = []
-    monkeypatch.setattr(ProjectRepo, "sync", lambda self, *a, **k: ran.append(a))
+    monkeypatch.setattr(ProjectRepo, "sync", lambda self, *a, **k: ran.append(a) or SyncResult(True, "Pushed."))
     (tmp_path / "byhand").mkdir()
     r.mgr.add(pid, tmp_path / "byhand", "By hand", remote="https://example.com/lab/d.git")
     assert r.svc.touch(pid, "activate")
@@ -608,20 +597,191 @@ def test_a_remote_set_by_hand_is_synced_without_the_hub_token(
     assert ran[-1] == (("ferrodac", "TOKEN"),)
 
 
-def test_the_status_line_names_what_a_merge_resolved(qapp, tmp_path, monkeypatch,
-                                                     git_isolated):
+def test_what_a_merge_has_to_say_is_said_once(qapp, tmp_path, monkeypatch, git_isolated):
+    """Both have changed the same table: this PC's stays, and the user hears where the other
+    one is. The next syncs have nothing to say about it."""
+    from ferrodac.core import projectgit
     r = _rig(qapp, tmp_path, monkeypatch)
-    msg = "Merged (kept this copy of project.json). Pushed."
-    assert r.svc._summary("p1", [], True, msg) == (
-        "Project One: synced with the hub (changes published) — kept this copy of "
-        "project.json.")
-    msg = ("Merged (took the hub's copy of README.md; this PC's copy is saved as "
-           "README (copy from lab 2026-12-15).md).")
-    assert r.svc._summary("p1", ["README.md"], False, msg) == (
-        "Project One: synced with the hub (1 file arrived) — took the hub's copy of "
-        "README.md; this PC's copy is saved as README (copy from lab 2026-12-15).md.")
-    assert r.svc._summary("p1", [], True, "Pushed.") == (
-        "Project One: synced with the hub (changes published)")
+    _colleague_pushes(r, "table.csv", "a\n")
+    assert r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    monkeypatch.setattr(projectgit, "bench_id", lambda: "ferrodac@lab-2")
+    _colleague_pushes(r, "table.csv", "theirs\n")
+    monkeypatch.undo()
+    (r.folder / "table.csv").write_text("mine\n")
+    r.statuses.clear()
+    for _ in range(3):
+        r.svc._last.clear()
+        assert r.svc.sync("p1", "test")
+        r.runner.complete_all()
+        (r.folder / "more.txt").write_text(str(time.monotonic()))
+    [copy] = (r.folder / "conflicts").iterdir()
+    assert copy.read_text() == "theirs\n" and (r.folder / "table.csv").read_text() == "mine\n"
+    assert r.notices == ["Project One: Both sides had changed table.csv. This PC's version stays; "
+                         f"the one from lab-2 is in conflicts/{copy.name}."]
+    assert not any("table.csv" in line for line in r.statuses)
+
+
+# -- files that another program has open ----------------------------------------------
+
+@pytest.fixture
+def held(monkeypatch):
+    """The paths in it cannot be replaced, as on Windows while a program has them open."""
+    paths, replace = set(), os.replace
+
+    def refuse(src, dst, **kw):
+        if {str(src), str(dst)} & paths:
+            raise PermissionError(13, "The process cannot access the file", str(dst))
+        return replace(src, dst, **kw)
+    monkeypatch.setattr(os, "replace", refuse)
+    return paths
+
+
+def test_a_file_that_is_open_elsewhere_follows_when_it_is_closed(
+        qapp, tmp_path, monkeypatch, git_isolated, held):
+    """Everything else is synced, the user hears it once, and the file is tried again without
+    a sync. So it also arrives when the hub is gone meanwhile."""
+    from ferrodac.ui.projectsync import ProjectSyncService
+    monkeypatch.setattr(ProjectSyncService, "LATE_S", (0.02, 0.05))
+    r = _rig(qapp, tmp_path, monkeypatch)
+    _colleague_pushes(r, "table.csv", "1\n")
+    assert r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    r.synced.clear()
+    _colleague_pushes(r, "table.csv", "2\n")
+    _colleague_pushes(r, "notes.txt", "n\n")
+    held.add(str(r.folder / "table.csv"))
+    for _ in range(2):                                    # the second time there is no news
+        assert r.svc.sync("p1", "test")
+        r.runner.complete_all()
+    assert r.synced == [("p1", ["notes.txt"])] and not r.svc.last_error("p1")
+    open_ = ("Project One: table.csv is open in another program. Everything else is synced; "
+             "this file follows when it is closed.")
+    assert r.notices == [open_]
+    r.svc.set_connected(False)
+    for _ in range(3):                                    # it is still open
+        assert _pump(qapp, lambda: bool(r.runner.pending()))
+        r.runner.complete_all()
+    assert r.notices == [open_] and (r.folder / "table.csv").read_text() == "1\n"
+    held.clear()
+    assert _pump(qapp, lambda: bool(r.runner.pending()))
+    r.runner.complete_all()
+    assert (r.folder / "table.csv").read_text() == "2\n"
+    assert r.synced[1:] == [("p1", ["table.csv"])]
+    assert r.notices[1:] == ["Project One: table.csv is up to date now."]
+    assert not _pump(qapp, lambda: bool(r.runner.pending()), 0.2)      # and that was it
+
+
+def test_a_file_that_was_open_when_the_app_was_closed(qapp, tmp_path, monkeypatch, git_isolated,
+                                                      held):
+    """The next start looks for it, whether the hub can be reached or not."""
+    r = _rig(qapp, tmp_path, monkeypatch)
+    _colleague_pushes(r, "table.csv", "1\n")
+    held.add(str(r.folder / "table.csv"))
+    (r.folder / "table.csv").write_text("")               # (so that there is a file to hold)
+    assert r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    r.svc.look_for_rests()
+    assert len(r.runner.pending()) == bool(r.repo.behind())
+
+
+# -- files that were missing ------------------------------------------------------------
+
+def _button(r):
+    from ferrodac.ui.projectsync import PutBackButton
+    return PutBackButton(r.svc, lambda: "p1")
+
+
+def _answer(monkeypatch, text):
+    """The next question of the app is answered with the button ``text``."""
+    from qtpy.QtWidgets import QMessageBox
+    asked = []
+
+    def execute(box):
+        asked.append(box.text())
+        button = next(b for b in box.buttons() if b.text() == text)
+        monkeypatch.setattr(QMessageBox, "clickedButton", lambda _box: button)
+    monkeypatch.setattr(QMessageBox, "exec", execute)
+    return asked
+
+
+@pytest.mark.parametrize("answer", ["Delete for everybody", "Keep them", "Later"])
+def test_a_file_that_went_missing_comes_back_and_the_user_can_delete_it(
+        qapp, tmp_path, monkeypatch, git_isolated, answer):
+    r = _rig(qapp, tmp_path, monkeypatch)
+    (r.folder / "layouts").mkdir()
+    lost, theirs = (f / "layouts" / "Main.json" for f in (r.folder, r.other))
+    lost.write_text("{}\n")
+    assert r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    _colleague_pushes(r, "notes.txt", "n\n")
+    button = _button(r)
+    lost.unlink()                     # with the file manager
+    r.synced.clear()
+    assert button.isHidden() and r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    assert lost.read_text() == "{}\n"
+    assert [sorted(files) for _pid, files in r.synced] == [["layouts/Main.json", "notes.txt"]]
+    assert r.notices == ["Project One: A file was missing in the project's folder, and nobody "
+                         "deleted it in ferroDAC: layouts/Main.json. It is put back."]
+    assert not button.isHidden() and button.text() == "1 missing file put back…"
+    asked = _answer(monkeypatch, answer)
+    button.click()
+    assert len(asked) == 1 and "layouts/Main.json" in asked[0]
+    assert button.isHidden() == (answer != "Later")
+    r.runner.complete_all()
+    deleted = answer == "Delete for everybody"
+    assert lost.exists() != deleted
+    r.svc.sync("p1", "test")                              # and it does not come back
+    r.runner.complete_all()
+    assert lost.exists() != deleted
+    ro = r.ProjectRepo(str(r.other))
+    assert ro.sync().ok and theirs.exists() != deleted
+    if deleted:
+        assert r.synced[1:] == [("p1", ["layouts/Main.json"])]
+        assert r.notices[1:] == ["Project One: layouts/Main.json deleted for everybody."]
+
+
+# -- not all at the same time, and the record first ---------------------------------------
+
+def test_what_all_benches_hear_at_once_they_do_not_all_sync_at_once(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    from ferrodac.ui import projectsync
+    r = _rig(qapp, tmp_path, monkeypatch)
+    r.svc.SPREAD_S, waits = 3.0, []
+    monkeypatch.setattr(projectsync.random, "uniform", lambda a, b: waits.append((a, b)) or 2.0)
+    r.svc._last.clear()
+    assert r.svc.touch("p1", "records") and not r.runner.pending()
+    assert waits == [(0, 3.0)] and 1000 < r.svc._deferred["p1"].remainingTime() <= 2200
+    # what a person does here does not wait
+    assert r.svc.touch("p1", "activate") and len(r.runner.pending()) == 1
+    r.runner.complete_all()
+    r.svc.after_commit("p1")
+    assert _pump(qapp, lambda: bool(r.runner.pending()), 1.0) and len(waits) == 1
+    r.runner.complete_all()
+    r.svc.set_connected(False)
+    r.svc.set_connected(True)                               # the hub is back, for all of them
+    assert r.svc.deferred("p1") and not r.runner.pending() and len(waits) == 2
+
+
+def test_an_edit_that_is_on_its_way_to_the_hub_goes_before_the_files(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    """Else git's merge would not know that record yet. But not for ever: a hub that does not
+    answer does not stop the files."""
+    r = _rig(qapp, tmp_path, monkeypatch)
+    r.svc.RECORD_WAIT_S, r.svc.RECORD_TRIES = 0.01, 3
+    sending = [True]
+    r.svc.records = types.SimpleNamespace(sending=lambda pid: sending[0], busy=lambda pid: False,
+                                          problem=lambda pid: ("", ""), closed=lambda *a: None)
+    assert r.svc.sync("p1", "test") and not r.runner.pending()
+    sending[0] = False                                      # the hub has it
+    assert _pump(qapp, lambda: len(r.runner.pending()) == 1)
+    r.runner.complete_all()
+    sending[0] = True
+    n = len(r.runner.calls)
+    assert r.svc.sync("p1", "test") and len(r.runner.calls) == n
+    assert _pump(qapp, lambda: len(r.runner.calls) == n + 1)
+    r.runner.complete_all()
 
 
 def test_needs_hub_credential_only_for_the_hubs_own_repo():
@@ -796,7 +956,6 @@ def _bundles(folder):
 
 def test_the_first_sync_backs_the_clone_up_and_says_so_once(qapp, tmp_path, monkeypatch,
                                                             git_isolated):
-    import json
     backup_dir = tmp_path / "data" / "pre-1.5.0"
     r = _rig(qapp, tmp_path, monkeypatch, backup_dir=backup_dir)
     [bundle] = _bundles(backup_dir)                       # the connect-time sync
@@ -906,21 +1065,14 @@ def test_the_first_sync_backup_keeps_the_stores_free_space_floor(
     assert _bundles(backup_dir) == []
 
 
-def test_the_automatic_sync_merges_the_channel_colours_key_by_key(
-        qapp, tmp_path, monkeypatch, git_isolated):
-    """Both benches add channel colours (here: the file appears on both sides): git
-    conflicts on the file and keeps ours, which would drop the colleague's colours
-    on every bench. The automatic sync merges it key by key, publishes the result at
-    once, and its status line says that the channel colours changed."""
-    import json
-
+def test_the_automatic_sync_merges_the_channel_colours(qapp, tmp_path, monkeypatch, git_isolated):
+    """Both benches add channel colours (here: the file appears on both sides). Everybody gets
+    all of them, and the status line says that the colours of the charts can change."""
     from ferrodac.core import channelcolors as cc
-    from ferrodac.ui.projectsync import sync_project
     r = _rig(qapp, tmp_path, monkeypatch)
     r.ProjectRepo.clone(str(r.bare), str(r.other), allow_local=True)
-    ro = r.ProjectRepo(str(r.other))
     assert cc.write(str(r.other), {"dev/a": "#4fc3f7", "dev/b": "#ff8a65"}).wrote
-    assert sync_project(ro).ok
+    assert r.ProjectRepo(str(r.other)).sync().ok
     assert cc.write(str(r.folder), {"dev/c": "#81c784"}, keep_existing=True).wrote
     assert r.svc.touch("p1", "activate")
     r.runner.complete_all()
@@ -929,7 +1081,6 @@ def test_the_automatic_sync_merges_the_channel_colours_key_by_key(
                             capture_output=True, text=True, check=True).stdout
     assert json.loads(origin)["colors"] == want
     assert cc.read(str(r.folder)).colors == want and not r.repo.is_dirty()
-    assert r.synced == [("p1", ["source_colors.json"])]
-    assert r.statuses[-1] == (
-        "Project One: synced with the hub (1 file arrived, channel colours updated, "
-        "changes published) — merged the channel colours key by key.")
+    assert r.synced == [("p1", ["source_colors.json"])] and r.notices == []
+    assert r.statuses[-1] == ("Project One: synced with the hub (1 file arrived, channel colours "
+                              "updated, changes published)")

@@ -36,6 +36,8 @@ from . import recordmerge as R
 from .sharedstate import classify, dump
 from .sharedstate.text import loose, read
 
+COLOURS = "source_colors.json"
+
 #: Whether a commit that holds what record N says and nothing else says that, too:
 #: ``ferroDAC-Record: N exact``. A bench that was away gets only the newest record; from such
 #: commits it learns the ones in between. The word is in the history for good, so the project's
@@ -268,6 +270,8 @@ class Typed:
         if rel == R.PROJECT:            # only what a record says of it, or a state from a record
             rec = R.record_of({rel: raw}, {}, 0)        # and one from a commit never are the same
             raw = R.documents(rec)[rel] if rec["id"] else raw
+        if rel == COLOURS:                      # (nobody is asked about a colour, so none is a
+            return Said(values, {}, values, values)     # fact. And yet they are all there is)
         return Said(hash(frozenset(R.facts(rel, raw).items())),
                     {path: hash(frozenset(said)) for path, said in R.items(rel, raw).items()},
                     everything, values)

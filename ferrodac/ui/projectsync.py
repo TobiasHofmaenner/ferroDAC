@@ -568,12 +568,15 @@ class ProjectSyncService(QObject):
         if res.retried:
             log.info("project %s: files were written during the sync; merged again %d time(s): "
                      "%s", pid[:8], res.retried, res.message)
-        self._inflight.discard(pid)
         asked_by_image = pid in self._asset_reason
         self._asset_reason.discard(pid)
         # Also of a sync that failed: what it has merged is in the folder, and the next one
-        # will not say it again
-        lines = self.took(pid, res, say=False)
+        # will not say it again. (It still counts as running. So if the files make the app ask
+        # for another sync, that one comes after what this one has ended with.)
+        try:
+            lines = self.took(pid, res, say=False)
+        finally:
+            self._inflight.discard(pid)
         if not res.ok:
             if res.raced:
                 self._outrun(pid, res.message, res.backup, lines)

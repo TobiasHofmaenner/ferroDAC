@@ -77,6 +77,16 @@ def test_a_change_that_nobody_would_be_asked_about_is_one(h, start, rel, was, no
     assert h.both(a, c).files[rel] == was
 
 
+@pytest.mark.parametrize("first", [False, True])
+def test_colours_that_both_have_begun_to_give(h, start, first):
+    """The file is new on both sides, and no colour is asked about: each has its channel. The
+    same if a project that was used without the hub is synced for the first time."""
+    a = h.commit({"source_colors.json": _colours(p1="#4fc3f7", p2="#ff8a65")}, start)
+    b = h.commit({"source_colors.json": _colours(p3="#81c784")}, *() if first else (start,), by="B")
+    assert h.both(a, b).files["source_colors.json"] == _colours(
+        p1="#4fc3f7", p2="#ff8a65", p3="#81c784")
+
+
 def test_a_slider_is_moved_while_a_colleague_names_it(h, start):
     def with_slider(title, pos):
         doc = json.loads(layout(ONE))
