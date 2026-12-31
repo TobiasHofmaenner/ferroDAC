@@ -118,7 +118,9 @@ is connected). The module docstring holds the full contract; in a driver:
   the probe's result: true when no other instrument gives that evidence (it named itself),
   and the other drivers then leave the port alone (DESIGN §5.5). When in doubt it is not
   sure: a wrong guess would hide the real instrument. The probe of a sure find is repeated
-  every 20 s, so it must not change anything at the instrument. In an extension leave
+  every 20 s, so it must not change anything at the instrument. Write `who` as a fixed name
+  there, not `cls.driver`: an extension's subclass of the driver is then offered next to it
+  instead of hiding it. In an extension leave
   `sure` out: ferroDAC up to 1.4.6 does not know it, and without it your driver looks at
   every free port as always.
 - **Probe closes the port** — `discover` must not hold it open.

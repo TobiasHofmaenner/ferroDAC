@@ -361,6 +361,11 @@ thirty failed (simulated bench, 2026-12-24). Two rules end that:
   tries of a connect last 32.75 s. So the Modbus module, whose find is a guess, can still
   take 16 s to add. Wanting a port keeps looks away and never another connect: two devices
   on one port compete as they always did. It ends with the connect, however that ends.
+  An active device whose link is lost is connecting too, between the tries of the reconnect
+  supervisor as well: a pump switched off and on for 15 to 25 s was measuring again up to
+  21 s later when the others took their first look in those pauses. This one has a limit,
+  a minute (`LINK_LOST_FIRST_S`), and ends at once when the port is gone: another
+  instrument may be there by then, and it is found though the lost device is still listed.
 
 **When a sure find ends.** Nobody may be kept away from an instrument that is no longer the
 one that was found:
@@ -381,11 +386,29 @@ old find stays offered next to the new one while the adapter is plugged in. What
 moved within the first half minute after plugging in leads to is found up to 33 s later than
 before: the looks that were under way then come after the check now.
 
+**What it costs.** The looks that a find spares its port are put off, not saved: 30 s, once
+per port and start, as soon as the find ends with the port still there, be it that the
+instrument was switched off before anybody added it, or that a device let the port go. In
+that half minute
+
+- Add of the same instrument, on again, may have to wait for a look in flight, 16 s at most
+  (the QMS 200's); it does not fail. So Add is immediate while the find stands, not always.
+- An instrument that is plugged in at another port is offered up to 25 s later than before,
+  since discovery is one thread. One look per pass at such a port would end that (tried:
+  27 s became 5), for a swapped instrument found up to 12 s later.
+- An active device whose instrument was off for longer than its minute, up to some 100 s,
+  may be measuring again up to 16 s later.
+
+A device that was removed is offered again after the next driver, not at the end of the
+pass: discovery publishes its list after each driver, also when nothing has changed.
+
 **Two drivers, one port.** Of two drivers that are both sure, the first in order is offered
 alone: each asks for its own instrument's name, no instrument gives two. A driver from an
 extension does not take part, since the published interface says nothing of being sure: it
 looks at every free port as always and keeps nobody away, and an instrument that both an
-extension and ferroDAC know is offered twice, the user chooses.
+extension and ferroDAC know is offered twice, the user chooses. That holds for an
+extension that subclasses one of our drivers too, though it inherits what is sure: each of
+ours looks under its own fixed name (`who`), so to the arbiter the two are one driver.
 
 All drivers now open their port exclusively on Linux too (TPG 256 A, QMS 200, Keithley 6221
 and Modbus did not): a second program gets an error instead of half of every answer. Not

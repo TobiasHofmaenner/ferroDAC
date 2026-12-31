@@ -54,7 +54,9 @@ No new probe starts on a port somebody wants to connect to (``connect_wanted``):
 its last, the pauses between them included. The probe in flight is waited for, as it
 cannot be stopped. ``probe_claimed`` then says "no verdict", so the drivers that were kept
 away look on a later pass. Wanting a port keeps probes off, never another connect: two
-devices that want one port are served as before, whoever finds it free first.
+devices that want one port are served as before, whoever finds it free first. An active
+device whose link is lost wants its port as well, until it is connected again or removed,
+the port is gone or a minute is over (``BaseDevice._want_port``).
 
 A found port is left alone
 --------------------------
@@ -78,8 +80,10 @@ The kept-away driver caches nothing (no verdict), so nothing is lost when the fi
 A driver that passes no ``sure`` (an extension's, which need not know any of this) looks
 at every free port, as always, and a find of its own keeps nobody away: an extension for
 an instrument ferroDAC knows too is offered next to ferroDAC's driver, and the user
-chooses. Of two drivers that both pass ``sure``, the first in the order of the drivers is
-offered alone.
+chooses. The same goes for an extension's subclass of one of ours, which passes the ``sure``
+it inherits: ours give a fixed name as ``who``, not ``cls.driver``, and one name never
+keeps itself away. Of two drivers that both pass ``sure``, the first in the order of the
+drivers is offered alone.
 
 The claim is advisory and process-wide: it serialises ferroDAC's own opens of a port.
 A port another program holds is seen only as a busy open.

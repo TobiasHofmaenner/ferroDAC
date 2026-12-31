@@ -403,6 +403,7 @@ class _Active(BaseDevice):
         super().__init__(f"active:{PORT}", "A", Interface("serial", {"port": PORT}))
         self._port_claim = arb.PortClaim(PORT)
         self.answers = self.present = True
+        self.let_go: list = []                     # did a probe get in as it let the port go
 
     def _connect(self):
         self._port_claim.acquire(should_stop=lambda: self._stop_requested)
@@ -412,6 +413,7 @@ class _Active(BaseDevice):
 
     def _disconnect(self):
         self._port_claim.release()
+        self.let_go.append(_probe())
 
     def _link_healthy(self):
         return self.answers
@@ -450,11 +452,12 @@ def test_no_probe_starts_while_a_lost_link_is_reconnected(active):
     dev, clock = active
     dev.answers = False
     assert not any(_cycles(dev, clock, 20)) and dev.status == Status.ERROR
+    assert dev.let_go == [False]
     dev.answers = True
     assert not any(_cycles(dev, clock, dev.reconnect_backoff + 1))
     assert dev.status == Status.CONNECTED
-    dev.disconnect()
-    assert _probe()                                # connected again it wanted no more
+    dev._disconnect()
+    assert dev.let_go == [False, True]             # connected again it wanted no more
 
 
 @pytest.mark.parametrize("ends", ["removed", "removed as the link is lost", "port gone",
