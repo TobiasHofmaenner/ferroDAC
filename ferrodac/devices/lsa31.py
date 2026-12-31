@@ -613,7 +613,7 @@ class LSA31Device(BaseDevice):
                         if p not in cls._cache and p not in cls._active_ports]
         for p in to_probe:                            # slow work outside the lock, under a claim
             # sure: its *IDN? names maker and model
-            ran, res = probe_claimed(p, probe_port, who=cls.driver, sure=bool)
+            ran, res = probe_claimed(p, probe_port, who="lsa31", sure=bool)
             if not ran:
                 continue                              # claimed or busy: no verdict, next pass
             with cls._cls_lock:

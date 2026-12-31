@@ -36,6 +36,7 @@ source reads again, unless ``last_error`` already holds an error set elsewhere
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -44,6 +45,7 @@ from typing import Optional, Sequence
 
 from .errors import report
 from .reading import Reading
+from .serial_arbiter import SERIAL_LOCK, connect_wanted
 from .sinkvalue import coerce_sink_value
 from .identity import Fingerprint, names_only_a_port
 from .device import (
@@ -61,6 +63,13 @@ from .device import (
 )
 
 log = logging.getLogger(__name__)
+
+# How long an active device whose link is lost goes before the discovery probes at its port
+# (_want_port): long enough for an instrument that is switched off and on again, whose
+# readings must not wait for a probe (up to 16 s for one, 2026-12-31). Not for ever: another
+# instrument may be on that cable by now, and it is to be found though nobody has removed
+# the lost device.
+LINK_LOST_FIRST_S = 60.0
 
 
 class _NullGuard:
@@ -157,8 +166,9 @@ class BaseDevice(Device):
         self._rate_hz = rate.default_hz if rate else None
 
         self._streaming = False
-        # Set by stop(), cleared by start(): the reconnect supervisor stays off while
-        # set (a dedicated flag: the supervisor also runs on never-started devices).
+        # Set by stop(), cleared by connect() and start(): the reconnect supervisor stays
+        # off while set (a dedicated flag: the supervisor also runs on never-started
+        # devices), and a driver's _connect does not wait for a claimed port.
         self._stop_requested = False
         self._thread: Optional[threading.Thread] = None
         self._emit = None
@@ -169,6 +179,8 @@ class BaseDevice(Device):
         # Re-entrant so a driver's own `with self._io_lock` (legacy) nests safely.
         self._io_lock = threading.RLock()
         self._throttle_at: dict = {}      # key -> next monotonic time it may fire
+        self._port_wanted = contextlib.ExitStack()   # holds connect_wanted (_want_port)
+        self._first_until = 0.0           # …until then at most (LINK_LOST_FIRST_S)
 
     # -- identity / description ----------------------------------------------
     @property
@@ -319,7 +331,8 @@ class BaseDevice(Device):
             return True
 
     def connect(self) -> None:
-        self._status = Status.CONNECTING
+        self._stop_requested = False        # removed and added again: that stop() is over,
+        self._status = Status.CONNECTING    # and the driver waits for its port again
         self._last_error = None
         self._op_errors.clear()
         try:
@@ -493,6 +506,7 @@ class BaseDevice(Device):
         """End streaming and the reconnect supervisor (until the next start()); the
         poll thread is joined for at most 2 s."""
         self._stop_requested = True         # first: a late poll cycle never reconnects
+        self._want_port(False)
         self._streaming = False
         thread, self._thread = self._thread, None
         if thread is not None and thread.is_alive():
@@ -624,13 +638,18 @@ class BaseDevice(Device):
         verdict — a transport FAILURE, never a value — so a channel that legitimately reads
         NaN can't trip it. On a confirmed dead link: status → ERROR, run the low-level
         ``_disconnect`` (frees the port lock + arbiter), then reconnect on a throttled backoff
-        while the port is present, and resume on success. Runs on the poll thread. Never
+        while the port is present, and resume on success. Meanwhile no new discovery probe
+        starts on the port, for LINK_LOST_FIRST_S or until the port is gone: what is plugged
+        in under its name then may be another instrument. Runs on the poll thread. Never
         after stop() (until the next start()): a poll thread that outlives stop()'s bounded
         join must not reopen a link that disconnect() has closed."""
         if not self.reconnectable or self._stop_requested:
             return
         if self._status == Status.ERROR:                 # -- reconnect phase --
-            if self._port_present() and self._throttle("reconnect", self.reconnect_backoff):
+            present = self._port_present()
+            if not present or time.monotonic() >= self._first_until:
+                self._want_port(False)
+            if present and self._throttle("reconnect", self.reconnect_backoff):
                 try:
                     with self._guard():
                         self._connect()
@@ -639,15 +658,28 @@ class BaseDevice(Device):
                 else:
                     self._status = Status.CONNECTED
                     self._last_error = None
+                    self._want_port(False)
             return
         if self._link_healthy() is False:                # -- the driver reports the link DOWN --
             self._status = Status.ERROR
             self._last_error = "link lost — auto-reconnecting"
+            self._first_until = time.monotonic() + LINK_LOST_FIRST_S
+            self._want_port(True)                        # before _disconnect lets it go
             try:
                 with self._guard():
                     self._disconnect()
             except Exception:                            # noqa: BLE001
                 pass
+
+    def _want_port(self, wanted: bool) -> None:
+        """Keep new discovery probes off the device's port (serial_arbiter.connect_wanted),
+        or stop doing so. Never after stop(): the port of a removed device is free, also
+        when its poll thread outlives stop() and finds the link lost only then."""
+        with SERIAL_LOCK:
+            self._port_wanted.close()
+            if wanted and not self._stop_requested:
+                port = str((self._interface.params or {}).get("port") or "")
+                self._port_wanted.enter_context(connect_wanted(port))
 
     def _link_healthy(self) -> Optional[bool]:
         """A ``reconnectable`` driver's verdict on its link for the supervisor: ``False`` = it

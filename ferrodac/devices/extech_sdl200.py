@@ -468,7 +468,7 @@ class SDL200Device(BaseDevice):
             # device that took the port meanwhile, or a probe of another driver, wins
             # sure: only this meter sends its four channels, no fifth, in this format, and
             # with no line towards it no other driver could learn more
-            ran, verdict = probe_claimed(port, listen, who=cls.driver,
+            ran, verdict = probe_claimed(port, listen, who="extech_sdl200",
                                          sure=lambda v: v.info is not None)
             if not ran or verdict is None:
                 continue

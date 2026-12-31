@@ -418,7 +418,7 @@ class TPG256ADevice(BaseDevice):
                         if p not in cls._cache and p not in cls._active_ports]
         for p in to_probe:                      # slow work outside the lock, under a claim
             # sure: only a six-channel MaxiGauge acknowledges TID and names six gauges
-            ran, res = probe_claimed(p, probe_port, who=cls.driver, sure=bool)
+            ran, res = probe_claimed(p, probe_port, who="tpg256a", sure=bool)
             if not ran:
                 continue                        # claimed or busy: no verdict, next pass
             if res is not None:

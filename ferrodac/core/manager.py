@@ -129,10 +129,9 @@ def _discovery_pass(drivers, previous: dict, stop, emit, failed,
     drivers scanned so far plus the PREVIOUS pass's for those not yet scanned. The
     cheap drivers (sims, cameras) thus show up at once instead of after the slowest
     serial probe, and a device a slow driver found last pass never drops out of the
-    list while that driver is still probing. An emit is skipped when the instance
-    ids are unchanged since the last one — except the pass's final emit, which
-    always happens: the manager relies on one merge per pass (a device the user
-    removed returns to Available through it). ``stop`` set between drivers ends the
+    list while that driver is still probing. It is emitted also when nothing changed: a
+    device the user removed returns to Available through the next one, and a pass over
+    silent ports takes minutes (30 s for each). ``stop`` set between drivers ends the
     pass with what was emitted so far; a driver that raises keeps its previous
     devices and is reported through ``failed``. Returns this pass's per-driver
     results, to be passed back in as ``previous``. Qt-free; _DiscoveryWorker is the
@@ -141,8 +140,7 @@ def _discovery_pass(drivers, previous: dict, stop, emit, failed,
     if not drivers:
         emit([])
         return results
-    last_ids = None
-    for i, drv in enumerate(drivers):
+    for drv in drivers:
         if stop.is_set():
             return previous
         t0 = clock()
@@ -157,11 +155,8 @@ def _discovery_pass(drivers, previous: dict, stop, emit, failed,
             log.info("discovery: %s took %.1f s", name, dt)
         else:
             log.debug("discovery: %s took %.2f s", name, dt)
-        found = [d for d2 in drivers for d in results.get(d2, previous.get(d2, ()))]
-        ids = tuple(d.instance_id for d in found)
-        if (ids != last_ids or i == len(drivers) - 1) and not stop.is_set():
-            emit(found)
-            last_ids = ids
+        if not stop.is_set():
+            emit([d for d2 in drivers for d in results.get(d2, previous.get(d2, ()))])
     return results
 
 

@@ -26,6 +26,7 @@ from modbus_fake import FakePort as ModbusPort
 from pfeiffer_fake import FakePfeifferSerial, FakePort, QMSResponder, TPGResponder
 from winserial_fake import access_denied
 
+from ferrodac.core import base as base_mod
 from ferrodac.core import manager as manager_mod
 from ferrodac.core import serial_arbiter as arb
 from ferrodac.core import serial_connect
@@ -246,6 +247,19 @@ def test_an_extension_looks_everywhere_and_keeps_nobody_away(extension_first, be
         assert bench.lookers(n) == []              # ours still leave it alone
 
 
+@pytest.mark.parametrize("first", [False, True])
+@pytest.mark.parametrize("name", SURE)
+def test_a_subclass_of_our_driver_is_offered_next_to_it(name, first, bench):
+    """An extension may build on one of our drivers and inherits its discover(), what is
+    sure included. The two know the same instrument: neither hides the other."""
+    ours = bench.drivers[list(DRIVERS).index(name)]
+    own = {a: {} for a in ("_cache", "_probe_cooldown", "_held") if hasattr(ours, a)}
+    mine = type("Mine", (ours,), {"driver": "mine", **own})
+    bench.drivers.insert(0 if first else len(bench.drivers), mine)
+    bench.plug(PORT, name)
+    assert bench.scan(2 * PASS_S) == {(name, PORT), ("mine", PORT)}
+
+
 # -- when the verdict ends ----------------------------------------------------------------- #
 
 def test_a_find_ends_when_the_port_is_gone(bench):
@@ -367,6 +381,125 @@ def test_a_waiting_connect_holds_up_no_other_connect(quick):
         assert not _probe()
         assert _probe("COM_F2")                    # it is about this port alone
     assert _probe()
+
+
+@pytest.mark.parametrize("name", DRIVERS)
+def test_a_device_names_the_port_its_driver_claims(name, bench):
+    """The manager and the reconnect want the port the interface names, the probes and the
+    device claim the one the driver found: one name, or the wish keeps nobody away."""
+    bench.plug(PORT, name)
+    bench.scan()
+    (dev,) = [d for found in bench.previous.values() for d in found]
+    assert manager_mod._port_of(dev) == dev._port_claim.port == PORT
+
+
+class _Active(BaseDevice):
+    """An active serial device: ``answers`` says whether its instrument does."""
+    driver = "active"
+    reconnectable = True
+    reconnect_backoff = 5.0
+
+    def __init__(self):
+        super().__init__(f"active:{PORT}", "A", Interface("serial", {"port": PORT}))
+        self._port_claim = arb.PortClaim(PORT)
+        self.answers = self.present = True
+
+    def _connect(self):
+        self._port_claim.acquire(should_stop=lambda: self._stop_requested)
+        if not self.answers:
+            self._port_claim.release()
+            raise RuntimeError("no answer")
+
+    def _disconnect(self):
+        self._port_claim.release()
+
+    def _link_healthy(self):
+        return self.answers
+
+    def _port_present(self):
+        return self.present
+
+
+@pytest.fixture
+def active(quick, monkeypatch):
+    """(an active device, the clock its reconnect supervisor and the arbiter go by)."""
+    clock = FakeClock()
+    for mod in (arb, base_mod):
+        monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=clock, sleep=clock.advance,
+                                                         time=time.time))
+    dev = _Active()
+    dev.connect()
+    yield dev, clock
+    dev.disconnect()
+
+
+def _cycles(dev, clock, seconds) -> list:
+    """The poll cycles of ``seconds``, once a second, a probe trying its luck after each."""
+    looked = []
+    for _ in range(int(seconds)):
+        dev._supervise()
+        looked.append(_probe())
+        clock.advance(1.0)
+    return looked
+
+
+def test_no_probe_starts_while_a_lost_link_is_reconnected(active):
+    """A pump is switched off and on: its device lets the port go and tries again every
+    five seconds. A probe that got in between held the port for 16 s, with the pump back
+    and its readings missing."""
+    dev, clock = active
+    dev.answers = False
+    assert not any(_cycles(dev, clock, 20)) and dev.status == Status.ERROR
+    dev.answers = True
+    assert not any(_cycles(dev, clock, dev.reconnect_backoff + 1))
+    assert dev.status == Status.CONNECTED
+    dev.disconnect()
+    assert _probe()                                # connected again it wanted no more
+
+
+@pytest.mark.parametrize("ends", ["removed", "removed as the link is lost", "port gone",
+                                  "not back in time"])
+def test_a_lost_device_does_not_keep_the_port_for_ever(ends, active, monkeypatch):
+    """When the device is removed, and when another instrument may be there by now: the
+    port was gone, or the device's own has not come back for a while. The device is still
+    in the list then, and goes on trying."""
+    dev, clock = active
+    dev.answers = False
+    if ends == "removed as the link is lost":      # stop() gave up waiting for this cycle
+        monkeypatch.setattr(dev, "_link_healthy", lambda: dev.stop() or False)
+        dev._supervise()
+        assert _probe()
+        return
+    assert not any(_cycles(dev, clock, 10))
+    if ends == "removed":
+        dev.stop()
+    elif ends == "port gone":
+        dev.present = False
+        dev._supervise()
+        dev.present = True
+    else:
+        assert not any(_cycles(dev, clock, base_mod.LINK_LOST_FIRST_S - 10))
+    assert all(_cycles(dev, clock, 20))
+    if ends != "removed":
+        dev.answers = True
+        _cycles(dev, clock, dev.reconnect_backoff + 1)
+        assert dev.status == Status.CONNECTED
+
+
+def test_a_device_added_again_waits_for_the_probe_in_flight(quick, monkeypatch):
+    """Removed and added again within one discovery pass it is the same object. Its stop()
+    is history then: a connect that did not wait for the port failed after 12 s, while a
+    probe can hold it for 16."""
+    dev = _Active()
+    dev.connect()
+    dev.disconnect()
+    clock = FakeClock()
+    monkeypatch.setattr(arb, "time", SimpleNamespace(
+        monotonic=clock, sleep=lambda s: (clock.advance(s), arb.release(PORT))))
+    assert arb.try_claim(PORT)                     # a probe in flight, done while we wait
+    dev.connect()
+    assert dev.status == Status.CONNECTED
+    dev.disconnect()
 
 
 class _Connecting(BaseDevice):
