@@ -15,6 +15,7 @@ import pytest
 from sharedstate_files import ANNA, BOB, LAYOUTS, asked, file_of, items, merged
 
 from ferrodac.core.sharedstate import merge_file
+from ferrodac.core.sharedstate.ids import is_unique
 from tests.harness import fleet
 from tests.harness.sharedstate_fixtures import EMPTY, SAFE, content, edit, written_by
 
@@ -82,9 +83,28 @@ def test_the_versions_write_what_the_golden_files_hold(world, fleet_cache, versi
             opened, edited = edit(w, version, base, who)
         finally:
             w.close()
-        assert content(edited) == content(_layout(who, like)), who
+        golden = _layout(who, like)
+        if version == fleet.CURRENT:
+            edited, golden = _as_counted(edited, golden), _as_counted(golden, golden)
+        assert content(edited) == content(golden), who
         if who == "bob":
             assert content(opened) == content(_layout("opened", like))
+
+
+def _as_counted(data, like):
+    """The layout ``data`` with the ids of ``like``, where 1.4.6 has counted the new items: this
+    version makes ids that no other bench makes. (Routes are written in the order of the ids.)"""
+    text, new = data.decode("utf-8"), 0
+    mine, theirs = (json.loads(d)["layout"] for d in (data, like))
+    for what in ("panels", "detectors", "processors"):
+        for a, b in zip(mine[what], theirs[what], strict=True):
+            if a["id"] != b["id"]:
+                assert is_unique(a["id"]), a["id"]
+                text, new = text.replace(a["id"], b["id"]), new + 1
+    assert new or data is like, "nothing in it is new"
+    doc = json.loads(text)
+    doc["layout"]["routes"] = {k: sorted(v) for k, v in doc["layout"]["routes"].items()}
+    return json.dumps(doc).encode()
 
 
 @pytest.mark.parametrize("version", VERSIONS)
