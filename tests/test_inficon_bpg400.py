@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from faults import fake_clock
+from port_looks import others_kept_away
 
 import ferrodac.devices.inficon_bpg400 as mod
 from ferrodac.core.device import Status
@@ -278,6 +279,7 @@ def test_listen_tells_silence_from_other_traffic(env):
 def test_discover_identifies_caches_and_forgets(env):
     found = BPG400Device.discover()
     assert [d.instance_id for d in found] == [f"bpg400:{PORT}"]
+    assert others_kept_away(PORT)
     desc = found[0].describe()
     assert desc.hardware_id == "BPG400:FT9XK2"
     assert (desc.manufacturer, desc.model, desc.firmware) == ("INFICON", "INFICON BPG400", "1.6")

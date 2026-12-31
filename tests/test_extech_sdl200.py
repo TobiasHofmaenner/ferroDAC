@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 
 from faults import fake_clock
+from port_looks import others_kept_away
 
 import ferrodac.devices.extech_sdl200 as mod
 from ferrodac.core.device import Status
@@ -480,6 +481,7 @@ def test_a_busy_port_is_no_verdict_and_a_missing_one_is_retried(env):
 def test_discover_identifies_caches_and_forgets(env):
     found = SDL200Device.discover()
     assert [d.instance_id for d in found] == [f"sdl200:{PORT}"]
+    assert others_kept_away(PORT)
     desc = found[0].describe()
     assert desc.hardware_id == "SDL200:FT9XK2"
     assert (desc.manufacturer, desc.model) == ("Extech", "SDL200")

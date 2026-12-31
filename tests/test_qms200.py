@@ -19,6 +19,7 @@ import pytest
 from faults import fake_clock
 from pfeiffer_fake import (QMS_BASELINE, QMS_PEAKS, FakePfeifferSerial, FakePort,
                            QMSResponder)
+from port_looks import others_kept_away
 from winserial_fake import access_denied
 
 import ferrodac.devices.qms200 as mod
@@ -578,6 +579,7 @@ def test_discover_probes_each_port_once(qms, monkeypatch):
     assert mod.list_ports() == [PORT]
     found = QMS200Device.discover()
     assert [d.instance_id for d in found] == [f"qms:{PORT}"]
+    assert not others_kept_away(PORT)                   # one digit is no name
     assert found[0].describe().hardware_id == "QMS200:QMS42"
     assert found[0].describe().name == "QMS 200"
     assert len(QMS200Device.discover()) == 1

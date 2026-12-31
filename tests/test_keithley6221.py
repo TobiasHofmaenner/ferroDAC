@@ -5,6 +5,8 @@ import pytest
 
 pytest.importorskip("serial")  # driver needs pyserial; skip where it isn't installed
 
+from port_looks import others_kept_away  # noqa: E402
+
 import ferrodac.devices.keithley6221 as mod  # noqa: E402
 from ferrodac.devices.keithley6221 import (
     Keithley6221,
@@ -151,6 +153,7 @@ def test_discover_and_describe(monkeypatch):
     Keithley6221Device._active_ports.clear()
     devs = Keithley6221Device.discover()
     assert len(devs) == 1
+    assert others_kept_away("/dev/ttyUSB0")
     d = devs[0].describe()
     assert d.instance_id == "k6221:1214209"
     assert d.model.startswith("Keithley 6221") and d.firmware == "A05"
@@ -164,6 +167,7 @@ def test_discover_ignores_non_6221(monkeypatch):
     Keithley6221Device._cache.clear()
     Keithley6221Device._active_ports.clear()
     assert Keithley6221Device.discover() == []
+    assert not others_kept_away("/dev/ttyUSB0")
 
 
 def test_device_write_read(monkeypatch):
