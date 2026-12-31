@@ -58,6 +58,16 @@ def _no_serial_close_settle(monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _no_sure_finds():
+    """The serial arbiter remembers for the life of the process on which port an
+    instrument was found for sure, and keeps the other drivers off it. The driver tests
+    all use the same few port names: every test starts with none found."""
+    from ferrodac.core import serial_arbiter
+    serial_arbiter._found.clear()
+    serial_arbiter._adapters.clear()
+    yield
+
 
 # Real instrument ports: never touched by a test. The machines tests run on have real
 # instruments plugged in (2026-12-16: test runs probed a Keithley 6221 and an LSA3.1

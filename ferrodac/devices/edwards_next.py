@@ -908,7 +908,8 @@ class EdwardsNextDevice(BaseDevice):
                    and (k not in cls._cache or now >= cls._cache[k].retry_at)]
         for cand in due:                                  # slow work outside the lock,
             ran, verdict = probe_claimed(                 # under a claim (serial_arbiter)
-                cand.key, lambda _key, c=cand: probe(c), who="edwards_next")
+                cand.key, lambda _key, c=cand: probe(c), who="edwards_next",
+                sure=lambda v: v.info is not None)        # the pump names its type: nEXT
             if ran and verdict is not None:               # not run: a device took it meanwhile
                 cls._remember(cand, verdict)
         with cls._cls_lock:

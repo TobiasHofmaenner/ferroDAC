@@ -17,6 +17,7 @@ from qtpy.QtCore import Qt
 
 from faults import fake_clock
 from pfeiffer_fake import FakePfeifferSerial, FakePort, TPGResponder
+from port_looks import others_kept_away
 from winserial_fake import access_denied
 
 import ferrodac.devices.tpg256a as mod
@@ -766,6 +767,7 @@ def test_discover_probes_each_port_once_and_skips_held_ones(tpg, monkeypatch):
         assert [d.instance_id for d in found] == [f"tpg:{PORT}"]
         assert found[0].describe().hardware_id == "TPG256A:TPG123"
         assert tpg.port.opens == [(PORT, 9600)]       # COM_HELD never touched
+        assert others_kept_away(PORT)
 
         assert len(TPG256ADevice.discover()) == 1     # cached verdict, no re-probe
         assert tpg.port.opens == [(PORT, 9600)]

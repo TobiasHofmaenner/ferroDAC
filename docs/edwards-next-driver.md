@@ -45,7 +45,8 @@ answer on USB at any baud rate or parity.
    (`EDWARDS-NEXT:<serial>`), because the bridge reports no USB serial number. A pump
    moved to another port or PC keeps its UUID. If the pump reports no serial, the
    controller's serial (0x1928) is used instead.
-4. **Verdict cache**: a found pump stays found while its candidate exists; a foreign
+4. **Verdict cache**: a found pump stays found while its candidate exists (while nobody
+   has added it, its serial port is probed again every 20 s, DESIGN §5.5); a foreign
    device is not probed again; *no answer* is retried after 15 s, *access denied* after
    30 s (warned once, with the udev hint; on Windows also a COM port another program
    holds, which pyserial reports as "Access is denied") and *busy* (nST2 or another
