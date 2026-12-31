@@ -1,0 +1,257 @@
+"""A save puts what was changed on this screen into the layout's file, and leaves the rest
+of the file alone (DESIGN §8.5.4). No Qt.
+
+The screen does not follow the file while somebody works on it: what colleagues change
+reaches the file, and is shown when the layout is opened again. So a screen is often older
+than its file, and a save that wrote all of it would take their changes back. It has to know
+what was changed *here*. For that the app remembers what the screen held when it last met
+the file (``Seen``), and a save compares three things: that, the screen, the file.
+
+* The base is the screen, not the file. What the file has and the screen has not then looks
+  like something a colleague added, at this save and at every later one, and stays.
+* The base moves when a layout was opened and when a save was written, and at no other time:
+  not when a colleague's change arrives, and not when a write failed.
+* The result goes into the file and not onto the screen.
+
+Both changed the same value: this screen's counts, the other one is kept beside it as an
+open question (``core/sharedstate/conflicts.py``). Whoever has seen a question answers it by
+setting the value. So a base also has the questions the screen was opened with, and only
+those: one that came later is not answered by somebody who does not know of it.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime
+from functools import cached_property
+from typing import Any
+
+from .layoutbase import BASE_KEY, base_note, read_base, safe_canonical, signature
+from .projects import layout_lock, put_file
+from .recordmerge import VERSION
+from .sharedstate import CONFLICTS, Side, classify, merge3, open_conflicts
+from .sharedstate.merge3 import followed
+
+log = logging.getLogger("ferrodac")
+KIND = classify("layouts/x.json")
+SCHEMA: Any = KIND.schema
+#: how often a save begins again because somebody else has just written the file
+TRIES = 3
+
+
+def same_file(a: "str | None", b: "str | None") -> bool:
+    return bool(a and b) and os.path.normcase(os.path.abspath(str(a))) \
+        == os.path.normcase(os.path.abspath(str(b)))
+
+
+# --- what the screen held when it last met the file ------------------------------------------
+
+@dataclass(frozen=True)
+class Seen:
+    """The base of the next save of the layout file ``path``, and of no other: the screen as
+    it was exported when the layout had just been opened from it, or saved into it.
+    ``marks``: the questions of the file (``_conflicts``) that somebody at this screen can
+    have seen."""
+    path: str
+    layout: dict
+    marks: tuple = ()
+
+    @classmethod
+    def of(cls, path: str, layout: dict, marks: Any = ()) -> "Seen":
+        """From a live export, which goes on changing. Raises what JSON raises."""
+        return cls(path, json.loads(json.dumps(layout)), _entries(marks))
+
+    @cached_property
+    def key(self) -> "str | None":
+        return safe_canonical(self.layout)
+
+
+def _entries(marks: Any) -> tuple:
+    return tuple(m for m in marks if isinstance(m, dict)) if isinstance(marks, (list, tuple)) \
+        else ()
+
+
+def marks_of(doc: Any) -> tuple:
+    """The questions in a layout file, open or not."""
+    return _entries(doc.get(CONFLICTS)) if isinstance(doc, dict) else ()
+
+
+# --- the merge -------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Saved:
+    """``layout`` and ``marks``: what the file holds from now on; ``layout`` None: it was
+    deleted, nothing was changed here, and it stays deleted. ``seen``: the base from now on.
+    ``asked``: the questions this save has raised, for the user."""
+    layout: "dict | None"
+    marks: list
+    seen: Seen
+    asked: list
+
+
+def merged(doc: "dict | None", seen: Seen, layout: dict, sides: "tuple[Side, Side]",
+           title: str) -> Saved:
+    """What was changed on the screen since ``seen``, put into the file ``doc`` (None: it was
+    deleted). ``layout``: the screen now. ``title``: what the user calls the layout."""
+    now = Seen.of(seen.path, layout)
+    doc = without_legacy_keys(doc)
+    # Everything beside the layout is the file's. In all three documents alike, so it cannot
+    # differ; what a save changes there is not this function's (core/arrangement.py).
+    rest = {k: v for k, v in (doc or {"version": 1, "devices": []}).items()
+            if k not in ("layout", CONFLICTS)}
+    if seen.marks:
+        rest[CONFLICTS] = [*seen.marks]
+    screen = {**rest, "layout": now.layout}
+    got = merge3(SCHEMA, {**rest, "layout": seen.layout}, screen, doc, sides,
+                 title=KIND.label.replace("{}", title))
+    if any(got.renamed[2].values()):    # (takes two that count their panels: up to 1.4.6)
+        log.info("layout %s: a save gave something in the file a new id: %s", title,
+                 got.renamed[2])
+    open_now = {m.get("field") for m in got.conflicts}
+    known = {m.get("field") for m in open_conflicts(SCHEMA, doc)}
+    # A question stays known while it is open on this screen and in the file. The file may
+    # call the item in question by another id than the screen.
+    mine = tuple(m for m in open_conflicts(SCHEMA, screen)
+                 if followed(SCHEMA, {**screen, CONFLICTS: [m]}, got.renamed[1])
+                 [CONFLICTS][0].get("field") in open_now)
+    return Saved(got.value and got.value.get("layout"), got.conflicts,
+                 replace(now, marks=mine),
+                 [m for m in got.conflicts if m.get("field") not in known])
+
+
+def without_legacy_keys(doc: "dict | None") -> "dict | None":
+    """The file with the cursors of a layout from before 0.39 where they are kept since:
+    among the processors. The import reads the old key last and an export does not write it,
+    so a cursor that stood under both would get its old name back at every opening. (Its other
+    old key, ``markers``, stays: the tags in it are nowhere else for certain, and the import
+    does not read it.)"""
+    layout = doc.get("layout") if doc is not None else None
+    old = layout.get("cursors") if isinstance(layout, dict) else None
+    have = layout.get("processors") or [] if isinstance(layout, dict) else None
+    if doc is None or not isinstance(layout, dict) or not isinstance(have, list) \
+            or not isinstance(old, list) \
+            or not all(isinstance(c, dict) and {"id", "source", "mz"} <= c.keys() for c in old):
+        return doc
+    ids = {p.get("id") for p in have if isinstance(p, dict)}
+    new = [{"kind": "cursor", "id": c["id"], "input": c["source"],
+            "state": {"mode": "peak", "width": 1.0,
+                      **{k: c[k] for k in ("mz", "name", "mode", "width") if k in c}}}
+           for c in old if c["id"] not in ids]
+    return {**doc, "layout": {**{k: v for k, v in layout.items() if k != "cursors"},
+                              "processors": [*have, *new]}}
+
+
+def sides(me: Side, doc: "dict | None", written: "float | None", now: float,
+          version: int) -> "tuple[Side, Side]":
+    """The screen and the file as the two sides of a merge. ``written``: when the file was
+    changed last (None: unknown), ``version``: of the project's record.
+
+    What was just typed has to be the value that counts. Stamps count whole seconds and
+    clocks differ, so the screen's is later than all that the file knows of. Of the file
+    nobody knows who wrote it: neither a record nor a folder says it."""
+    times = [_time(v.get("at")) for m in marks_of(doc) for v in _entries(m.get("values"))]
+    return (replace(me, at=max(now, 1 + max((written or 0.0, *times))), version=VERSION),
+            Side(at=min(written or now, now) - 1, ref=f"v{version}"))
+
+
+def _time(at: Any) -> float:
+    try:
+        return datetime.fromisoformat(at).timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0.0
+
+
+def with_marks(data: dict, marks: list) -> dict:
+    """A layout file's ``data`` with these questions, where a merge has them as well."""
+    out = {k: v for k, v in data.items() if k != CONFLICTS}
+    return SCHEMA.arranged({**out, CONFLICTS: marks}) if marks else out
+
+
+# --- into the file ------------------------------------------------------------------------------
+
+class StillChanging(OSError):
+    """Somebody else wrote the file again and again while it was merged. Nothing is written."""
+
+
+def replace_file(path: str, make: Callable[[], tuple]) -> Any:
+    """``make()`` reads the file at ``path`` and returns ``(its new bytes, or None to leave it;
+    anything)``; the latter is returned. The new bytes only replace what they were made from:
+    a worker puts colleagues' changes into the folder at any time, and the lock that would keep
+    it out is not waited for longer than ``brief()`` does."""
+    with layout_lock(path).brief():
+        for _ in range(TRIES):
+            before = _bytes(path)
+            raw, got = make()
+            if _bytes(path) != before:
+                continue
+            if raw is not None:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                put_file(path, raw)
+            return got
+    raise StillChanging(f"{os.path.basename(path)} is being changed by somebody else")
+
+
+def _bytes(path: str) -> "bytes | None":
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+# --- the base on the disk -------------------------------------------------------------------------
+
+def note(stem: str, seen: Seen, session: "str | None", held: "str | None",
+         wrote: bool) -> "dict | None":
+    """What this machine's working session notes of the layout file ``stem`` (``BASE_KEY``), so
+    that the next start has a base. ``session``: the canonical layout the session holds,
+    ``held``: what the file held when it was last read or written here. The base is only
+    written out when it is not the session's own layout: when a save has failed."""
+    out = base_note(stem, held, seen.key, wrote=wrote)
+    if out is not None:
+        if seen.key != session:
+            out["screen"] = seen.layout
+        if seen.marks:
+            out["marks"] = [*seen.marks]
+    return out
+
+
+def seen_of(session: dict, stem: str, path: str, doc: "dict | None") -> "Seen | None":
+    """The base of the working session ``session``, bound to the layout file ``path`` (``stem``)
+    that holds ``doc`` (None: not readable). None when nobody can tell what was changed in the
+    session: a version up to 1.4.6 has written its note and an edit was not saved after that, or
+    has written none at all and the two differ. Then the caller does as they did."""
+    mine, filed = (d.get("layout") if isinstance(d, dict) else None for d in (session, doc))
+    key, there = safe_canonical(mine), safe_canonical(filed)
+    if key is not None and key == there:            # the session shows the file, so its
+        return Seen.of(path, mine, marks_of(doc))   # questions as well, whoever put them
+    base = read_base(session, stem)
+    if base is None:
+        return None
+    held, here, _wrote = base
+    kept = session[BASE_KEY]
+    marks = kept.get("marks")
+    if here is not None:
+        if here == signature(key):                  # nothing unsaved; and the file as it was
+            return Seen.of(path, mine, marks_of(doc) if signature(there) == held else marks)
+        if here == signature(safe_canonical(kept.get("screen"))):
+            return Seen.of(path, kept["screen"], marks)
+    return Seen.of(path, filed, marks) if there is not None and signature(there) == held else None
+
+
+def copy_first(session: dict, stem: str, doc: "dict | None", merges: bool) -> bool:
+    """Whether what this machine last wrote into the layout file may be missing from it, so
+    that the session is kept beside the project before the file is shown in its place. Not when
+    it has only read the file. ``merges``: a colleague's version is merged into the project's
+    files; where it replaces them (a project without a repository, any project up to 1.4.6), it
+    may have been made without knowing this machine's."""
+    base = read_base(session, stem)
+    if base is None:
+        return True
+    wrote = session[BASE_KEY].get("file")
+    if not isinstance(wrote, str):
+        return base[2]                              # an older version's note, or only read
+    return not merges and wrote != signature(safe_canonical((doc or {}).get("layout")))

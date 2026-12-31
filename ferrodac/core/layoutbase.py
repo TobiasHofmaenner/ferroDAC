@@ -66,11 +66,23 @@ def base_note(stem: str, shared: "str | None", here: "str | None", *,
     signature of the shared layout this machine last loaded or wrote there
     (``shared``, a canonical string) and of the dashboard's layout at that moment
     (``here``; None when unknown), and whether this machine wrote it there
-    (``wrote``; False: it loaded it). None when ``shared`` is unknown."""
-    sig = signature(shared)
+    (``wrote``; False: it loaded it). None when ``shared`` is unknown.
+
+    Since 1.5.0 a save leaves what colleagues have changed in the file, so what it wrote
+    can hold more than the dashboard shows. Then "shared" is the dashboard's own signature
+    and "wrote" is False: the next open, of any version since 1.4.2, finds the file
+    changed elsewhere and shows it. (A 1.4.x that found it unchanged would show the
+    session, and its next edit would take the colleagues' changes back.) "file" is the
+    signature of what was really written; only this version reads it."""
+    sig, mine = signature(shared), signature(here)
     if not stem or sig is None:
         return None
-    return {"layout": stem, "shared": sig, "here": signature(here), "wrote": bool(wrote)}
+    note = {"layout": stem, "shared": sig, "here": mine, "wrote": bool(wrote)}
+    if wrote:
+        note["file"] = sig
+        if mine not in (None, sig):
+            note.update(shared=mine, wrote=False)
+    return note
 
 
 def read_base(data, stem: str):
