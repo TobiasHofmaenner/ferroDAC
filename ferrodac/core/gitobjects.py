@@ -172,10 +172,11 @@ class Git:
     # -- reading --------------------------------------------------------------------------
     def blob(self, sha: str, limit: "int | None" = None) -> "bytes | None":
         """The content of a file; None when it is larger than ``limit`` (it is not read)."""
-        if sha in self._kept:
-            return self._kept[sha]
-        if limit is not None and self.size(sha) > limit:
+        raw = self._kept.get(sha)
+        if limit is not None and (self.size(sha) if raw is None else len(raw)) > limit:
             return None
+        if raw is not None:
+            return raw
         raw = self._ask("--batch", sha)
         if len(raw) < CACHE // 16:
             self._room -= len(raw)
@@ -209,9 +210,14 @@ class Git:
 
     def tree(self, commit: str) -> dict:
         """{path: (mode, id)} of all files; {} for no commit."""
+        if not commit:
+            return {}
+        try:
+            rows = self.text("ls-tree", "-r", "-z", "--full-tree", commit).split("\0")
+        except GitFailed:                       # ("not a tree object" is all it says)
+            raise damaged(commit) from None
         out = {}
-        for row in self.text("ls-tree", "-r", "-z", "--full-tree", commit).split("\0") \
-                if commit else ():
+        for row in rows:
             if row:
                 meta, _tab, path = row.partition("\t")
                 mode, _type, sha = meta.split(" ")

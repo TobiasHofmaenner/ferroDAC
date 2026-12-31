@@ -296,9 +296,9 @@ class _Merge:
         both = []
         for rel in rest:
             b, o, t = self._three(rel)
-            if o == t or t == b and not plan.first:
+            if o == t or t == b and not plan.first and not (t and self._came_back(rel)):
                 self._take(rel, o)
-            elif o == b and not plan.first:
+            elif o == b and not plan.first and not (o and self._came_back(rel)):
                 self._take(rel, t)
             else:
                 both.append(rel)
@@ -309,6 +309,11 @@ class _Merge:
         self._no_file_is_a_folder()
         self._commit()
         return self.out
+
+    def _came_back(self, rel: str) -> bool:
+        """A document that both have written in is as git's merge base has it, on one side. The
+        other side may have what was taken back here (gitbase.common)."""
+        return self.kinds[rel] == DOCUMENT and all(rel in side for side in self.touched)
 
     def _three(self, rel: str) -> tuple:
         return self.old.get(rel), self.ours.get(rel), self.theirs.get(rel)
@@ -483,11 +488,11 @@ class _Merge:
             return
         if _plain(o) and _plain(t):
             merged = None
-            if o[1] == t[1] or b and b[1] in (o[1], t[1]):      # at most one new content, and
-                merged = t if b and o[1] == b[1] else o         # one side says "may be run"
-            elif kind == DOCUMENT and not self.plan.first:
+            if kind == DOCUMENT and not self.plan.first:
                 found = gitbase.common(self._lines(rel), self._words)
                 merged = self._merged(found[0][0] if found else b, o, t, self._earlier(rel))
+            elif o[1] == t[1] or b and b[1] in (o[1], t[1]):    # at most one new content, and
+                merged = t if b and o[1] == b[1] else o         # one side says "may be run"
             elif kind == MANAGED:
                 merged = self._merged(b, o, t, self._earlier(rel), union=True)
             elif kind == REGENERABLE:
@@ -607,7 +612,7 @@ def copy_name(rel: str, mark: str) -> str:
     *folders, name = rel.removeprefix(COPIES + "/").split("/")
     name = _COPY.sub("", name) or name
     stem, dot, ext = name.rpartition(".")
-    if not stem or _size(ext) > 16:
+    if not stem or not 0 < _size(ext) <= 16:
         stem, dot, ext = name, "", ""
     tail = f" ({mark}){dot}{_short(ext, 16)}"
     path = [COPIES, *(_short(x, 60) or "-" for x in folders)]
@@ -620,12 +625,12 @@ def copy_name(rel: str, mark: str) -> str:
 def _short(text: str, most: int) -> str:
     """A part of a name that is possible on every PC, ``most`` bytes long: a disk counts
     bytes, or characters."""
-    raw = _BAD.sub("-", text).encode("utf-8", "replace")[:max(0, most)]
-    return raw.decode("utf-8", "ignore").strip(" .")
+    raw = _BAD.sub("-", text).encode("utf-8", "surrogateescape")[:max(0, most)]
+    return raw.decode("utf-8", "ignore").rstrip(" .").lstrip(" ")
 
 
 def _size(text: str) -> int:
-    return len(text.encode("utf-8", "replace"))
+    return len(text.encode("utf-8", "surrogateescape"))
 
 
 # --- texts ---------------------------------------------------------------------------------------
@@ -688,9 +693,9 @@ def _plain(entry: "tuple | None") -> bool:
     return entry is not None and entry[0] in ("100644", "100755")
 
 
-def _content(git: Git, entry: "tuple | None", limit: int = TYPED_MAX) -> "bytes | None":
+def _content(git: Git, entry: "tuple | None", limit: int = 0) -> "bytes | None":
     """None also for what is no plain file, or too large."""
-    return git.blob(entry[1], limit) if entry and _plain(entry) else None
+    return git.blob(entry[1], limit or TYPED_MAX) if entry and _plain(entry) else None
 
 
 def _mode(b: "tuple | None", o: "tuple | None", t: "tuple | None") -> str:
