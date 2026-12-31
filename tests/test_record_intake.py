@@ -918,6 +918,30 @@ def test_git_can_ask_which_records_this_pc_has_heard_of(qapp, pc, hub, tmp_path)
     assert titles(json.loads(known[-1][2][MAIN]))[0] == "t2" and len(first) == 1
 
 
+def test_an_edit_is_on_its_way_from_the_first_moment_on(qapp, pc, hub, monkeypatch):
+    """Git's sync asks for it, and waits: also if it was made while the worker was at something
+    else, until a worker has looked at it, and until the hub has answered."""
+    it = connected(qapp, hub, pc())
+    began, go, real = [], threading.Semaphore(0), ProjectRecords.work
+
+    def work(self):
+        began.append(1)
+        assert go.acquire(timeout=20.0)
+        return real(self)
+    monkeypatch.setattr(ProjectRecords, "work", work)
+    hub.colleague(PID, retitle(0, "by a colleague"))
+    assert pump(qapp, lambda: len(began) == 1) and not it.r.sending(PID)
+    hub.open.clear()
+    bookmark(it, "mine")
+    assert it.r.sending(PID)
+    go.release()                                        # that one is in, now comes the edit
+    assert pump(qapp, lambda: len(began) == 2) and it.r.sending(PID)
+    go.release(100)
+    assert not pump(qapp, lambda: not it.r.sending(PID), 0.3)
+    hub.open.set()
+    assert pump(qapp, lambda: "mine" in bookmarks(hub.record(PID)) and not it.r.sending(PID))
+
+
 def test_a_record_that_comes_while_git_puts_files_in(qapp, pc, hub, monkeypatch):
     """It goes in after that, and a wait of a moment is nothing to tell the user."""
     it = connected(qapp, hub, pc())

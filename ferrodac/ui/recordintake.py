@@ -325,7 +325,7 @@ class RecordIntake(QObject):
         """An edit made here is on its way to the hub, or waits for its turn. A git sync that
         comes first would bring colleagues a state that they then hear of again as a record."""
         p = self._projects.get(pid)
-        return p is not None and p.looked and self._up and (p.own or _EDITED in p.inbox)
+        return p is not None and p.looked and self._up and p.own
 
     def busy(self, pid: str) -> bool:
         """A merge is half in the folder (another program holds one of the files open): no
@@ -509,7 +509,8 @@ class RecordIntake(QObject):
             self._as_before(p)
             return
         p.inbox[:0] = t.events
-        p.again, p.busy, p.own, p.version = done.again, t.busy, t.own, t.version or p.version
+        p.again, p.busy, p.version = done.again, t.busy, t.version or p.version
+        p.own = t.own or _EDITED in p.inbox     # (one that was made while it ran)
         if t.broken:                            # made anew, from what is on the disk
             p.inbox[:0] = self._so_far(p.pid)
         elif t.look and p.records is not None:
