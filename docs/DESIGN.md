@@ -1050,65 +1050,119 @@ origin at it (the cache becomes the clone this section always meant) and runs
 the project's git queue — after each boundary commit (debounced), when a document
 reports an image it cannot load (the doc view's `imageMissing` → a sync → its
 `assetsChanged` reloads the images), on activation, when the hub link comes up
-and every two minutes for the active project. **Conflict policy** (the
-"odd sync races"): the merge never leaves markers. Files the hub re-materialises
-from its record (`project.json`, `sources.json`, `layouts/*.json`) and every
-document (`*.md`, whose live text the collaboration room rewrites on the next
-open) keep OUR copy and the merge is committed; so does everything under
-`reports/` — procedure outputs are machine-produced from shared data and
-re-runnable, and a *Build report* on two machines (or two users clicking the same
-tag) writes the same `reports/procedures/<instance>/<event>/` paths, which must
-not block every later sync (the last merger wins, the other side fast-forwards to
-it); and so do the channel display names (`source_names.json`, the project's
-relabel of its channels — key → name, its own file so a hub echo of the record
-cannot wipe it; two users renaming the same project must not block the sync, a
-lost label is typed again) and, from 1.4.3, the channel colours
-(`source_colors.json`, below; merged key by key after the merge). Any other
-conflict undoes the
-merge (`merge --abort`) and is reported with the file names — the user's work is
-never auto-merged away. A push origin rejects because it moved meanwhile is
-retried once after another fetch+merge. Unrelated histories merge (every
-existing cache folder has its own) — but such a FIRST sync (no commit in common
-with origin: a cache folder that never had a remote, a bench that had no git)
-keeps ours only for the record files: the folder's README (often just the
-starter), documents, reports and channel names were made without the team's
-history, and keep-ours would push them over the team's copies. There origin's
-copy is taken and the folder's own is saved beside it as `<name> (copy from <host>
-<date>)<ext>` and published with the merge (nothing is lost; an untouched starter
-README is not kept). A failing project backs off five minutes
-and is reported once per reason (a folder that was only being written to is not a
-failure: next paragraph). No hub change: the hub already provisions the
-repo and hands out the credential (`Projects.GetGitCredential`).
+and every two minutes for the active project. What becomes of a file that both sides
+have changed is the next paragraph's subject. A push that origin rejects because it moved
+meanwhile is tried again after another fetch and merge, up to six times. All benches hear
+of a hub record, or of a hub that is back, in the same moment, and would all commit and
+push at once: each waits for a random part of three seconds, only before such automatic
+syncs, and for a fraction of one before it pushes again. And the record goes first: while
+an edit of this bench is on its way to the hub, a sync asks again after a second, ten
+times at most (`RecordIntake.sending`), so git stores what the colleagues have already.
+A failing project backs off five minutes and is reported once per reason (that somebody
+else is at work in the folder or at origin is not a failure: "Written during a sync"). No
+hub change: the hub already provisions the repo and hands out the credential
+(`Projects.GetGitCredential`).
 
-**Written during a sync (1.4.6, decided 2026-12-23).** The sync runs on a worker
-while the GUI thread applies hub records and the user renames, bookmarks and writes.
-A file written between the sync's commit and its merge made git refuse the merge
-("Your local changes … would be overwritten"), and one such write (a colleague's
-record is enough) stopped the project's sync for five minutes. Records are *not*
-held back during a sync: the record applied late would then replace what the user
-edited meanwhile. Instead the sync takes in what was written:
-- *Commit again, merge again* (`ProjectRepo._merge_settled`). After the fetch, files
-  written since the commit that the merge would touch are committed too, before the
-  merge starts; when git still refuses because of such a file, the same again. Three
-  retries, each once the folder was quiet for 0.25 s (records come 10 to 80 ms
-  apart), given up after 3 s. A push rejected because a colleague was faster means a
-  second merge in the same sync: the three count over both. The user sees nothing of
-  it, the log has every retry.
-  *History ▸ Pull* does the same after its "Before pull" commit.
-- *Only this refusal.* git is asked in English (`LC_ALL=C`), and any of its wordings
-  counts (changed files, untracked files in the way, its own `stash create` failing
-  because a file changed under it). In words nobody knows, a plain refusal (exit 1
-  or 2) counts while a file the merge must write is changed here. A file another
-  program holds open (Windows), a name this PC cannot create (over 260 characters
-  there), a full disk, another git's lock, a real conflict, no network and a broken
-  repo are what they were: reported, five minutes. So are refusals with nothing to
-  commit in between: no one is writing then. The report quotes git's first error,
-  which names the file, not its last line.
-- *Still being written* after that (`SyncResult.raced`): not a failure. The sync runs
-  again after 5 s; three in a row are reported ("… is still being written here", the
-  chip) and tried every 30 s. What such a sync, or one whose push failed, had merged
-  before it stopped is announced to the app like any other (`SyncResult.pulled`, the
-  service's `synced`): the files are in the folder, and no later sync names them again.
+**Two commits become one (built 2026-12-31, 1.5.0).** Up to 1.4.6 `git merge` did it, by
+lines, in the folder. Where lines met, this bench's whole file stayed (layouts, documents,
+the project's settings, reports), and the colleague's edits in it were gone from the
+project though not from the history; any other conflict undid the merge, and the project did
+not sync until somebody had resolved it with git. Now git only stores and transports. The
+merge is computed from git's objects beside the folder (`core/gitmerge.py`), and no file, no
+index and no branch changes until the result is complete. Then it is put in (below).
+- *What becomes of a file that both sides have changed* depends on its kind
+  (`sharedstate/table.py`). The project's own files (`project.json`, `sources.json`, layouts,
+  names, colours, procedures) are merged value by value with the engine of §8.6, the same as
+  for a hub record; where both sides gave the same thing another value, one is in force and
+  the other is kept in the file as an open question. Documents are merged by lines, and where
+  the same lines were changed, ours stays and theirs is copied. A procedure's script is never
+  mixed: ours stays, theirs is copied. Its plots (`reports/procedures/`) are made again by the
+  next run, so the later one stays, without a copy. Of pictures, data and everything else
+  ours stays and theirs is copied. A file that one side deleted and the other changed stays.
+  So nothing blocks a sync, and no file ever has conflict markers.
+- *Copies* go to `conflicts/`, under the same path, with the bench, the day and eight letters
+  of their content in the name: `conflicts/docs/notes (A 2026-12-31 3dcbad9c).md`. Two benches
+  that make the same copy make the same file. Nobody but the user deletes them.
+- *The base* (`core/gitbase.py`). A merge needs to know what both had last, and git's answer is
+  often too old, because every bench commits a hub record for itself. So the states of a file
+  on both sides, commits and records (`ferroDAC-Record`, below), are laid side by side, and the
+  last one that both have had is the base; and once more for each chart, bookmark and channel
+  in which they differ. States that differ only in what nobody is asked about, the place of a
+  dock, a slider, a colour, say the same as questions go, but not as bases go: the base is the
+  one that both have had with all its values. The first version took the older one, and a
+  slider that one bench had moved went back to where it was for everybody.
+- *It ends.* Two benches that merge the same two commits get the same files, but for the choice
+  which version stays and which is the copy. And a merge that this bench made and nobody has
+  got yet is made anew instead of being merged again, when somebody else's push was faster.
+- *A first sync*, with no commit in common (a new PC whose folder came from hub records, a
+  bench that had no git): the team's file stays in its place and ours goes to `conflicts/`,
+  unless it is an untouched starter README. The channel colours are the exception: they are one
+  value per channel and made by themselves on every bench, so both sides' are kept. A
+  repository whose `project.json` is another project's is refused.
+- *Older benches* beside this one leave out what they do not know when they rewrite a file (the
+  export theme, the order of the panels). The merge puts it back into what they pushed.
+- *What it costs.* On the test PC a sync with one file changed on both sides starts 45 git
+  processes and takes 0.3 s (31 and 0.2 s in 1.4.6), one with nothing to do 14 (18). 20 layouts
+  of 40 panels, all changed on both sides, take 0.5 s. A document that both sides changed costs
+  two more processes. Windows is not measured; there a process costs far more.
+
+**After the merge (built 2026-12-31, 1.5.0).** `ProjectSyncService.took` handles what git's
+work did in a folder, whoever asked for it: a sync, *History ▸ Pull*, a commit that finished an
+interrupted merge.
+- *The app follows* (`synced`): the views read the files again, and the lane of the hub's
+  records publishes what the hub does not say yet. Questions that a merge has closed are noted
+  there too.
+- *What the user reads* (`ui/syncnews.py`): only what he may have to do something about. A copy
+  and where it is; which values are in question; a file that is open in another program, or
+  whose name this PC cannot have, once and not with every sync; what was missing and is back; a
+  damaged version that was set aside; a new number of a chart under which data is recorded.
+  Files that arrived and were merged without a question are the normal case: the short line
+  of an ordinary sync. The message of the merge commit lists everything, and History shows it
+  below the title of the merge.
+- *A file that another program has open* does not stop anything (`behind.json`). It is tried
+  again after 5 and 15 seconds and then every minute, without a sync, and at the next start.
+- *Missing files that came back* have a button in the status bar until the user has said what he
+  thinks of it: *Delete for everybody*, or *Keep them*.
+- *A procedure whose entry names another script* after a merge, or that a merge brings back, is
+  switched off here before the file goes in (`RunLog.switched_on`), in the run log on the disk
+  and in the runner. The switches are per PC, so whoever changed it has it on still. A new
+  name or setting is no reason; and a changed script needs to be trusted again, as before.
+- *The app is closed in the middle of it.* The worker goes on to the end of its step, and what
+  is left the next start does before anything reads the projects (`finish_open_merges`): the
+  hub's records first, since git waits for those, then git, as the first job of its queue. The
+  start waits three seconds at most. After that it comes like any other sync.
+- *Sharing a project* publishes the history of its folder, while the hub's copy of it, a new
+  folder, syncs with the same repository. If the copy is first, the push is refused, and the
+  two are merged; up to 1.4.6 the notes and pictures then stayed on that PC.
+
+**Written during a sync (1.4.6; anew 2026-12-31, 1.5.0).** The sync runs on a worker while
+hub records come in and the user renames, bookmarks and writes. Up to 1.4.5 one such write made
+git refuse the merge ("Your local changes … would be overwritten") and stopped the project's
+sync for five minutes. 1.4.6 committed and merged again, waited for a quiet folder, and undid
+merges that got stuck; and a file written in the first milliseconds of a `git merge` was still
+lost, because git looks at the files once and overwrites what comes after that (134 of 499
+records 0 to 20 ms after its start; 0 with a lock around it, for which others had to wait).
+Nothing of that is needed any more, since git does not touch the folder:
+- *Written while the merge is computed or put in:* each file is compared with what the merge was
+  made from, under the folder's lock (`core/projectlock.py`), in the moment before it is
+  replaced. If one of the project's own files is another one now, nothing is put in: the edit is
+  committed and the merge made anew, up to four times, and the fifth merges the edit into the
+  result. An edited document is merged with the result by lines. Of any other file the user's
+  stays and the merge's goes to `conflicts/`, but a plot that was made again meanwhile just
+  stays. 0 of 1,163 records written 0 to 20 ms after the start of a merge were lost, in any of
+  its phases (`window.py` of the study, Linux; Windows is not measured).
+- *The lock* is held for the comparing and renaming, never while git or the network is at work.
+  A worker that writes a record takes it (`hold`). The user interface never waits longer than
+  50 ms for it (`brief`) and then writes anyway, which is found like any other edit. A second app
+  on the same data is kept out by the data folder's own lock.
+- *Somebody else is at work* (`SyncResult.raced`: another git in the folder, a virus scanner on
+  one of git's files, others who are faster with every push): not a failure. The sync runs again
+  after 5 s; three in a row are reported, with the chip, and tried every 30 s. What such a sync,
+  or one whose push failed, had merged before it stopped is announced to the app like any other
+  (`took`): the files are in the folder, and no later sync names them again.
+- *What cannot be done in a moment* is reported, and tried again after five minutes: a full
+  disk, no network, a merge that the user has begun with git and not finished, a folder that is
+  not on a branch, a damaged history. It quotes git's first error, which names the file.
 - *No half-written file.* A record's layouts were truncated and rewritten in place;
   the sync could commit one empty or cut off (measured: 0.4 to 8 % of the commits
   made under constant rewriting), and a layout over 32 KB, which git maps, killed git and
@@ -1118,36 +1172,9 @@ edited meanwhile. Instead the sync takes in what was written:
   file and then opens it, and stores a longer replacement cut to the old length:
   `commit` stages again what changed while it staged. Files over 4 MB are staged once
   only: they are exports and copies that keep growing, and five tries stored a 40 MB
-  CSV five times in `.git` for a commit that held a part of it either way. The wait
-  for a quiet folder covers other programs that write into it piece by piece.
-- *Keep ours keeps the newest.* A merge that conflicts on a record's file put this
-  bench's *committed* copy back, over a record written since the merge. The file is
-  compared with what git left there first; what was written meanwhile stays.
-- *Undoing a merge* (`ProjectRepo._abort_merge`: a real conflict, in a sync or a
-  pull). git refuses `merge --abort` over a merged file that was written since: a
-  record in those few milliseconds left the project mid-merge for good, conflict
-  markers in the user's file and every later sync and commit refused. On a file that
-  itself conflicted, the undo threw the write away. What was written since the merge
-  is staged and remembered first and put back after the undo; git then refuses only
-  for a still later write, and the same is done again once the folder is quiet.
-- *git's own gap, and the lock (2026-12-25).* `git merge` is not safe against a write in
-  the same moment. It looks at the files once, at its start, and overwrites what is
-  written from then until it puts its own version there; and refusing a real merge, a
-  newer git (seen with 2.53) resets the folder to the last commit and puts back only
-  what it had stashed before. The gap is about 5 ms per merge that brings a change to the
-  same file (Linux; Windows is not measured). `merge --abort` has it over the files it
-  resets. Committing first and waiting for quiet keeps most writes out of it; the rest
-  needs the folder to itself. So each project folder has one lock inside the process
-  (`core/projectlock.py`; a second app on the same data is kept out by the data folder's
-  own lock). git holds it from the last look at the files to the commit of the merge
-  (`_merge_fetched`, `_merge_pulled`), never over the network, and lets it go while it
-  waits for a quiet folder. *History ▸ Pull* is a fetch and then a merge for that reason.
-  A worker that writes a record takes it (`hold`) and is before the merge or after it:
-  with real git and a record 0 to 20 ms after the start of the merge, 134 of 499 were
-  lost without the lock and 0 of 777 with it. The user never waits for git: what the GUI
-  writes (`brief`) goes in at once beside a merge, which is as safe as in 1.4.6 and no
-  safer. Hub records are not among that any more, where a worker merges them (below).
-  Commits take no lock.
+  CSV five times in `.git` for a commit that held a part of it either way. A file that another
+  program writes piece by piece can be committed as it is at that moment; the next commit has
+  the rest.
 - *Setters change their own keys (2026-12-25).* A setter saved the `project.json` in memory
   as a whole, and a copy older than the last sync put a colleague's name, bookmarks and
   span back for every bench. Every setter now reads the file, changes its keys and
@@ -1205,7 +1232,7 @@ benches had in common last.
   history for good. It is read either way.
 - No hub, no line. The hub's own folders are never committed.
 
-**Putting a merge into the folder (built 2026-12-31, 1.5.0; not used by the sync yet).**
+**Putting a merge into the folder (built 2026-12-31, 1.5.0).**
 `core/gitput.py` takes a merge that was computed outside the folder and brings the folder, the
 index and the branch there, in seven steps, each on the disk before the next: the new files
 ready in `.git/ferrodac/merge/`; the journal `merge.json`; file by file with the folder's lock,
@@ -1216,7 +1243,7 @@ nobody else has moved it; the journal goes. After a crash the same steps are don
   and the merge computed anew. The merge may have given a chart another number, and an edit
   merged into the result could make two of one. A document that was edited is merged with the
   result by lines; where that does not work, and for any other file, the merge's version
-  becomes a copy in `conflicts/`.
+  becomes a copy in `conflicts/`. (Not of a plot: the one made meanwhile is the later one.)
 - *No single file stops it.* What is held open is tried for a second and then noted.
 - *The lock* is held for all of the project's own files at once (100 layouts of 170 KB: 80 ms
   on the test PC), for the others 20 ms at a time with a pause, or the user interface gets no
@@ -1284,21 +1311,14 @@ travels with the folder.
 - *A colleague's colours* arrive with the file sync (the status line adds
   "channel colours updated") or a History ▸ Pull: the file is read and every
   display recolours in place.
-- *Conflicts.* Two benches that add or change colours between two syncs conflict
-  on the file (JSON's commas put neighbouring entries on touching lines). Git keeps
-  ours for it (`sync_keep_ours`, passed by `ui/projectsync`;
-  `core/projectgit.keep_ours`, which the hub imports, is unchanged), and the
-  automatic sync then merges it key by key (`sync_project`, `ColourConflicts`:
-  the base, ours and theirs git holds during the merge, `channelcolors.merge3`:
-  each key from the side that changed it, ours when both did), writes the result
-  and publishes it with a second sync at once. So a colour chosen by hand on one
-  bench and a colour fixed automatically on another both survive; only the same
-  channel coloured differently on two benches keeps the last merger's. A first
-  sync (no history in common with origin) takes origin's copy and saves ours
-  beside it, as for every file. The file is written with LF line ends on every
-  system, so Windows and Linux benches change only the lines they mean to.
+- *Both sides changed it.* The file is merged entry by entry like every file of the project's
+  own ("Two commits become one"; 1.4.3 to 1.4.6 had a merge of its own for it). So a colour
+  chosen by hand on one bench and one fixed automatically on another both survive. The same
+  channel coloured differently on two benches has one of the two everywhere afterwards, and
+  nobody is asked. In a first sync both sides' colours are kept. The file is written with LF line ends on every system, so
+  that a 1.4.x that merges it by lines finds only the lines that were changed.
 - *Older benches.* 1.4.2 and older ignore the file, and git carries it past them
-  untouched. 1.4.2's policy stops a sync on a conflict in it, and a 1.4.2 bench
+  untouched. 1.4.2's git merge stops a sync on a conflict in it, and a 1.4.2 bench
   never edits the file — except a bench rolled back from 1.4.3 with an edit of it
   not yet published (written while offline, or the app closed within seconds of
   a pick). That bench's sync of the project then stops at every try until the
@@ -1464,7 +1484,7 @@ where the rules are; `ui/recordintake.py` is the Qt part around it.
 *What stays open.* Between benches of this version, on a normal link or with outages, the
 hub loses next to nothing: 3 of 11,600 edits in the simulated fleets (`tests/fleet`; three
 benches of 1.4.6 lose 12 % of theirs). There a bench edits what is in the file, not what is
-on a screen. This version is not released before the first two of these limits are gone:
+on a screen. This version is not released before the first of these limits is gone:
 - *An open layout of this version puts a colleague's changes back*, as in 1.4.6. The record
   is merged into the file, and the screen shows it at the next reopen (1.4.3). An autosave
   before that writes the whole screen: the title that a colleague gave a chart is the old
@@ -1473,9 +1493,6 @@ on a screen. This version is not released before the first two of these limits a
   id). That is the normal case, two people with the same layout open, so saves have to merge
   as well (`test_an_open_layout_leaves_a_colleague_s_changes` is expected to fail until
   then). They need to know which panels got a new id in a merge (`Done.renamed`).
-- *Git still takes one side's whole file.* Its sync does not merge with the library yet, and
-  what it takes goes on to the hub. In the same fleets with a repository that is 7 of 2,600
-  edits, and 1 in 10 where everything goes wrong at once.
 - *Old screens of 1.4.x.* 1.4.0 and 1.4.1 write their whole screen over a layout when they
   open it, and any 1.4.x whose screen is older than the file does it with its next edit.
   That puts old values back over what came meanwhile, for everybody. The benches of this
@@ -1623,7 +1640,7 @@ before; 1.4.1 rewrites `working.json` without the note, which then counts as
 absent. Not covered here: a colleague's version arriving while the project is
 OPEN (after the first record) is still shown only at the next reopen (live
 re-apply, 1.4.3), an edit made here on top of the stale view still wins
-(keep-ours, until 1.5.0 merges layouts), and a local clone of a hub project
+(until 1.5.0 merges saves), and a local clone of a hub project
 restores its session as a local project does.
 
 `Project.apply_record` (which the hub uses to write its project folders) is
@@ -1674,13 +1691,8 @@ to, so it backs up before it changes anything and ignores what newer versions ad
   `Bench: ferrodac@<host>` (the hub link's agent id), appended to the message by
   the app (older git has no `commit --trailer`); `git interpret-trailers` and
   `%(trailers)` read them. The fleet check finds every bench that pushes this way,
-  viewers included, which the hub's catalog cannot see. A merge whose conflicts the
-  sync resolved names the resolution in its message instead of git's
-  `# Conflicts:` list. Pull merges with `--no-commit` and then makes the merge
-  commit itself (with the 120 s the `git pull` had; a commit that times out has its
-  index.lock dropped and the merge undone, never left half done), and says
-  "Merged the remote's changes." instead of git's "stopped before committing"
-  line.
+  viewers included, which the hub's catalog cannot see. A merge says in its message
+  what it has done with files that both sides had changed.
 
 **The backup of 1.5.0 (decided and built 2026-12-24).** 1.5.0 merges files that 1.4.x
 replaced (§8.6). So it backs every clone up once more before it first merges anything
@@ -2446,13 +2458,11 @@ publish of its own.
 - **A shared layout file is never built from `_session_data()`,** on any path, so a
   failure can never write this bench's window, devices or blobs into it.
 
-**Writes wait for a running sync.** The git worker merges on its own thread
-(projectsync `_ops.run`). A write between the merge's write and its commit would
-revert the merge, and the revert would then be committed and published. While a
-sync of the project is running, a layout write (content, Share, a new layout) is
-postponed and runs from the sync's `_done`. 1.4.2 has the same race on every
-autosave; projectsync gains `running(pid)` for it (`in_flight` also counts a queued
-sync).
+**Writes wait for a running sync.** While a sync of the project is running, a layout write
+(content, Share, a new layout) is postponed and runs from the sync's end (`running(pid)`;
+`in_flight` also counts a queued sync). Up to 1.4.6 a write between the merge's write and its
+commit reverted the merge, for everybody. It is only found now, but it makes the merge begin
+again, and a sync is over in a moment.
 
 **Solo projects (Q-A6).** Nobody shares them, so they have no chip and no Share. The
 autosave writes the open layout when the content changed **or** a gesture changed

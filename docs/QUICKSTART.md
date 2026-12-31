@@ -511,20 +511,31 @@ boundary commit (a run, a report block, a photo, settled document edits), when a
 document shows an image that has not arrived yet, when you switch to the
 project, and every couple of minutes while connected. A plot a procedure made on
 another machine appears in the shared report a moment after that machine
-published it. If two machines edit the same file while apart, the sync keeps
-your copy for the files the hub re-materialises (project settings, layouts),
-for documents (their live text lives in the collaboration room) and for
-procedure outputs under `reports/` (the same run on two machines; both end with
-one copy), and reports anything else in the status bar — **Project ▸ History…** is the manual path
-(Push / Pull) for those. You can keep working while it syncs: what is saved or arrives from a
-colleague in the middle of a sync goes up with it, or a few seconds later. Only a file that some
-program keeps writing for longer holds the sync up; the status bar then names it.
+published it. You can keep working while it syncs. **Project ▸ History…** shows what was done, and
+has Push and Pull for when you want it at once.
+
+**When you and a colleague change the same file**, nothing is lost and nothing stops:
+
+- Layouts, names, colours and the project's settings are merged, setting by setting.
+- Notes and other text are merged line by line. If you both changed the same lines, yours stay,
+  and the colleague's whole document is in the project's folder `conflicts`, with the name of
+  their computer and the day in its name. Copy from it what you need and delete it.
+- Of a picture, a data file or a procedure's script yours stays, and theirs is in `conflicts`.
+- Of a plot that a procedure makes, everybody has the later one.
+- A file that one of you deleted and the other changed stays.
+
+The status bar says so when there is a copy, and where it is. If a file is open in another
+program, for example a table in Excel, only this file waits: it follows within a minute after
+you close it. When a colleague has changed a procedure so that it runs another script, it is switched
+off on your computer until you have looked at it and switch it on again.
 
 Delete a layout in ferroDAC, not in the file manager. In a project that you share, a layout or
 settings file that is just gone comes back with the next sync, because it was more likely lost
 than deleted. The same goes for your other files when a whole folder with five or more of them,
-or more than half of the project, is gone at once. Single documents and data files you can delete
-with any program. If `project.json` itself is missing, nothing is synced until it is there again.
+or more than half of the project, is gone at once. The button **missing file put back…** in the
+status bar deletes them for everybody, if that is what you wanted. Single documents and data files
+you can delete with any program. If `project.json` itself is missing, nothing is synced until it
+is there again.
 
 A project's name, channels, bookmarks and layouts also come over the hub itself, within
 a moment. When you and a colleague change different things at the same time, both changes stay,
