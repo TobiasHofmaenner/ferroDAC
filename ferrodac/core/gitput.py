@@ -160,6 +160,7 @@ class GitPut:
         self.ready = gitnotes.path(folder, "merge")
         self.journal = gitnotes.path(folder, "merge.json")
         self.lock = project_lock(self.folder)
+        self._respelt: "set[str]" = set()       # (``_other_spelling``)
         self._there = Names(self.folder)        # looked up anew in each hold of the lock
         self._near: dict = {}           # {file: the new one, beside its place} (``_bring_near``)
 
@@ -188,6 +189,7 @@ class GitPut:
                 if after:
                     job.no[rel] = "name", f"{rel}: this PC cannot have a file of that name"
                 files[rel] = None, after        # (nor does it have one to delete)
+        self._respelt = self._other_spelling(files, plan.head, plan.commit)
         new = {r: after for r, (_b, after) in files.items() if after and r not in job.no}
         job.switch_off = self._to_switch_off(plan.head, *files.get(PROCEDURES, (None, None)))
         self.probe("ready")
@@ -197,7 +199,7 @@ class GitPut:
             _names_on_disk(os.path.join(self.folder, ".git"))
             self._room(new)
             self._write_new(new, plan.commit)
-            now = self._look(r for r in files if r not in job.no)
+            now = self._look({r: was for r, (was, _new) in files.items() if r not in job.no})
             for rel, (before, after) in files.items():
                 if rel in job.no:
                     job.files[rel] = File(None, "", None, after)
@@ -239,9 +241,9 @@ class GitPut:
 
     def late(self) -> "Report | None":
         """The files that could not go in so far, if one of them can now. None: nothing to do."""
-        there = Names(self.folder)
-        if not any(self._can_go(rel, n["kind"], there)
-                   for rel, n in gitnotes.behind(self.folder).items()):
+        behind = gitnotes.behind(self.folder)
+        there = Names(self.folder, self._other_spelling(behind, "HEAD"))
+        if not any(self._can_go(rel, n["kind"], there) for rel, n in behind.items()):
             return None
         head = self._head()
         return self.put(gitmerge.Plan(head, head, head)) if head else None
@@ -284,6 +286,7 @@ class GitPut:
             return None
         try:
             os.makedirs(self.ready, exist_ok=True)
+            self._respelt = self._other_spelling(job.files, job.head, job.commit)
             return self._carry_out(job, {})
         except Busy:
             raise
@@ -451,15 +454,28 @@ class GitPut:
         return ""
 
     # -- what is in the folder ------------------------------------------------------------------
+    def _list_anew(self) -> None:
+        self._there = Names(self.folder, self._respelt)
+
+    def _other_spelling(self, rels: "Iterable[str]", *commits: str) -> set:
+        """Those of the files that somebody has renamed from "notes.md" to "Notes.md" in the file
+        manager, on a PC where both are the same file. git goes on with the old name there, and
+        so does the merge. But where git knows the new name as well, that is another file."""
+        there = Names(self.folder)
+        new = {r: name for r in rels if not there.has(r) and os.path.lexists(self._path(r))
+               and (name := there.other_spelling(r))}
+        known = {r for commit in commits for r in self.git.tree(commit)} if new else ()
+        return {r for r, name in new.items() if name not in known}
+
     class _Found(NamedTuple):
         digest: "str | None"
         stamp: "tuple | None"           # from before it was read
         id: "str | None"                # what git would call it; None also when that is not known
 
-    def _look(self, rels: "Iterable[str]") -> dict:
-        """{file: _Found}"""
-        out, ask, there = {}, [], Names(self.folder)
-        for rel in rels:
+    def _look(self, made_from: dict) -> dict:
+        """{file: _Found}. ``made_from``: {file: the (mode, id) that the merge was made from}."""
+        out, ask, there = {}, [], Names(self.folder, self._respelt)
+        for rel in made_from:
             path = self._path(rel)
             seen = _stamp(path)
             if seen is None or not there.has(rel):
@@ -475,7 +491,14 @@ class GitPut:
                     ask.append(rel)
                 except OSError:             # Windows: another program lets nobody read it
                     out[rel] = self._Found(UNREAD, seen, UNREAD)
-        for rel, sha in zip(ask, self._ids(ask), strict=True):
+        ids = dict(zip(ask, self._ids(ask), strict=True))
+        # With core.autocrlf git would give a file another id, although it is just what git has:
+        # where that has Windows line ends, git itself leaves them alone. (So no edit is seen in
+        # a file that nobody has touched.)
+        was = {rel: entry[1] for rel in ask if (entry := made_from[rel]) and entry[1] != ids[rel]}
+        ids.update((rel, sha) for rel, sha in zip(
+            was, self._ids([*was], "--no-filters"), strict=True) if sha == was[rel])
+        for rel, sha in ids.items():
             digest, seen, _id = out[rel]
             path = self._path(rel)
             with suppress(OSError):
@@ -485,16 +508,17 @@ class GitPut:
             out[rel] = self._Found(CHANGED, seen, CHANGED)      # it was written just now
         return out
 
-    def _ids(self, rels: list) -> list:
+    def _ids(self, rels: list, *how: str) -> list:
         """The ids that git would give these files. None: it cannot read one."""
         odd = [r for r in rels if "\n" in r or r.startswith('"')]
         if rels and not odd:
             said = self.git.text(
-                "hash-object", "--stdin-paths", check=False, timeout=FILTERS, config=ANY_NAME,
+                "hash-object", *how, "--stdin-paths", check=False, timeout=FILTERS,
+                config=ANY_NAME,
                 data=("\n".join(rels) + "\n").encode("utf-8", "surrogateescape")).split()
             if not self.git.last.returncode:
                 return said
-        return [self.git.line("hash-object", "--", r, check=False, timeout=FILTERS,
+        return [self.git.line("hash-object", *how, "--", r, check=False, timeout=FILTERS,
                               config=ANY_NAME) or None for r in rels]
 
     @staticmethod
@@ -527,7 +551,7 @@ class GitPut:
         edited = False
         while typed or rest:
             with self.lock.hold(_WHY):
-                self._there = Names(self.folder)
+                self._list_anew()
                 if edited := any(self._was_edited(r, files[r], seen) for r in typed if r in own):
                     break
                 while typed:
@@ -618,17 +642,17 @@ class GitPut:
         path, new = self._path(rel), self._near.get(rel) or self._new(rel)
         if not os.path.isdir(os.path.dirname(path)):
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            self._there = Names(self.folder)
+            self._list_anew()
         _although_read_only(path, lambda: os.replace(new, path))
         if self._near.pop(rel, None):
             self._remove(self._new(rel))
         self._there.new(rel)
         if twin:
-            self._there = Names(self.folder)
+            self._list_anew()
             if not self._there.has(rel):    # Linux gives a new "plan.md" on NTFS the name of the
                 os.replace(path, new)       # "Plan.md" that was deleted just now, but only once
                 os.replace(new, path)
-                self._there = Names(self.folder)
+                self._list_anew()
 
     def _remove_empty(self, folder: str) -> None:
         while folder:
@@ -636,7 +660,7 @@ class GitPut:
                 os.rmdir(self._path(folder))
             except OSError:
                 return
-            self._there = Names(self.folder)
+            self._list_anew()
             folder = folder.rpartition("/")[0]
 
     # -- what was edited while the merge was made ------------------------------------------------
@@ -651,7 +675,7 @@ class GitPut:
         for near in (self._near.pop(r, None) for r in moved):
             if near:
                 self._remove(near)
-        more, now = set(), self._look(moved)
+        more, now = set(), self._look({r: job.files[r].before for r in moved})
         for rel in moved:
             file, (digest, _seen, sha) = job.files[rel], now[rel]
             if digest == FOLDER:
@@ -818,10 +842,11 @@ def in_the_way(folder: str, rel: str) -> bool:
 
 
 class Names:
-    """What is in the folders of a project, each listed once, when it is asked for."""
+    """What is in the folders of a project, each listed once, when it is asked for. ``respelt``:
+    files that are the same one in other upper and lower case letters."""
 
-    def __init__(self, folder: str):
-        self.folder = folder
+    def __init__(self, folder: str, respelt: "Iterable[str]" = ()):
+        self.folder, self.respelt = folder, respelt
         self._listed: dict = {}
 
     def of(self, folder: str) -> "set | None":
@@ -839,15 +864,26 @@ class Names:
     def has(self, rel: str) -> bool:
         """Whether the file is there by its own name. Where "main" and "Main" are the same file,
         both can be opened, but only one is there."""
+        return bool(self._called(rel))
+
+    def _called(self, rel: str) -> str:
+        """The name by which the file is there, "" when it is not."""
         folder, _s, name = rel.rpartition("/")
-        return name in (self.of(folder) or ())
+        return rel if name in (self.of(folder) or ()) \
+            else self.other_spelling(rel) if rel in self.respelt else ""
+
+    def other_spelling(self, rel: str) -> str:
+        """The file that is there by this name but for upper and lower case, "" for none."""
+        folder, _s, name = rel.rpartition("/")
+        return next((f"{folder}/{n}" if folder else n for n in self.of(folder) or ()
+                     if n != name and fold(n) == fold(name)), "")
 
     def new(self, rel: str) -> None:
         folder, _s, name = rel.rpartition("/")
         (self.of(folder) or set()).add(name)
 
     def gone(self, rel: str) -> None:
-        folder, _s, name = rel.rpartition("/")
+        folder, _s, name = self._called(rel).rpartition("/")
         (self.of(folder) or set()).discard(name)
 
 

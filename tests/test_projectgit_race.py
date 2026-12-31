@@ -478,6 +478,35 @@ def test_no_file_ever_has_conflict_markers(pair, git_isolated, crlf):
     assert not ra.is_dirty()
 
 
+@pytest.mark.parametrize("crlf", ["true", "input", "false"])
+def test_a_file_that_git_has_with_windows_line_ends_is_no_edit(pair, git_isolated, crlf):
+    """Python's csv module writes them on every system. Nobody here has touched these files, so
+    what the colleague makes of them, or that he deletes them, is what everybody has."""
+    a, ra, b, rb = pair
+    names = ("procedures/bake.py", "reports/procedures/bake/result.csv", "data/run.csv",
+             "docs/bake.md", LAYOUT)
+    old, new = ({rel: (_layout(t) if rel == LAYOUT else f"# {t}\n\nT = 200\n").replace("\n", "\r\n")
+                 for rel in names} for t in ("old", "new"))
+    gone = [rel.replace(".", "-2.") for rel in names]
+    for rel, two in zip(names, gone, strict=True):
+        _write(b, rel, old[rel])
+        _write(b, two, old[rel])
+    assert rb.sync().ok
+    git_isolated.write_text(f"[core]\n\tautocrlf = {crlf}\n")
+    assert ra.sync().ok and not ra.is_dirty()
+    git_isolated.write_text("[core]\n\tautocrlf = false\n")
+    for rel, two in zip(names, gone, strict=True):
+        _write(b, rel, new[rel])
+        _put(b, two, None)
+    assert rb.sync().ok
+    git_isolated.write_text(f"[core]\n\tautocrlf = {crlf}\n")
+    res, head = ra.sync(), rb.head()
+    assert res.ok and not (res.retried or res.merged_again or res.copies), res
+    assert ra.head() == head and not ra.is_dirty()
+    for rel, two in zip(names, gone, strict=True):
+        assert (a / rel).read_bytes() == new[rel].encode() and not (a / two).exists(), rel
+
+
 # what the file is: (in the last common commit, ours, theirs, written as the merge goes in)
 BESIDE = {
     "theirs changed it": ("base\n", "base\n", "theirs\n", "late\n"),

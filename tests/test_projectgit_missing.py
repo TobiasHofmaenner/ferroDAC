@@ -326,6 +326,30 @@ def test_an_edit_beside_a_name_that_differs_only_in_case(pair):
     assert a.git("show", f"HEAD:{here}") == "edited\n" and a.git("show", f"HEAD:{other}") == was
 
 
+def test_a_file_that_is_renamed_only_in_upper_and_lower_case(pair):
+    """In the file manager, on a PC where both names are one file: git does not see it there and
+    goes on with the old name. It stays one file, for everybody."""
+    a, b = pair
+    if not (a.path / "DOCS").exists():
+        pytest.skip("this disk tells them apart")
+    renamed = {"docs/1.md": "docs/1.MD", "docs/2.md": "docs/2.MD",
+               "layouts/Main.json": "layouts/main.json"}
+    for rel, new in renamed.items():                # (Linux needs the step between)
+        os.rename(a.path / rel, a.path / "between")
+        os.rename(a.path / "between", a.path / new)
+    assert not a.repo.is_dirty()
+    a.write({"docs/1.MD": b"mine\n" + FILES["docs/1.md"]})
+    out = _bring(a, {"docs/1.md": FILES["docs/1.md"] + b"end\n", "docs/2.md": None,
+                     "layouts/Main.json": _layout("Two")})
+    assert not (out.behind or out.copies or a.behind()) and a.repo.sync().ok
+    assert b.repo.sync().ok
+    for bench in (a, b):
+        assert bench.committed() == FILES.keys() - {"docs/2.md"} and not bench.repo.is_dirty()
+        assert bench.read("docs/1.md").split() == [b"mine", b"doc", b"1", b"end"]
+        assert not bench.read("docs/2.md")
+        assert json.loads(bench.read("layouts/Main.json")) == json.loads(_layout("Two"))
+
+
 # -- a merge that is only half in the folder ------------------------------------------------------------
 
 class Dies(BaseException):
