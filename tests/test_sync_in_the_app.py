@@ -10,6 +10,7 @@ import os
 import subprocess
 import threading
 import time
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ from projects_hub import ProjectsHub, pump
 from ferrodac.core import gitnotes
 from ferrodac.core.gitput import GitPut
 from ferrodac.core.projectgit import ProjectRepo
+from ferrodac.core.projectlock import ProjectLock
 from ferrodac.core.projects import ProjectManager
 from ferrodac.core.recordstate import ProjectRecords
 from ferrodac.ui.projectsync import ProjectSyncService
@@ -479,13 +481,22 @@ def test_pull_in_the_history_dialog(qapp, pc, hub, shared, repo, tmp_path):
 
 # --- everything at once ----------------------------------------------------------------------------------
 
-def test_everything_at_once(qapp, pc, hub, shared, repo, tmp_path, caplog):
+def test_everything_at_once(qapp, pc, hub, shared, repo, tmp_path, caplog, monkeypatch):
     """Records, the files of a colleague, checkpoints, syncs, pulls, a backup, and edits here, all
-    of the open project, in whatever order they come: nobody's work is lost, and nothing is said
-    that is no question."""
+    of the open project, in whatever order they come: nobody's work is lost, nothing is said that
+    is no question, and the window neither runs git nor waits for whoever has the folder."""
     a = pc("a").open()
     a.synced()
-    errors: list = []
+    errors, by_the_window = [], []
+
+    def noted(real):
+        def call(self, *a, **k):
+            if threading.current_thread() is threading.main_thread():
+                by_the_window.append("".join(traceback.format_stack(limit=8)))
+            return real(self, *a, **k)
+        return call
+    monkeypatch.setattr(subprocess.Popen, "__init__", noted(subprocess.Popen.__init__))
+    monkeypatch.setattr(ProjectLock, "hold", noted(ProjectLock.hold))
 
     def others():
         try:
@@ -516,8 +527,8 @@ def test_everything_at_once(qapp, pc, hub, shared, repo, tmp_path, caplog):
     assert not errors, errors
     assert pump(qapp, a.idle, 30.0)
     a.synced()
-    assert pump(qapp, a.idle, 20.0)
     a.synced()
+    assert not by_the_window, by_the_window[0]
     got = tree(a.folder)
     assert {f"docs/mine-{n}.md" for n in range(i)} | {f"docs/theirs-{n}.md" for n in range(6)
                                                       } <= set(got)

@@ -674,15 +674,25 @@ def test_a_file_that_is_open_elsewhere_follows_when_it_is_closed(
 
 def test_a_file_that_was_open_when_the_app_was_closed(qapp, tmp_path, monkeypatch, git_isolated,
                                                       held):
-    """The next start looks for it, whether the hub can be reached or not."""
+    """The next start looks for it, whether the hub can be reached or not. Where there is
+    nothing to look for, no git job is started for the project."""
     r = _rig(qapp, tmp_path, monkeypatch)
+    table = r.folder / "table.csv"
     _colleague_pushes(r, "table.csv", "1\n")
-    held.add(str(r.folder / "table.csv"))
-    (r.folder / "table.csv").write_text("")               # (so that there is a file to hold)
     assert r.svc.sync("p1", "test")
     r.runner.complete_all()
     r.svc.look_for_rests()
-    assert len(r.runner.pending()) == bool(r.repo.behind())
+    assert not r.runner.pending()
+    _colleague_pushes(r, "table.csv", "2\n")
+    held.add(str(table))
+    assert r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    assert table.read_text() == "1\n"
+    r.svc.set_connected(False)
+    held.clear()                                          # (the app is closed, and so is it)
+    r.svc.look_for_rests()
+    r.runner.complete_all()
+    assert table.read_text() == "2\n" and not r.repo.behind()
 
 
 # -- files that were missing ------------------------------------------------------------
