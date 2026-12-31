@@ -22,6 +22,8 @@ import os
 import re
 import time
 import uuid
+from collections import Counter
+from difflib import SequenceMatcher
 
 from ..core.arrangement import has_git_remote
 from ..core.projectlock import project_lock
@@ -29,6 +31,11 @@ from ..core.sharedstate import text3
 from ..procedures import NOT_PLACED, docsection
 
 log = logging.getLogger("ferrodac.procedures")
+
+#: Where the editor and a colleague both added lines at one place, as at the end of a log:
+#: True leaves all of them in, the colleague's first. False leaves the editor's in, and the
+#: colleague's version goes to ``conflicts/``.
+KEEP_BOTH_ADDITIONS = False
 
 REPLACE_RETRIES = 10          # a refused os.replace (Windows: file held open) …
 REPLACE_PAUSE_S = 0.05        # … is retried this often, this far apart
@@ -131,15 +138,38 @@ def save_text(path: str, base: str, text: str, joined: bool = False) -> "tuple[s
 def _taken_in(base: str, text: str, now: str) -> "tuple[str, bool]":
     """(``text`` with what the file has got since ``base``, whether some of that had to
     give way)."""
-    out = text3.merge(base, text, now)
-    if out is not None:
-        return out, False
-    for further, less in ((text, now), (now, text)):   # one is the other a moment later:
-        if text3.typed_further(further, less, base):   # two benches in a live session
-            return further, False
-    out = text3.merge(base, text, now, favour_ours=True) or ""
+    if now == base:                                          # nearly always
+        return text, False
+    base, now = _own_lines(base, text, now)
+    # (a last line without its end is still being typed. To a merge it would be another line)
+    b, ours, theirs = (x + "\n" if x and x[-1] != "\n" else x for x in (base, text, now))
+    out = text3.merge(b, ours, theirs)
+    if out is None:
+        for further, less in ((text, now), (now, text)):     # one is the other a moment later:
+            if text3.typed_further(further, less, base):     # a live session on two benches
+                return further, False
+    if out is None and KEEP_BOTH_ADDITIONS:
+        out = text3.merge(b, ours, theirs, both="theirs")
+    if out is None:
+        out = text3.merge(b, ours, theirs, favour_ours=True)
+    if out is None or out == ours:                           # (None: too long to compare)
+        out = text
+    elif text[-1:] != "\n" != now[-1:]:
+        out = out[:-1]
     known = {*base.split("\n"), *out.split("\n")}
     return out, any(line.strip() and line not in known for line in now.split("\n"))
+
+
+def _own_lines(base: str, text: str, now: str) -> "tuple[str, str]":
+    """``base`` and ``now`` with the lines that only the editor has changed as they are in
+    ``text``. For a merge, lines that touch are one change. So the colleague's line right
+    below the one that is being typed would have to give way to it."""
+    old, mine, theirs = (x.split("\n") for x in (base, text, now))
+    once = {x for x, n in Counter(old).items() if n == 1} & {
+        x for x, n in Counter(theirs).items() if n == 1}
+    changed = {a: b for op, i, j, k, m in SequenceMatcher(None, old, mine).get_opcodes()
+               if op == "replace" for a, b in zip(old[i:j], mine[k:m], strict=False) if a in once}
+    return tuple("\n".join(changed.get(x, x) for x in lines) for lines in (old, theirs))
 
 
 def _set_aside(folder: str, path: str) -> str:
