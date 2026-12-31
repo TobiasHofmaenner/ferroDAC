@@ -510,6 +510,12 @@ one copy), and reports anything else in the status bar — **Project ▸ History
 colleague in the middle of a sync goes up with it, or a few seconds later. Only a file that some
 program keeps writing for longer holds the sync up; the status bar then names it.
 
+Delete a layout in ferroDAC, not in the file manager. In a project that you share, a layout or
+settings file that is just gone comes back with the next sync, because it was more likely lost
+than deleted. The same goes for your other files when a whole folder with five or more of them,
+or more than half of the project, is gone at once. Single documents and data files you can delete
+with any program. If `project.json` itself is missing, nothing is synced until it is there again.
+
 A project's name, channels, bookmarks and layouts also come over the hub itself, within
 a moment. When you and a colleague change different things at the same time, both changes stay,
 also when one of you was offline. If you both changed the same thing, the status bar says that

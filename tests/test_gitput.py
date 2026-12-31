@@ -89,7 +89,8 @@ class Bench:
         rows = []
         for rel, raw in files.items():
             mode, sha = raw if isinstance(raw, tuple) else ("0", "0" * 40) if raw is None \
-                else ((modes or {}).get(rel, "100644"), self.git.write(raw))
+                else ((modes or {}).get(rel, "100644"),
+                      self.git.line("hash-object", "-w", "--stdin", data=raw))
             rows.append(f"{mode} {sha}\t{rel}\0")
         self.git.cmd("read-tree", head, env=env, config=gitput.ANY_NAME)
         self.git.cmd("update-index", "-z", "--index-info", env=env, config=gitput.ANY_NAME,
@@ -679,7 +680,7 @@ def test_an_error_before_the_journal_leaves_nothing(bench, monkeypatch, how):
         plan.changed["docs/x.md"] = None, ("100644", plan.changed[DOC][1][1])       # not in it
     else:
         monkeypatch.setattr(gitput, "_on_disk", _raise(OSError(errno.ENOSPC, "no space left")))
-    with pytest.raises((OSError, RuntimeError)):
+    with pytest.raises(Exception, match="room|docs/x.md|space"):
         bench.put(plan)
     assert bench.files() == BEFORE and bench.left() == [] and bench.head() == plan.head
     assert not bench.status()

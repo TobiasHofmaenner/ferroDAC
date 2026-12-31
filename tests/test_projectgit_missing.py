@@ -239,7 +239,8 @@ def _bring(bench, files):
         head = git.line("rev-parse", "HEAD")
         git.cmd("read-tree", head, env=env)
         git.cmd("update-index", "-z", "--index-info", env=env, data="".join(
-            f"100644 {git.write(raw)}\t{rel}\0" if raw is not None else f"0 {'0' * 40}\t{rel}\0"
+            f"0 {'0' * 40}\t{rel}\0" if raw is None else "100644 {}\t{}\0".format(
+                git.line("hash-object", "-w", "--stdin", data=raw), rel)
             for rel, raw in files.items()).encode())
         commit = git.line("commit-tree", "-p", head, "-m", "merge", git.line("write-tree", env=env))
         was, now = git.tree(head), git.tree(commit)
@@ -296,6 +297,18 @@ def test_an_edit_of_a_held_file_is_not_lost(pair, held):
     assert a.repo.late() == ["docs/1.md"] and a.read("docs/1.md") == b"mine\n" + long + b"theirs\n"
     assert a.repo.is_dirty() and a.repo.commit("three")
     assert a.git("show", "HEAD:docs/1.md").encode() == b"mine\n" + long + b"theirs\n"
+
+
+def test_a_path_that_is_long_for_windows(pair):
+    """Over 260 characters. There it goes in or is noted, as Windows is set up; a commit never
+    takes it for deleted."""
+    a, b = pair
+    rel = "docs/" + "/".join(["a" * 50] * 5) + "/x.md"
+    assert _bring(a, {rel: b"long\n", "docs/1.md": b"new\n"}).behind.keys() <= {rel}
+    assert not a.repo.is_dirty() and a.repo.commit("nothing") is None and not a.repo.last_error
+    a.write({"README.md": b"mine\n"})
+    assert a.repo.sync().ok and a.committed() == {*FILES, rel}
+    assert b.repo.sync().ok and b.committed() == {*FILES, rel}
 
 
 def test_an_edit_beside_a_name_that_differs_only_in_case(pair):
@@ -551,7 +564,7 @@ def test_what_a_branch_points_to_is_on_the_disk(pair, monkeypatch):
     a, _b = pair
     seen, real = [], projectgit.run_hidden
     monkeypatch.setattr(projectgit, "run_hidden", lambda cmd, **kw: seen.append(cmd) or real(cmd, **kw))
-    monkeypatch.setitem(gitmerge._SAFE, "git", {"core.fsync": "all", "core.fsyncMethod": "batch"})
+    monkeypatch.setattr(gitmerge, "safe", lambda git, many=False: {"core.fsync": "all"})
     a.write({"README.md": b"1\n"})
     assert a.repo.sync().ok
     assert a.repo.bundle(str(a.path.parent / "x.bundle"))

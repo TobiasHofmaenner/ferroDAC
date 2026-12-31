@@ -81,6 +81,10 @@ _WRITES = frozenset(("add", "commit", "merge", "fetch"))
 # … which takes a slow hard disk minutes for thousands of new files
 _ADD_TIMEOUT_S = 600
 
+# Windows: paths of more than 260 characters, too. Where Windows lets the app write such a file
+# and git cannot see it, git takes it for deleted.
+_LONG_PATHS = ("-c", "core.longpaths=true") if os.name == "nt" else ()
+
 _UNRESOLVED = "unresolved merge — resolve it with git first"
 
 # a push origin refused because it moved meanwhile (someone else pushed first)
@@ -495,11 +499,11 @@ class ProjectRepo:
         # that commits or merges here.
         # stdout: DEVNULL for what nobody reads and may be gigabytes.
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
-        conf: list = []
+        conf = [*_LONG_PATHS]
         if not _WRITES.isdisjoint(args):
             from .gitmerge import safe
-            conf = [x for k, v in safe("git", many="add" in args).items()
-                    for x in ("-c", f"{k}={v}")]
+            for key, value in safe("git", many="add" in args).items():
+                conf += ["-c", f"{key}={value}"]
         return run_hidden(["git", "-C", self.path, *conf, *args], check=check,
                           stdout=stdout, stderr=subprocess.PIPE, text=True,
                           encoding=encoding, errors=errors, env=env, timeout=timeout,
@@ -747,10 +751,10 @@ class ProjectRepo:
 
     def _stage(self) -> list:
         """`add -A` until what is staged is what the files hold; then what is staged, as
-        ``_status`` has it: [] when there is nothing to commit. git sizes a file and opens it in two steps, so one that is
-        replaced in between is staged cut to its old length, and one that shrank
-        fails the add ("short read") or kills git (over 32 KB: it is mapped). The
-        status shows such a file as changed since the add (and one created since as
+        ``_status`` has it: [] when there is nothing to commit. git sizes a file and opens
+        it in two steps, so one that is replaced in between is staged cut to its old
+        length, and one that shrank fails the add ("short read") or kills git (over
+        32 KB: it is mapped). The status shows such a file as changed since the add (and one created since as
         untracked): it is staged again after a short pause, a few times. A file some
         program never stops writing is then taken as it is, and one that only looks
         changed (nothing wrote it since the last look) costs one more add. A file over
@@ -2200,7 +2204,7 @@ class ProjectRepo:
         url = check_remote_url(strip_credentials(url), allow_local=allow_local)
         cargs, cenv = _credential_helper(cred)
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **cenv}
-        r = run_hidden(["git", *cargs, "clone", "--", url, dest],
+        r = run_hidden(["git", *_LONG_PATHS, *cargs, "clone", "--", url, dest],
                        capture_output=True, text=True, env=env, timeout=300,
                        stoppable=True)
         if r.returncode != 0:

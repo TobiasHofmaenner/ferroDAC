@@ -1161,6 +1161,81 @@ edited meanwhile. Instead the sync takes in what was written:
   write. The hub's folders are written as in 1.4.6 (`tests/test_hub_as_released.py`
   compares the two).
 
+**Missing is not deleted (decided and built 2026-12-31, 1.5.0).** `git add -A` takes every
+file that is gone for deleted, and with the next sync it is deleted for everybody. A virus
+scanner, a full disk, a slip in the file manager and a folder on a disk that is not there
+look just the same. So a commit asks who deleted it (`ProjectRepo._hold_back`):
+- *Marks.* Whoever deletes a project file in ferroDAC notes it first, one small file per name
+  in `.git/ferrodac/deleted/` (`gitnotes.deleted`, before the deletion and in the same hold of
+  the folder's lock). A mark goes when the file is there again, or when neither the last
+  commit nor the last hub record has it.
+- *The rule* (`gitnotes.missing`). The project's own files (layouts, `project.json`, …) are
+  only deleted in ferroDAC: without a mark they are missing. Everything else people also
+  delete with other programs, so it is deleted, unless a whole folder of the project with 5
+  files or more is gone, or more than half of all files. What is in the folder unchanged
+  under another name was moved. The numbers are constants at the top of `core/gitnotes.py`.
+- *What happens.* The commit keeps these files as the last one had them, they are noted in
+  `.git/ferrodac/behind.json`, and the next sync puts them back and names them
+  (`SyncResult.missing`). A mark that is made later ("delete it for everybody") ends that.
+  Without `project.json` there is no commit at all: the folder is not what it was.
+- *The first commit after the update* finds no marks, because no version made any. Then only
+  a layout counts as missing, and only if the hub's last record has it and no edit of this
+  bench is unsent: that edit may be the deletion.
+- *Not for a project without origin.* Nobody else would lose a file, and there is no sync
+  that would put it back. Whoever deletes something there has deleted it, as up to 1.4.6.
+
+`behind.json` holds the files that a merge could not put into the folder yet, too: another
+program has them open, or this PC cannot have a file of that name. A commit leaves them alone
+in the same way (else it would take back what a colleague did), and `is_dirty` does not count
+them. `ProjectRepo.late` puts them in when it can; an edit made meanwhile is merged.
+
+**The record in a commit (decided and built 2026-12-31, 1.5.0).** The files of a project
+reach a bench on two ways, by hub record and by git, and git does not know what a record
+brought: each bench commits it by itself. So the message of a commit says which record is in
+it, `ferroDAC-Record: 17`, as one more line of the trailers. A merge finds with it what two
+benches had in common last.
+- *It means: all of record 17, and maybe more.* The note of the last record is read before
+  the files are, so a record that comes in while git stages is not claimed. No line when a
+  part of the record is not in the commit: a layout that this PC cannot have, one that another
+  program holds open, one that is missing. A layout that was deleted here is an edit.
+- *A merge* names the record only if it says just what that says; else the highest one that a
+  commit below it names (`record_line`, `below`).
+- `17 exact`, "and nothing else", would tell a bench that was away about the records in
+  between. That is off (`gitbase.SAY_EXACT`) until it is decided, because the word stays in the
+  history for good. It is read either way.
+- No hub, no line. The hub's own folders are never committed.
+
+**Putting a merge into the folder (built 2026-12-31, 1.5.0; not used by the sync yet).**
+`core/gitput.py` takes a merge that was computed outside the folder and brings the folder, the
+index and the branch there, in seven steps, each on the disk before the next: the new files
+ready in `.git/ferrodac/merge/`; the journal `merge.json`; file by file with the folder's lock,
+if the file still holds what the merge was made from; `behind.json`; the index; the branch, if
+nobody else has moved it; the journal goes. After a crash the same steps are done again
+(`finish`), by the next commit or sync, whichever comes first. Decided on the way:
+- *An edited layout stops it, before anything has happened* (`Changed`): the edit is committed
+  and the merge computed anew. The merge may have given a chart another number, and an edit
+  merged into the result could make two of one. A document that was edited is merged with the
+  result by lines; where that does not work, and for any other file, the merge's version
+  becomes a copy in `conflicts/`.
+- *No single file stops it.* What is held open is tried for a second and then noted.
+- *The lock* is held for all of the project's own files at once (100 layouts of 170 KB: 80 ms
+  on the test PC), for the others 20 ms at a time with a pause, or the user interface gets no
+  turn; never while git runs or a file over 4 MB is read.
+- *git and a hub record* each have a journal, and each looks for the other's before it begins,
+  in one hold of the lock. Nobody waits for one older than a minute.
+- *A path that leads into `.git`* on any PC (`git~1/hooks`, `.GIT./x`) is never written nor
+  deleted. git's own check for that is off here, because a colleague's odd file name must not
+  stop the merge for everybody.
+- *A merge that cannot be finished for an hour* is dropped and made anew: nothing can be
+  committed while its journal is there.
+
+**After a power cut (built 2026-12-31, 1.5.0).** git does not wait for the disk by default, and
+a power cut could leave a branch that points to a commit that is not there. The commands of
+ferroDAC that write objects ask for it now (`gitmerge.safe`; git before 2.36 can do that only
+one by one, so `add` stays as it was there). It costs about 20 ms per commit on an SSD. And a
+lock file of git from before this PC was started is removed, whatever its name. git never does
+that, and every commit failed until somebody deleted it by hand.
+
 **Channel colours (1.4.3, §8.5.13 Q-A5).** Up to 1.4.2 every bench coloured a
 channel in the order its process first met it (`ui/_common.color_for`, a round
 robin over ten colours), so "Pressure is blue" differed between benches and

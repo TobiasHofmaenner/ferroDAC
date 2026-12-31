@@ -469,12 +469,13 @@ class GitPut:
         """The ids that git would give these files. None: it cannot read one."""
         odd = [r for r in rels if "\n" in r or r.startswith('"')]
         if rels and not odd:
-            said = self.git.text("hash-object", "--stdin-paths", check=False, timeout=FILTERS, data=(
-                "\n".join(rels) + "\n").encode("utf-8", "surrogateescape")).split()
+            said = self.git.text(
+                "hash-object", "--stdin-paths", check=False, timeout=FILTERS, config=ANY_NAME,
+                data=("\n".join(rels) + "\n").encode("utf-8", "surrogateescape")).split()
             if not self.git.last.returncode:
                 return said
-        return [self.git.line("hash-object", "--", r, check=False, timeout=FILTERS) or None
-                for r in rels]
+        return [self.git.line("hash-object", "--", r, check=False, timeout=FILTERS,
+                              config=ANY_NAME) or None for r in rels]
 
     @staticmethod
     def _digest(path: str) -> str:
@@ -751,8 +752,9 @@ def write_behind(folder: str, notes: dict) -> None:
 
 
 #: git refuses names that Windows cannot have, or that lead into ``.git`` there. A colleague's odd
-#: name must not stop the merge, so that is switched off, and ``can_have`` looks instead.
-ANY_NAME = {"core.protectNTFS": "false", "core.protectHFS": "false"}
+#: name must not stop the merge, so that is switched off, and ``can_have`` looks instead. And
+#: git on Windows reads no path of more than 260 characters unless it is told to.
+ANY_NAME = {"core.protectNTFS": "false", "core.protectHFS": "false", "core.longpaths": "true"}
 #: every spelling of ``.git`` that some file system takes for it: "git~1", ".GIT. ", ".git::$DATA"
 _GIT = re.compile(r"(\.git|git~\d+)[ .]*(:.*)?", re.IGNORECASE)
 _UNSEEN = dict.fromkeys([*range(0x200c, 0x2010), *range(0x202a, 0x202f), *range(0x206a, 0x2070),
