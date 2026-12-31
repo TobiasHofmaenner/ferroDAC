@@ -51,6 +51,7 @@ from ..core.projects import ProjectManager
 from ..core.registry import load_builtin_drivers
 from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
 from ..core.tag import curated_device_ids
+from ..datafolder import default_data_folder
 from ._common import (app_settings, color_for, colors_to_fix, export_theme, fmt,
                       recording_refusal)
 from .arrangement import Arranger
@@ -117,14 +118,6 @@ def _extensions_root() -> str:
     cfg = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
     return (os.path.join(cfg, "extensions") if cfg else
             os.path.join(os.path.expanduser("~"), ".ferrodac", "extensions"))
-
-
-def default_data_folder() -> str:
-    """<Documents>/ferroDAC: the store, the projects, the tags, the log, and the lock
-    that keeps it to one ferroDAC at a time (core/folderlock.py)."""
-    docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) \
-        or os.path.expanduser("~")
-    return os.path.join(docs, "ferroDAC")
 
 
 # The control API binds this port by default (stable address for a connector); overridable
@@ -2213,12 +2206,12 @@ class MainWindow(QMainWindow):
         # …and their FILES travel by git: this keeps a hub project's folder in step
         # with its shared repo without anyone pressing Push or Pull (DESIGN §8.2).
         # The first sync of each clone by this version backs it up into
-        # <data root>/pre-1.4.1/ first (the 1.4.1 backup floor).
-        from ..core.projectgit import F1_DIR
+        # <data root>/pre-1.5.0/ first (DESIGN §8.2, the backup floor).
+        from ..core.projectgit import BACKUP_DIR
         from .projectsync import ProjectSyncChip, ProjectSyncService
         self._project_sync = ProjectSyncService(
             self._git_ops, self._project_mgr, self.hub, identity=self._git_identity,
-            backup_dir=os.path.join(self._app_dir(), F1_DIR), parent=self)
+            backup_dir=os.path.join(self._app_dir(), BACKUP_DIR), parent=self)
         self._project_sync.synced.connect(self._on_project_synced)
         self._project_sync.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
         # never silent: a persistent chip while git is missing or the active
@@ -7818,7 +7811,8 @@ class MainWindow(QMainWindow):
             repo, self._project_mgr.active.name, self,
             on_remote_changed=on_remote_changed, author=self._git_identity(),
             cred=hub_cred, git_ops=self._git_ops,
-            sync_status=lambda: self._project_sync.describe(pid), on_pulled=pulled)
+            sync_status=lambda: self._project_sync.describe(pid), on_pulled=pulled,
+            backup=self._project_sync.backup_args(pid))
         self._history_dialog.finished.connect(
             lambda _=0: setattr(self, "_history_dialog", None))
         self._history_dialog.show()

@@ -20,12 +20,13 @@ Every commit the app makes (``ProjectRepo.commit``, the merges of ``sync`` and
 ferrodac@<host>`` (``with_trailers``), so the history says which version and which
 bench wrote it — viewers and benches that advertise no devices included.
 
-The 1.4.1 "backup floor" (DESIGN §8.2): the first ``sync`` of a clone by this version
-backs it up first (a local tag plus a verified ``git bundle --all`` in
-``<data root>/pre-1.4.1/``, see ``ProjectRepo.take_f1_backup``), and every ``sync`` and
-``pull`` first removes the ``# ferrodac begin`` … ``# ferrodac end`` block a newer
-ferroDAC writes into ``.git/info/attributes`` (``drop_attributes_block``), so a bench
-rolled back to this version merges as this version again.
+The "backup floor" (DESIGN §8.2): before a release that merges differently merges
+anything into a clone, the clone is backed up, once (``ProjectRepo.back_up``: a local tag
+plus a verified ``git bundle --all`` in ``<data root>/pre-<BACKUP_RELEASE>/``, and copies
+of the two files git does not hold). And every ``sync`` and ``pull`` first removes the
+``# ferrodac begin`` … ``# ferrodac end`` block a newer ferroDAC writes into
+``.git/info/attributes`` (``drop_attributes_block``), so a bench rolled back to this
+version merges as this version again.
 
 Files may be written while a ``sync`` runs (hub records are applied on the GUI thread,
 git runs on a worker): what is written before the merge is committed too and the merge
@@ -116,12 +117,19 @@ _READ_RACE = re.compile(
 # own prompt. A manual push/pull (the History dialog) may still ask.
 _UNATTENDED_ENV = {"GCM_INTERACTIVE": "never"}
 
-# The F1 backup (DESIGN §8.2, "The backup floor"): the release whose first sync of a
-# clone takes it, the folder under the data root its bundles go to, and the
-# per-clone watermark (``.git/ferrodac/backup.json``, never tracked: git does not
-# version its own directory) that says it was taken.
-F1_RELEASE = "1.4.1"
-F1_DIR = f"pre-{F1_RELEASE}"
+# The backup before the first merge (DESIGN §8.2, "The backup floor"): the release that
+# last changed how a clone is merged. Not ``__version__``: 1.5.1 must not back everything up
+# again. A later release that needs a backup of its own changes this one line.
+BACKUP_RELEASE = "1.5.0"
+# the folder under the data root its bundles go to; also its name in the per-clone
+# watermark (``.git/ferrodac/backup.json``, never tracked: git does not version its own
+# directory) that says it was taken. 1.4.1 has its own there, ``f1``, and reads it again
+# after a rollback: never touched here.
+BACKUP_DIR = f"pre-{BACKUP_RELEASE}"
+_RESIDUE = f"{BACKUP_DIR} residue"      # … the first attempt's, until one succeeds
+# What git does not hold (``_IGNORE_PATTERNS``) and this release changes all the same: the
+# session and which procedures are switched on, on this PC. Copies go beside the bundle.
+PER_MACHINE = ("working.json", "procedures/local.json")
 _STATE_DIR = "ferrodac"
 _BACKUP_STATE = "backup.json"
 _RESIDUE_KEEP = 2000            # residue paths kept in the watermark (the log has all)
@@ -182,11 +190,15 @@ def without_attributes_block(data: bytes):
 
 
 def _atomic_write(path: str, data: bytes) -> None:
-    """``data`` to ``path`` through a unique sibling and one rename."""
+    """``data`` to ``path`` through a unique sibling and one rename. On the disk before the
+    rename: a PC that loses power right after would otherwise come back with an empty file
+    under the old name, and backup.json holds what 1.4.1 noted as well."""
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         with open(tmp, "xb") as fh:
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -194,6 +206,19 @@ def _atomic_write(path: str, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def _on_disk(path: str) -> None:
+    """Not only in the system's cache: the PC may crash the next moment."""
+    with open(path, "rb+") as fh:           # (Windows flushes only what may be written)
+        os.fsync(fh.fileno())
+
+
+def _complaints(said) -> list:
+    """The lines of git's output that say what is wrong ("fatal:", "error:"); without one,
+    all of its lines. ``said`` may be None."""
+    lines = [ln.strip() for ln in str(said or "").splitlines() if ln.strip()]
+    return [ln for ln in lines if ln.startswith(("fatal:", "error:"))] or lines
 
 
 def _free_bytes(path: str) -> int:
@@ -284,7 +309,7 @@ _DEFAULT_KEEP = keep_ours        # sync()'s parameter of the same name shadows t
 class SyncResult:
     """What ``ProjectRepo.sync`` did: ``pulled`` lists the paths origin's commits
     changed here, ``pushed`` says whether origin received anything, ``backup`` is
-    the line on the F1 backup this sync took ("" when it took none). ``raced``: the
+    the line on the backup this sync took first ("" when it took none). ``raced``: the
     folder was still being written after ``RACE_TRIES`` tries — nothing is wrong
     with the project or the hub, so the caller tries again in seconds;
     ``retried`` counts the times what was written meanwhile was committed and
@@ -293,7 +318,7 @@ class SyncResult:
     message: str
     pulled: list = field(default_factory=list)
     pushed: bool = False
-    backup: str = ""            # what the F1 backup this sync took says (once per clone)
+    backup: str = ""            # what the backup this sync took says (once per clone)
     raced: bool = False
     retried: int = 0
 
@@ -394,7 +419,7 @@ class ProjectRepo:
 
     # -- low-level -----------------------------------------------------------
     def _git(self, *args, check=True, timeout=30, extra_env=None, encoding=None,
-             errors=None, stoppable=False):
+             errors=None, stoppable=False, stdout=subprocess.PIPE):
         # GIT_TERMINAL_PROMPT=0 → never block on a credential prompt (fail fast instead);
         # a default 30 s ceiling so a local op (add/status/commit) can't hang the caller
         # forever (a huge repo, a slow disk). Network ops (push/pull) pass a larger
@@ -407,10 +432,12 @@ class ProjectRepo:
         # stoppable: the app ends it soon after its window is closed (core/proc.py),
         # and that reads as a timeout. For a git that waits for a server, not for one
         # that commits or merges here.
+        # stdout: DEVNULL for what nobody reads and may be gigabytes.
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
         return run_hidden(["git", "-C", self.path, *args], check=check,
-                          capture_output=True, text=True, encoding=encoding,
-                          errors=errors, env=env, timeout=timeout, stoppable=stoppable)
+                          stdout=stdout, stderr=subprocess.PIPE, text=True,
+                          encoding=encoding, errors=errors, env=env, timeout=timeout,
+                          stoppable=stoppable)
 
     def is_repo(self) -> bool:
         return os.path.isdir(os.path.join(self.path, ".git"))
@@ -603,10 +630,8 @@ class ProjectRepo:
             log.warning("project commit failed in %s: %s", self.path, exc)
             if getattr(exc, "returncode", 0) < 0:   # killed: its lock is left behind
                 self._drop_own_lock(t0)
-            lines = [ln.strip() for ln in str(getattr(exc, "stderr", None) or "")
-                     .splitlines() if ln.strip()]   # git's own reason, minus its hints
-            failed = [ln for ln in lines if ln.startswith(("fatal:", "error:"))]
-            self.last_error = (failed or lines or [str(exc)])[0]
+            # git's own reason, minus its hints
+            self.last_error = (_complaints(getattr(exc, "stderr", None)) or [str(exc)])[0]
             return None
 
     def _stage(self) -> bool:
@@ -692,7 +717,7 @@ class ProjectRepo:
             log.warning("project bundle failed in %s: %s", self.path, exc)
             return False
 
-    # -- the 1.4.1 backup floor (DESIGN §8.2) ---------------------------------------
+    # -- the backup floor (DESIGN §8.2) ---------------------------------------------
     def _state_path(self, name: str) -> str:
         return os.path.join(self.path, ".git", _STATE_DIR, name)
 
@@ -726,12 +751,85 @@ class ProjectRepo:
         log.info("removed the ferroDAC merge rules of a newer version from %s", path)
         return True
 
-    def f1_backup(self) -> dict:
-        """The F1 watermark (``.git/ferrodac/backup.json``'s ``f1`` entry: when, by
-        which version, tag, bundle, residue), or {} while none was taken. An
-        unreadable file counts as none, so the backup is taken (again)."""
-        entry = self._backup_state().get("f1")
+    def backup(self) -> dict:
+        """The watermark of ``BACKUP_RELEASE``'s backup (in ``.git/ferrodac/backup.json``:
+        when, by which version, tag, bundle, copied files, residue), or {} while none
+        was taken. An unreadable file counts as none, so the backup is taken (again)."""
+        entry = self._backup_state().get(BACKUP_DIR)
         return entry if isinstance(entry, dict) else {}
+
+    def backup_due(self) -> bool:
+        """Whether this folder is still to be backed up before anything is merged into
+        it (``back_up``). Reads one small file and runs no git: the GUI thread may ask."""
+        return os.path.isdir(self.path) and not self.backup()
+
+    def back_up(self, backup_dir: str, backup_name: str = "", backup_keep_free: int = 0,
+                *, author=None, message: str = f"Before ferroDAC {BACKUP_RELEASE}"):
+        """Back this folder up if that is still due (``backup_due``). For whoever is about
+        to merge something into it: ``sync`` and the History dialog's Pull do it before
+        they fetch, and a hub record that is merged into the files needs it as well.
+
+        Pending work is committed first (with ``message``, by ``author``), so that it is
+        in the backup, which ``take_backup`` then takes. Returns ``(ok, line)``: the line
+        to show once, "" when nothing was due. Not ok: nothing may be merged, the line
+        says why, and the next call tries again. Runs git, for minutes on a big project:
+        never on the GUI thread, and on the folder's git queue. Never raises."""
+        try:
+            if not self.backup_due():
+                return True, ""
+            if self.in_conflict():
+                return False, _UNRESOLVED
+            before = self.head()
+            # (_status, not is_dirty: a git that cannot say what is pending is no "nothing")
+            pending = self._status() if self.is_repo() else os.listdir(self.path)
+            if pending:
+                if self.commit(message, author=author) is None and self.last_error:
+                    why, repair = self.last_error, self._repair()
+                    return False, f"{why.rstrip('.')}.{repair}" if repair else why
+            elif not self.is_repo():
+                return True, ""                 # an empty folder, not a project yet
+            return self.take_backup(backup_dir, backup_name, before,
+                                    keep_free=backup_keep_free)
+        except FileNotFoundError:
+            return False, GIT_MISSING
+        except subprocess.TimeoutExpired:
+            return False, "git timed out during the backup."
+        except Exception as exc:                # noqa: BLE001 — never break the app
+            # all of git's lines: the first of a damaged index is "bad signature", and only
+            # the last one says that it is about the index
+            why = "; ".join(_complaints(getattr(exc, "stderr", None))) or exc
+            log.warning("project backup failed in %s: %s", self.path, why)
+            return False, f"the backup failed: {why}"
+
+    def damage(self) -> str:
+        """Why git cannot read all of this folder's history, in its own words, "" when it
+        can. A crash often leaves an empty object or branch file behind, which nobody
+        notices for as long as no commit needs it: a backup needs all of them. So this
+        does what the backup does, and throws the bundle away. Writes nothing, and takes
+        as long as the backup."""
+        if not self.is_repo():
+            return ""
+        r = self._git("bundle", "create", "-", "--all", check=False, timeout=900,
+                      stoppable=True, extra_env=_ENGLISH, stdout=subprocess.DEVNULL)
+        if r.returncode == 0 or "empty bundle" in (r.stderr or ""):    # nothing committed
+            return ""
+        return (_complaints(r.stderr) or [f"git bundle: exit code {r.returncode}"])[0]
+
+    def _repair(self) -> str:
+        """What to add to the reason of a backup that failed: who can help, where the
+        folder's history is damaged. That does not pass, so every later try fails too."""
+        try:
+            damaged = self.damage()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return ("" if not damaged else
+                " Part of the project's history is damaged on this PC. Ask somebody who "
+                f"knows git to repair it: git fsck in {self.path} lists what is damaged.")
+
+    def is_shallow(self) -> bool:
+        """Whether this clone holds only the newest part of the history (made by hand with
+        ``git clone --depth``): a bundle of it cannot be cloned."""
+        return os.path.isfile(os.path.join(self.path, ".git", "shallow"))
 
     def _backup_state(self) -> dict:
         """backup.json as a dict: {} when there is none, or none readable."""
@@ -806,18 +904,19 @@ class ProjectRepo:
         # repo reads as 0 KiB there and the free-space check would never bite.
         return max(kib * 1024, _MIN_BUNDLE_ESTIMATE)
 
-    def take_f1_backup(self, dest_dir: str, name: str = "", before=None,
-                       keep_free: int = 0):
-        """The F1 backup, before this version's first sync of the clone merges
-        anything: a local tag ``ferrodac-pre-1.4.1-<UTC stamp>`` on HEAD (never
-        pushed: a sync pushes only its branch) and ``git bundle create --all`` of
-        every ref into ``dest_dir/<name>-<stamp>.bundle``, checked with ``git
-        bundle verify``; ``git clone <bundle>`` restores the committed history (the
-        ignored per-machine files are not in git). ``before`` is HEAD from
-        before the sync's commit of pending work (the residue; "" for a folder that
-        had no commit, None when no such commit was made): what that commit holds is
-        logged and kept in the watermark — the first attempt's list: pending work a
-        retry commits is this version's own, and only logged. Nothing committed at
+    def take_backup(self, dest_dir: str, name: str = "", before=None,
+                    keep_free: int = 0):
+        """The backup before ``BACKUP_RELEASE`` first merges anything into this clone: a
+        local tag ``ferrodac-pre-<release>-<UTC stamp>`` on HEAD (never pushed: a sync
+        pushes only its branch) and ``git bundle create --all`` of every ref into
+        ``dest_dir/<name>-<stamp>.bundle``, checked with ``git bundle verify``. The files
+        of ``PER_MACHINE`` that exist are copied into the folder ``<name>-<stamp>`` beside
+        it, laid out as in the project. How to go back with them: DESIGN §8.2.
+
+        ``before`` is HEAD from before the commit of pending work (the residue; "" for a
+        folder that had no commit, None when no such commit was made): what that commit
+        holds is logged and kept in the watermark — the first attempt's list: pending work
+        a retry commits is this version's own, and only logged. Nothing committed at
         all → there is nothing to back up, and the watermark says so. ``keep_free``
         (bytes; the app passes the data store's free-space floor, since the bundles
         go to the store's disk) refuses a bundle that would leave less free than
@@ -826,16 +925,16 @@ class ProjectRepo:
         Returns ``(ok, line)``: the line for the user, or why it failed (a timed-out
         ``bundle create``/``verify`` included). The watermark is written only after
         the bundle verifies, so a failure is retried by the next sync; a failure
-        leaves no tag and no partial bundle behind. Raises nothing but
+        leaves no tag, no partial bundle and no copies behind. Raises nothing but
         FileNotFoundError (git missing) and a TimeoutExpired of a quick step, which
-        ``sync`` reports."""
+        ``back_up`` reports."""
         from .. import __version__
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        entry: dict = {"release": F1_RELEASE, "version": str(__version__),
+        entry: dict = {"release": BACKUP_RELEASE, "version": str(__version__),
                  "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         head = self.head()
         files = self._residue(before) if before is not None else []
-        residue = self._backup_state().get("f1_residue")   # an earlier attempt's
+        residue = self._backup_state().get(_RESIDUE)       # an earlier attempt's
         residue = residue if isinstance(residue, dict) and residue else None
         if files:
             log.info("first sync of %s by ferroDAC %s: the uncommitted work it found "
@@ -845,7 +944,7 @@ class ProjectRepo:
             residue = {"commit": head, "files": files[:_RESIDUE_KEEP],
                        "count": len(files)}
             try:                                 # kept for a retry after a failure:
-                self._update_backup_state(f1_residue=residue)   # the commit is made
+                self._update_backup_state(**{_RESIDUE: residue})   # the commit is made
             except OSError as exc:
                 log.warning("could not note the residue commit in %s: %s",
                             self.path, exc)
@@ -854,28 +953,30 @@ class ProjectRepo:
         entry["head"] = head
         if not head:                     # nothing committed: nothing a sync could
             try:                         # overwrite here, nothing to back up
-                self._update_backup_state(f1=entry, f1_residue=None)
+                self._update_backup_state(**{BACKUP_DIR: entry, _RESIDUE: None})
             except OSError as exc:
                 return False, ("the backup before this version's first sync failed: "
                                f"cannot record it in .git/ferrodac/backup.json ({exc})"
-                               "; nothing was fetched or pushed")
+                               "; nothing was fetched or pushed.")
             log.info("first sync of %s by ferroDAC %s: nothing committed, no backup "
                      "needed", self.path, __version__)
             return True, ""
         safe = re.sub(r"[^A-Za-z0-9._-]+", "-", name or "").strip("-.") \
             or re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.basename(
                 os.path.normpath(self.path))).strip("-.") or "project"
-        tag = f"ferrodac-pre-{F1_RELEASE}-{stamp}"
+        tag = f"ferrodac-{BACKUP_DIR}-{stamp}"
         n = 1
         while self._git("rev-parse", "-q", "--verify", f"refs/tags/{tag}",
                         check=False).returncode == 0:
             n += 1
-            tag = f"ferrodac-pre-{F1_RELEASE}-{stamp}-{n}"
-        bundle = os.path.join(os.path.abspath(dest_dir), f"{safe}-{stamp}.bundle")
+            tag = f"ferrodac-{BACKUP_DIR}-{stamp}-{n}"
+        copies = first = os.path.join(os.path.abspath(dest_dir), f"{safe}-{stamp}")
         n = 1
-        while os.path.lexists(bundle):
+        while os.path.lexists(copies) or os.path.lexists(copies + ".bundle"):
             n += 1
-            bundle = os.path.join(os.path.abspath(dest_dir), f"{safe}-{stamp}-{n}.bundle")
+            copies = f"{first}-{n}"
+        bundle = copies + ".bundle"
+        kept: list = []                          # of PER_MACHINE, what was there to copy
         tagged = False
 
         def undo():
@@ -884,6 +985,7 @@ class ProjectRepo:
                     os.remove(p)
                 except OSError:
                     pass
+            shutil.rmtree(copies, ignore_errors=True)
             if tagged:
                 try:
                     self._git("update-ref", "-d", f"refs/tags/{tag}", head, check=False)
@@ -891,18 +993,16 @@ class ProjectRepo:
                     log.warning("could not drop tag %s in %s: %s",     # tag, no harm
                                 tag, self.path, exc)
 
-        def failed(what: str, r=None, exc=None) -> tuple:
+        def failed(what: str, r=None, exc=None, more: str = "") -> tuple:
             undo()
             why = ""
             if r is not None:
-                lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines()
-                         if ln.strip()]
-                bad = [ln for ln in lines if ln.startswith(("fatal:", "error:"))]
-                why = (bad or lines or [""])[0]
+                why = (_complaints(r.stderr or r.stdout) or [""])[0]
             elif exc is not None:
                 why = str(exc)
             msg = (f"the backup before this version's first sync failed: {what}"
-                   + (f" ({why})" if why else "") + "; nothing was fetched or pushed")
+                   + (f" ({why})" if why else "") + "; nothing was fetched or pushed."
+                   + more)
             log.warning("project %s: %s", self.path, msg)
             return False, msg
 
@@ -937,7 +1037,7 @@ class ProjectRepo:
                 return failed(f"git timed out writing {bundle} "
                               f"(after {exc.timeout:g} s)")
             if r.returncode != 0 or not os.path.isfile(bundle):
-                return failed(f"git could not write {bundle}", r)
+                return failed(f"git could not write {bundle}", r, more=self._repair())
             try:
                 r = self._git("bundle", "verify", bundle, check=False, timeout=600,
                               stoppable=True)
@@ -946,22 +1046,42 @@ class ProjectRepo:
                               f"(after {exc.timeout:g} s)")
             if r.returncode != 0:
                 return failed(f"{bundle} does not verify", r)
+            for rel in PER_MACHINE:
+                try:
+                    if os.path.isfile(src := os.path.join(self.path, rel)):
+                        os.makedirs(os.path.dirname(dst := os.path.join(copies, rel)),
+                                    exist_ok=True)
+                        shutil.copyfile(src, dst)
+                        _on_disk(dst)
+                        kept.append(rel)
+                except OSError as exc:
+                    return failed(f"cannot copy {rel} into {copies}", exc=exc)
+            try:                                 # before the watermark: a crash must not
+                _on_disk(bundle)                 # leave one that stands for no backup
+            except OSError as exc:
+                return failed(f"cannot write {bundle}", exc=exc)
             entry.update(tag=tag, bundle=bundle)
+            if kept:
+                entry.update(copies=copies, copied=kept)
             try:
-                self._update_backup_state(f1=entry, f1_residue=None)
+                self._update_backup_state(**{BACKUP_DIR: entry, _RESIDUE: None})
             except OSError as exc:
                 return failed("cannot record it in .git/ferrodac/backup.json", exc=exc)
         except BaseException:
             undo()
             raise
         log.info("first sync of %s by ferroDAC %s: backed up first — tag %s, bundle %s "
-                 "(verified; restore with: git clone \"%s\")", self.path, __version__,
-                 tag, bundle, bundle)
+                 "(verified)%s; how to go back: DESIGN.md, \"The backup floor\"",
+                 self.path, __version__, tag, bundle,
+                 f", {' and '.join(kept)} copied into {copies}" if kept else "")
         line = f"backed up before this version's first sync: {bundle}"
         if residue:
             k = int(residue.get("count") or len(residue.get("files") or ()))
             line += (f"; {k} file{'s' if k != 1 else ''} not committed before "
                      "went into one commit first (the log lists them)")
+        if self.is_shallow():
+            line += ("; this folder holds only the newest part of the project's history "
+                     "(a shallow clone), so the bundle is of use only in this folder")
         return True, line + "."
 
     # -- remote (push / pull to any git URL — the "native" dial) -------------
@@ -1325,12 +1445,12 @@ class ProjectRepo:
         (``_merge_settled``). A folder that keeps changing gives ``raced``: nothing
         failed, the caller tries again in seconds.
 
-        The 1.4.1 backup floor (DESIGN §8.2): every sync first removes the ferroDAC
+        The backup floor (DESIGN §8.2): every sync first removes the ferroDAC
         block a newer version wrote into ``.git/info/attributes``
         (``drop_attributes_block``). With ``backup_dir`` (the app passes
-        ``<data root>/pre-1.4.1``), the first sync of this clone by this version —
-        no F1 watermark yet — commits pending work as usual and then takes the F1
-        backup (``take_f1_backup``, the bundle named after ``backup_name``, leaving
+        ``<data root>/pre-1.5.0``, ``BACKUP_DIR``), the first sync of this clone since
+        ``BACKUP_RELEASE`` commits pending work as usual and then backs it up
+        (``back_up``, the bundle named after ``backup_name``, leaving
         at least ``backup_keep_free`` bytes free on that disk) before it fetches
         anything; if the backup fails, the sync stops there and says why (the next
         sync tries again). ``SyncResult.backup`` carries the line to
@@ -1361,17 +1481,15 @@ class ProjectRepo:
                                          f"({exc}).")
             self.init()
             self._clear_stale_lock()
-            due = bool(backup_dir) and not self.f1_backup()
-            residue_from = self.head() if due else None
+            if backup_dir:
+                ok, line = self.back_up(backup_dir, backup_name, backup_keep_free,
+                                        author=author, message=message)
+                if not ok:
+                    return SyncResult(False, f"Not synced: {line}")
+                backup = line
             if self.is_dirty():
                 if self.commit(message, author=author) is None and self.last_error:
                     return SyncResult(False, f"Not synced: {self.last_error}")
-            if due:
-                ok, line = self.take_f1_backup(backup_dir, backup_name, residue_from,
-                                               keep_free=backup_keep_free)
-                if not ok:
-                    return SyncResult(False, f"Not synced: {line}.")
-                backup = line
             note = ""                                    # a conflict the merge resolved
             for attempt in (1, 2):
                 ok, msg, remote_head = self._integrate(cred, keep, author, message, met)

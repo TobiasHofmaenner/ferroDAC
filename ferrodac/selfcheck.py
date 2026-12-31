@@ -18,7 +18,8 @@ stubs, ``net.GRPC_AVAILABLE``), ``store`` (a Zarr round-trip in a temp dir),
 ``drivers`` (every builtin device module imports and registers its drivers),
 ``assets`` (bundled data files), ``git`` (git runs, commits and answers the hub
 sync's credential helper; required only in the Windows build, which bundles
-MinGit and must run THAT git), ``ocr`` (the General OCR engine; NOT required:
+MinGit and must run THAT git), ``preview`` (``--migrate --dry-run`` is in the bundle
+and writes its report), ``ocr`` (the General OCR engine; NOT required:
 OCR is optional in a release) and, unless ``gui=False``, ``gui`` (a hidden
 MainWindow is built on a temp data root and must have its durable store).
 
@@ -242,6 +243,18 @@ def _check_git() -> str:
     return f"{probe.version} ({where}): a commit and the sync's credential helper work"
 
 
+def _check_preview() -> str:
+    """``--migrate --dry-run`` (migrate.py). Only main.py imports it, and somebody who
+    needs it is about to upgrade a lab: it must be in the bundle with all it reads with."""
+    from ferrodac import migrate
+    with tempfile.TemporaryDirectory(prefix="ferrodac-selfcheck-preview-",
+                                     ignore_cleanup_errors=True) as d:
+        text, todo = migrate.report(d, git="")
+    if todo or "Everything is fine" not in text:
+        raise CheckFailed(f"the report on an empty data folder says: {text}")
+    return "reports on an empty data folder"
+
+
 def _check_ocr() -> str:
     """The General OCR engine builds its model (its .onnx files + config are data
     files). A fresh instance, so the app's shared engine state is not touched."""
@@ -306,6 +319,7 @@ def _checks(gui: bool) -> list:
         ("drivers", True, _check_drivers),
         ("assets", True, _check_assets),
         ("git", _bundles_git(), _check_git),
+        ("preview", True, _check_preview),
         ("ocr", False, _check_ocr),
     ]
     if gui:

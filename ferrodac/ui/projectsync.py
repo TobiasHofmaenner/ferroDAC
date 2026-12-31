@@ -52,16 +52,18 @@ never synced without the credential the hub hands out: when the hub does not han
 it out, the sync is skipped and says so (git without it only failed with a
 misleading "could not read Username").
 
-The backup floor (1.4.1, DESIGN §8.2): with ``backup_dir`` (the app passes
-``<data root>/pre-1.4.1``) the first sync of each clone by this version backs it
-up before it merges anything (``ProjectRepo.take_f1_backup``: a local tag plus a
-verified bundle there, a watermark in the clone's ``.git/ferrodac/``), never
+The backup floor (DESIGN §8.2): with ``backup_dir`` (the app passes
+``<data root>/pre-1.5.0``) the first sync of each clone by this version backs it
+up before it merges anything (``ProjectRepo.back_up``: a local tag plus a
+verified bundle there, copies of the two files git does not hold, a watermark in
+the clone's ``.git/ferrodac/``), never
 leaving less free on that disk than the data store's free-space floor
 (``store.retention.FLOOR_BYTES``: the bundles share store.zarr's disk). The status
 bar says so once, with the sync's own line (a sync that failed after the backup
 says both in that one line, the failure last); a backup that fails stops that sync
 and is reported like any failing sync (the chip, ``describe``), and the next sync
-tries again.
+tries again. ``backup_args`` says where it goes, also for others who merge into a
+project (the History dialog's Pull).
 
 GUI thread only; the git work runs on the app's per-repo GitOpQueue (a worker
 thread, serialised with the boundary commits and the History dialog's own ops).
@@ -309,7 +311,7 @@ class ProjectSyncService(QObject):
         self._hub = hub                        # .git_credential(pid) -> (url, user, pass) | None
         self._identity = identity              # () -> (name, email) | None
         self._allow_local = allow_local        # tests: a file:// remote
-        self._backup_dir = backup_dir          # where first-sync (F1) bundles go; "" = none
+        self._backup_dir = backup_dir          # where first-sync backups go; "" = none
         self._connected = False
         self._inflight: set = set()            # pids with a sync queued or running
         self._again: set = set()               # asked for again while in flight
@@ -580,17 +582,25 @@ class ProjectSyncService(QObject):
         self._start(pid, reason)
         return True
 
+    def backup_args(self, pid: str) -> dict:
+        """Where the backup of project ``pid`` before its first merge goes, for
+        ``ProjectRepo.back_up`` and ``sync``; {} where this service takes none. The name
+        of its files begins with the project's name: an id says nothing to a person."""
+        if not self._backup_dir:
+            return {}
+        from ..store import retention          # the bundles share store.zarr's disk:
+        name = getattr(self._mgr.get(pid), "name", "") or ""    # never push it below the
+        return {"backup_dir": self._backup_dir,                 # store's floor
+                "backup_name": f"{str(name)[:40]}-{pid}",
+                "backup_keep_free": retention.FLOOR_BYTES}
+
     def _start(self, pid: str, reason: str) -> None:
         p = self._mgr.get(pid)
         url = self.remote_for(pid)
         self._inflight.add(pid)
         self._last[pid] = time.monotonic()
         author = self._identity() if self._identity is not None else None
-        hub, allow_local, backup_dir = self._hub, self._allow_local, self._backup_dir
-        keep_free = 0
-        if backup_dir:                         # the bundles share store.zarr's disk:
-            from ..store import retention      # never push it below the store's floor
-            keep_free = retention.FLOOR_BYTES
+        hub, allow_local, backup = self._hub, self._allow_local, self.backup_args(pid)
         log.debug("project %s: sync (%s)", pid[:8], reason)
 
         def work(repo):                        # the git worker
@@ -603,8 +613,7 @@ class ProjectSyncService(QObject):
             if not cred and needs_hub_credential(url, pid):
                 return SyncResult(False, NO_CREDENTIAL)
             return sync_project(repo, hub_credential_for(url, pid, cred),
-                                author=author, backup_dir=backup_dir,
-                                backup_name=pid, backup_keep_free=keep_free)
+                                author=author, **backup)
 
         self._ops.run(p.path, work, title="Syncing project with the hub",
                       why="Publishing this project's files and fetching the others' "

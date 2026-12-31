@@ -75,6 +75,52 @@ def test_pull_takes_a_file_written_while_it_fetches(qapp, tmp_path, git_isolated
         dlg.close()
 
 
+def test_the_first_pull_backs_the_project_up(qapp, tmp_path, git_isolated, sync_tasks):
+    """A Pull merges like a sync, so it is not the first to do so without the backup
+    (DESIGN §8.2, the backup floor). A backup that fails: nothing is pulled, and the
+    dialog says why."""
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui.history_view import HistoryDialog
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    a = tmp_path / "a"
+    a.mkdir()
+    ra = ProjectRepo(str(a))
+    (a / "f.txt").write_text("one\n")
+    assert ra.commit("first")
+    ra.set_remote(str(bare))
+    assert ra.push()[0]
+    b = tmp_path / "b"
+    ProjectRepo.clone(str(bare), str(b), allow_local=True)
+    rb = ProjectRepo(str(b))
+    (b / "g.txt").write_text("theirs\n")
+    assert rb.commit("from b") and rb.push()[0]
+    (a / "f.txt").write_text("not committed yet\n")
+    data = tmp_path / "data"
+    data.write_text("a file where the backup folder should be\n")
+    dlg = HistoryDialog(ra, "P", None, backup={
+        "backup_dir": str(data / "pre-1.5.0"), "backup_name": "P-p1"})
+    try:
+        dlg._pull()
+        said = dlg._result.text()
+        assert said.startswith("✕ Not pulled: the backup before this version's first sync "
+                               "failed: cannot create "), said
+        assert not (a / "g.txt").exists() and ra.backup_due()
+        data.unlink()
+        dlg._pull()
+        said = dlg._result.text()
+        [bundle] = (data / "pre-1.5.0").glob("P-p1-*.bundle")
+        assert said.startswith("✔") and (a / "g.txt").exists(), said
+        assert f"\nThe project was backed up before this version's first sync: {bundle};" \
+            in said, said
+        assert _git(a, "show", f"{ra.backup()['tag']}:f.txt") == "not committed yet"
+        dlg._pull()                                     # once
+        assert "backed up" not in dlg._result.text()
+        assert len(list((data / "pre-1.5.0").iterdir())) == 1
+    finally:
+        dlg.close()
+
+
 def test_pull_commits_pending_changes_first(qapp, tmp_path, git_isolated, sync_tasks):
     from ferrodac.core.projectgit import ProjectRepo
     from ferrodac.ui.history_view import HistoryDialog
