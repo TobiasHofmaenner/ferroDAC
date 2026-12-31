@@ -135,7 +135,7 @@ class Side(Author):
     def knows(self, since: str) -> bool:
         """Whether every version that wrote this side had what came with ``since``."""
         return not since or (self.version is not None
-                             and _numbers(self.version) >= _numbers(since))
+                             and numbers(self.version) >= numbers(since))
 
     def author(self, *made: Callable[[Any, Any], bool]) -> Author:
         """Who made the newest change that ``made(before, after)`` recognises; of
@@ -148,7 +148,7 @@ class Side(Author):
 
 
 @lru_cache(maxsize=64)
-def _numbers(version: str) -> tuple:
+def numbers(version: str) -> tuple:
     """(1, 5, 0) of "v1.5.0-rc1"; () of a text without a number."""
     m = re.match(r"\D*(\d+(?:\.\d+)*)", version)
     return tuple(int(n) for n in m[1].split(".")) if m else ()
