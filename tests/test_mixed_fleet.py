@@ -1316,7 +1316,7 @@ def test_both_sides_change_the_same_files(world, fleet_cache, old):
     assert any("line 4 of Z\n" in text for text in copies.values())
     assert "of Z\n" in copies.values()
     said = [m for m in a.state()["messages"] if "Both sides had changed" in m]
-    assert len(said) == 1 and "docs/log.md" in said[0] and "conflicts/data/run" in said[0], said
+    assert len(said) == 1 and "docs/log.md" in said[0] and "data/run.csv" in said[0], said
     assert not [m for m in b.state()["messages"] if "conflicts/" in m]
 
     # 3. A is first, and Z merges by itself: line by line as git does it, and of the same line

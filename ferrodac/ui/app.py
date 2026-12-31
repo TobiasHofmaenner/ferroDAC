@@ -625,7 +625,7 @@ class MainWindow(QMainWindow):
         self.manager.devices_left_off.connect(self._note_devices_left_off)
         self.statusBar().messageChanged.connect(self._keep_left_off)
         # (a message that is longer than the bar can be read there: it is one line, and cut)
-        self.statusBar().messageChanged.connect(self.statusBar().setToolTip)
+        self.statusBar().messageChanged.connect(lambda m: self.statusBar().setToolTip(m))
         self.manager.device_added.connect(self._left_off_acted_on)
         self.interactions.added.connect(self._on_prompt_added)
         self.interactions.resolved.connect(self._on_prompt_resolved)

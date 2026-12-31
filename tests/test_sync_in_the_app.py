@@ -206,6 +206,8 @@ def test_a_project_is_shared(qapp, pc, hub, repo, monkeypatch, first):
                 and s.synced_this_session(p.id) and not s.in_flight(p.id)
                 and not s.deferred(p.id), 20.0)
     assert not s.last_error(p.id), s.last_error(p.id)
+    # (a sync that was asked for while one was running begins a moment after that one)
+    assert pump(qapp, lambda: "media/photo.jpg" in tree(copy.path) and not s.in_flight(p.id), 20.0)
     got = tree(copy.path)
     assert got["media/photo.jpg"] == b"a photo", sorted(got)
     assert got["docs/README.md"] == b"# What we do\n"
