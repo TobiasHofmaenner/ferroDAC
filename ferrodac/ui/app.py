@@ -2501,11 +2501,11 @@ class MainWindow(QMainWindow):
         project (live or listed from its cache): only while its automatic sync can
         run (hub link up, git, a repo), has succeeded in this session and is not
         running, so the bench holds its colleagues' file before adding to it and
-        publishes the addition at once (a bench that wrote first would put its own
-        colours over theirs; one rolled back to 1.4.2 with the edit unpublished
-        would stop on it). A folder with a git remote of its own: never (its pulls
-        are made by hand and would conflict). Any other project has nobody to share
-        with."""
+        publishes the addition at once (one that wrote first would give a channel
+        another colour than they have; one rolled back to 1.4.2 with the edit
+        unpublished would stop on it). A folder with a git remote of its own: never
+        (its owner may pull with git itself, which would conflict). Any other project
+        has nobody to share with."""
         sync = getattr(self, "_project_sync", None)
         mgr = self._project_mgr
         if mgr.is_on_hub(p.id) or mgr.hub_copy(p.id) is not None:
@@ -3600,27 +3600,39 @@ class MainWindow(QMainWindow):
         real thing (not an empty repo). No-op in the native dial (no auto-provision)."""
         if not self._pending_share:
             return
+        from ..core.projectgit import outrun
         for pid, path in list(self._pending_share.items()):
             url = self._project_mgr.hub_git_remote(pid)
             if not url:
                 continue                                  # not provisioned (yet / native dial)
             self._pending_share.pop(pid, None)
+            author, backup = self._git_identity(), self._project_sync.backup_args(pid)
 
-            def work(repo, url=url, pid=pid):             # worker thread, queued per repo
+            def work(repo, url=url, pid=pid, author=author, backup=backup):
+                # worker thread, queued per repo
                 # credential-free origin; a hub-supplied URL must be a network
                 # form (ValueError → on_error below otherwise)
                 repo.set_remote(url, allow_local=False)
                 cred = self.hub.git_credential(pid)       # ephemeral (url, user, pass)
                 creds = (cred[1], cred[2]) if cred else None
-                return repo.push(creds)                   # token injected for this push only
+                ok, said = repo.push(creds)               # token injected for this push only
+                if not ok and outrun(said):               # the ☁ copy was there first (a long
+                    res = repo.sync(creds, author=author, **backup)     # history takes its
+                    ok, said = res.ok, res.message                      # time): together
+                return ok, said
+
+            def done(res, pid=pid):
+                self.statusBar().showMessage(
+                    "Pushed the shared project to its repo — collaborators can clone it now."
+                    if res[0] else
+                    f"Couldn't push the shared project to its repo: {res[1]}", 8000)
+                if res[0]:                                # its notes and pictures, for the copy
+                    self._project_sync.sync(pid, "shared")
 
             self._git_ops.run(
                 path, work, title="Publishing shared project",
                 why="Uploading the project's history so collaborators can clone it",
-                on_done=lambda res: self.statusBar().showMessage(
-                    "Pushed the shared project to its repo — collaborators can clone it now."
-                    if res[0] else
-                    f"Couldn't push the shared project to its repo: {res[1]}", 8000),
+                on_done=done,
                 on_error=lambda m: self.statusBar().showMessage(
                     f"Couldn't push the shared project to its repo: {m}", 8000))
 
@@ -5946,7 +5958,7 @@ class MainWindow(QMainWindow):
 
     def _when_sync_done(self, pid: str, fn) -> None:
         """Run ``fn`` once the running sync of project ``pid`` has finished: a layout
-        written between the merge's write and its commit would revert the merge."""
+        written in the middle of it would only make its merge begin again."""
         self._after_sync.setdefault(pid, []).append(fn)
 
     def _on_sync_state(self, pid: str) -> None:
@@ -7332,8 +7344,8 @@ class MainWindow(QMainWindow):
         it would replace it, or the session's own layout did not import), nor
         published: it stays in this machine's working session, which then carries no
         note, so the next reopen keeps it aside before it shows the shared version.
-        While a sync of the project is running the write waits for its end (a write
-        between a merge's write and its commit would revert the merge).
+        While a sync of the project is running the write waits for its end
+        (``_when_sync_done``).
 
         In a solo project the layout is written after a content change or a change
         of this bench's arrangement since the last write (Q-A6), with this bench's

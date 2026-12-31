@@ -294,6 +294,11 @@ def record_file(relpath: str) -> bool:
     return rel.startswith("layouts/") and rel.endswith(".json") and rel.count("/") == 1
 
 
+def outrun(said: str) -> bool:
+    """Whether a push failed with these words because origin has commits that are not here."""
+    return bool(_REJECTED.search(said))
+
+
 def hub_owned(relpath: str) -> bool:
     """The record files (``record_file``) and the documents. Like ``keep_ours`` only for who
     imports it: up to 1.4.6 it said whose version of a file stays when both sides had changed
@@ -1494,7 +1499,7 @@ class ProjectRepo:
                 self.did.pushed = True
                 return f"{note} Pushed.".strip()
             refused.append(theirs)
-            if not _REJECTED.search(said) or refused.count(theirs) > 2:     # (nobody was faster)
+            if not outrun(said) or refused.count(theirs) > 2:       # (nobody was faster)
                 raise _Stop(said, what="pushed")
             # All benches hear of a hub record in the same moment, and then commit and push:
             # who is random is not in step with the others the next time

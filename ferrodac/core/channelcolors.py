@@ -9,9 +9,9 @@ shows the same colour for a channel, and it stays the same.
 
 Why a file of its own: it is not part of the hub record, so a record echo
 (``apply_record``) never writes it and cannot wipe it. It reaches colleagues with
-the folder (the automatic git sync, which merges it entry by entry like every file
-of the project's own: ``core/gitmerge``). 1.4.2 and older ignore the file, and git
-carries it past them untouched.
+the folder (the automatic git sync, which merges it entry by entry:
+``core/gitmerge``). 1.4.2 and older ignore the file, and git carries it past them
+untouched.
 
 Forward compatibility (a later version may store more): a write is a
 read-modify-write that keeps every top-level key and every entry it does not
@@ -161,7 +161,7 @@ def has_git_remote(project_path: str) -> bool:
     """True when the project folder is a git repo whose config names a remote (a
     clone kept in step by hand), or when that cannot be told. Such a folder may
     have colleagues the app does not sync with, so it never writes the colours file
-    there without being asked (a pull would conflict on it)."""
+    there without being asked (a ``git pull`` by hand would conflict on it)."""
     try:
         with open(os.path.join(project_path, ".git", "config"),
                   encoding="utf-8", errors="replace") as fh:

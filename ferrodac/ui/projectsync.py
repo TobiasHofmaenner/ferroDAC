@@ -293,8 +293,8 @@ class ProjectSyncService(QObject):
 
     def running(self, pid: str) -> bool:
         """A sync of ``pid`` is running on its git worker now (not one waiting for
-        a slot): it may be between a merge's write and its commit, so a layout
-        write waits for it (DESIGN §8.5.4). ``changed(pid)`` follows its end."""
+        a slot). A layout write waits for its end, which ``changed(pid)`` tells: in the
+        middle of a merge it would only make the merge begin again (DESIGN §8.5.4)."""
         return pid in self._inflight
 
     # -- git -------------------------------------------------------------------
@@ -618,6 +618,8 @@ class ProjectSyncService(QObject):
             return []
         if res.pulled:
             self.synced.emit(pid, res.pulled)
+        elif self.records is not None:         # (its first sync has made the folder a clone:
+            self.records.synced(pid, [])       # from now on its records can be merged)
         if res.gone and self.records is not None:
             self.records.closed(pid, res.gone)
         lines = news(res, p.path, self._told.setdefault(pid, set()))
