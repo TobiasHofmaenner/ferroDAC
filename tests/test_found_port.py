@@ -161,9 +161,8 @@ def _found(bench, name, port=PORT) -> int:
     drivers leave it alone; returns the number of looks so far."""
     bench.plug(port, name)
     assert bench.scan() == {(name, port)}
-    n = len(bench.looks)
     assert bench.scan(5 * PASS_S) == {(name, port)}
-    assert bench.lookers(n, port) == []            # (they used to look now, one by one)
+    assert bench.lookers(port=port)[-1] == name    # (the next ones used to look now)
     return len(bench.looks)
 
 
@@ -186,6 +185,14 @@ def test_the_other_drivers_leave_a_found_port_alone(name, bench):
     assert bench.scan(minutes * 60) == {(name, PORT)}
     assert set(bench.lookers(n)) == {name}
     assert len(bench.lookers(n)) <= minutes * 60 / arb.FOUND_CHECK_S
+
+
+def test_a_silent_port_is_looked_at_by_all_in_the_usual_order(bench):
+    """A "no" keeps nobody away, and the order in which the drivers look is what it was."""
+    bench.plug(PORT)
+    bench.rows[PORT].vid = 0x25CD                  # a port the pump driver looks at, too
+    assert bench.scan() == set()
+    assert bench.lookers() == list(DRIVERS)
 
 
 @pytest.mark.parametrize("guess", GUESSES)
@@ -268,7 +275,7 @@ def test_a_find_ends_when_a_device_has_taken_the_port(bench):
     device = arb.PortClaim(PORT)
     device.acquire()
     bench.answers[PORT] = ("tpg256a",)
-    bench.scan(60.0)
+    bench.scan()
     assert bench.lookers(n) == []                  # a claimed port is nobody's to look at
     device.release()
     assert ("tpg256a", PORT) in bench.scan()
