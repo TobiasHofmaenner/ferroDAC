@@ -21,6 +21,7 @@ from projects_hub import ProjectsHub, pump
 from ferrodac.core import gitnotes
 from ferrodac.core.gitput import GitPut
 from ferrodac.core.projectgit import ProjectRepo
+from ferrodac.core.projects import ProjectManager
 from ferrodac.core.recordstate import ProjectRecords
 from ferrodac.ui.projectsync import ProjectSyncService
 from tests.fleet.contents import PID, first_record
@@ -259,8 +260,14 @@ def test_a_start_finishes_the_hub_s_record_and_then_the_merge(qapp, pc, hub, hal
             r.work()
     assert os.path.exists(f"{half}.taking")
     os.utime(journal)
+    left, begin = [], ProjectManager.__init__
+
+    def reads(self, *a, **k):
+        left.extend(p for p in (f"{half}.taking", journal) if os.path.exists(p))
+        begin(self, *a, **k)
+    monkeypatch.setattr(ProjectManager, "__init__", reads)
     a = pc("a")
-    assert a.project().name == "Renamed"
+    assert not left and a.project().name == "Renamed"
     assert not os.path.exists(f"{half}.taking")
     assert not os.path.exists(journal)
     assert {n: (half / n).read_text() for n in NOTES} == NOTES
@@ -314,7 +321,7 @@ def test_the_window_is_closed_in_the_middle_of_a_merge(qapp, pc, hub, shared, re
     journal = gitnotes.path(str(a.folder), "merge.json")
     assert pump(qapp, lambda: not os.path.exists(journal))
     assert {n: (a.folder / n).read_text() for n in NOTES} == NOTES
-    assert ProjectRepo.records is None and ProjectRepo.switches("nowhere", ["x"], False) == []
+    assert ProjectRepo.records is None and not hasattr(ProjectRepo.switches, "__self__")
     again = pc("a").open()
     again.synced()
     assert not lines(again.said, *FRIGHT), again.said
@@ -383,7 +390,7 @@ def test_a_layout_that_went_missing_and_was_deleted_on_purpose(qapp, pc, hub, sh
     b.synced()
     second = a.folder / "layouts" / "Second.json"
     button = a.w._put_back_button
-    assert button.isHidden()
+    assert button.isHidden() and button.parent() is a.w.statusBar()
     second.unlink()
     a.synced()
     assert second.exists() and not button.isHidden()
@@ -453,13 +460,15 @@ def test_pull_in_the_history_dialog(qapp, pc, hub, shared, repo, tmp_path):
     colleague(repo, tmp_path, writes({
         **NOTES, "source_names.json": json.dumps({"names": {"s0": "Chamber pressure"}})}))
     head = repo.git("rev-parse", "main")
+    came: list = []
+    a.s.synced.connect(lambda _pid, files: came.extend(files))
     a.w._open_history()
     dialog = a.w._history_dialog
     dialog._pull()
     assert pump(qapp, lambda: (a.folder / "docs/3.md").exists() and dialog._result.text()
                 and "Pulling" not in dialog._result.text())
     assert repo.git("rev-parse", "main") == head
-    assert a.w._project_mgr.active.source_names() == {"s0": "Chamber pressure"}
+    assert sorted(came) == [*NOTES, "source_names.json"]
     log = subprocess.run(["git", "-C", str(a.folder), "log", "--format=%s", "-3"],
                          capture_output=True, text=True, check=True).stdout
     assert "Merge" in log.splitlines()[0], log
