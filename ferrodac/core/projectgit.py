@@ -957,7 +957,7 @@ class ProjectRepo:
                 if travels(rel) and mode != "120000":
                     # (what is in them only matters for the word "exact")
                     files[rel] = git.blob(sha, TYPED_MAX) or b"" \
-                        if getattr(gitbase, "SAY_EXACT", False) else b""
+                        if gitbase.SAY_EXACT else b""
             return self.record_line(note, files, held)
         finally:
             git.close()
@@ -979,14 +979,14 @@ class ProjectRepo:
         from . import gitbase
         from .gitmerge import travels
         from .recordmerge import is_layout, news
-        exact = getattr(gitbase, "SAY_EXACT", False)
+        exact = gitbase.SAY_EXACT
         if note is not None and not any(map(travels, held)):
             deleted = gitnotes.marks(self.path) or ()
             if all(rel in files or rel in deleted for rel in _documents(note) if is_layout(rel)):
                 same = (exact or below is not None) and not news(files, note["record"], True)
                 if same or below is None:
-                    return f"ferroDAC-Record: {note['version']}" + " exact" * (exact and same)
-        return f"ferroDAC-Record: {below}" if below else ""
+                    return gitbase.record_line(note["version"], same)
+        return gitbase.record_line(below) if below else ""
 
     def _status(self) -> list:
         """``[(XY, path), …]``: git status' two letters for every file that differs

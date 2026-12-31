@@ -870,11 +870,7 @@ def _may_run(mode: int, yes: bool) -> int:
 def _copy_name(rel: str, digest: str) -> str:
     """As ``gitmerge`` calls its copies; there the bench is named that the version is from, and
     this one is from the merge."""
-    folder, _s, name = rel.removeprefix(gitmerge.COPIES + "/").rpartition("/")
-    stem, ext = os.path.splitext(gitmerge._COPY.sub("", name) or name)
-    tail = f" (merged {time.strftime('%Y-%m-%d', time.gmtime())} {digest[:8]}){ext}"
-    folder = f"{gitmerge.COPIES}/{folder}" if folder else gitmerge.COPIES
-    return f"{folder}/{gitmerge._short(stem, 150 - len(folder) - len(tail))}{tail}"
+    return gitmerge.copy_name(rel, f"merged {time.strftime('%Y-%m-%d', time.gmtime())} {digest[:8]}")
 
 
 def fold(rel: str) -> str:

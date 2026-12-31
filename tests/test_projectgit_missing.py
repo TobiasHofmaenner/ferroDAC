@@ -40,7 +40,7 @@ def git_isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setattr(ProjectRepo, "record_note", None)
-    monkeypatch.setattr(gitbase, "SAY_EXACT", False, raising=False)
+    monkeypatch.setattr(gitbase, "SAY_EXACT", False)
     return cfg
 
 
@@ -456,7 +456,7 @@ def _noted(monkeypatch, bench, n, files=None):
 def test_a_commit_says_which_record_is_in_it(pair, monkeypatch, exact):
     """"exact" only when it is asked for: what the record says, and nothing else."""
     a, _b = pair
-    monkeypatch.setattr(gitbase, "SAY_EXACT", exact, raising=False)
+    monkeypatch.setattr(gitbase, "SAY_EXACT", exact)
     a.write({"README.md": b"0\n"})
     assert a.repo.commit("no hub") and a.line() == ""
     _noted(monkeypatch, a, 8)
@@ -514,7 +514,7 @@ def test_the_line_of_a_merge(pair, monkeypatch, exact):
     """Only what is known for sure: the record of the note if the merge says just that, else
     the highest one that a commit below it names."""
     a, _b = pair
-    monkeypatch.setattr(gitbase, "SAY_EXACT", exact, raising=False)
+    monkeypatch.setattr(gitbase, "SAY_EXACT", exact)
     _noted(monkeypatch, a, 9)
     note = a.repo._record_note()
     files = {rel: raw for rel, raw in FILES.items() if rel.endswith(".json")}
