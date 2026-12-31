@@ -256,6 +256,7 @@ def _touched(commits: list, changes: Mapping) -> dict:
 class _Said:
     """What a version of a typed file says, to compare it with others."""
     facts: Any                  # what a person has put into it
+    items: dict                 # {path: the same of one item of a list}, a chart or a bookmark
     everything: Any             # with the open questions; of project.json also what no record has
 
 
@@ -409,17 +410,41 @@ class _Merge:
         lines = self._lines(rel)
         found = gitbase.common(lines, lambda content: self.said(rel, content).facts)
         if found is None:
-            return _content(self.git, self.old.get(rel))
-        if found[0][0] is None:                 # the last thing both had is: no such file
-            return None
-        # They say the same in all of these, but not all have the same open questions (a hub
-        # record has none of project.json). One that both had with the same ones; if there is
-        # none, the base has none. The longest is a folder's own, not what a record says of it.
+            was = _content(self.git, self.old.get(rel))
+        elif found[0][0] is None:               # the last thing both had is: no such file
+            was = None
+        else:
+            was = self._one_of(rel, found)
+        if was is None or rel not in self.ours or rel not in self.theirs:
+            return was
+        return self._item_by_item(rel, was, lines)
+
+    def _one_of(self, rel: str, found: tuple) -> bytes:
+        """Of versions of a file that say the same: the one for the base."""
+        # Not all have the same open questions (a hub record has none of project.json). One
+        # that both had with the same ones; if there is none, the base has none. The longest
+        # is a folder's own, not what a record says of it.
         both = set.intersection(*({self.said(rel, c).everything for c in side} for side in found))
         same = [c for side in found for c in side if self.said(rel, c).everything in both]
         raw = max((self._raw(c) or b"" for c in same or [*found[0], *found[1]]),
                   key=lambda raw: (len(raw), raw))
         return raw if same else _without_questions(rel, raw)
+
+    def _item_by_item(self, rel: str, was: bytes, lines: gitbase.Lines) -> bytes:
+        """The base ``was`` of a file, and in it the same question once more for each chart,
+        detector, processor, bookmark and channel that the two sides differ in. A side can have
+        had a chart that is still in the other one's last commit, and have deleted it since,
+        with no state of the whole file that both went through."""
+        ours, theirs = (self.said(rel, files[rel]).items for files in (self.ours, self.theirs))
+        base, doc = self.said(rel, was).items, None
+        for path in sorted(p for p in ours.keys() | theirs.keys() if ours.get(p) != theirs.get(p)):
+            found = gitbase.common(lines, lambda c, p=path: self.said(rel, c).items.get(p))
+            content = found[0][-1] if found else self.old.get(rel)
+            items = {} if content is None else self.said(rel, content).items
+            if items.get(path) != base.get(path):
+                doc = doc or read(was)[0] or {}
+                R.put_item(doc, path, R.item(read(self._raw(content) or b"")[0], path))
+        return was if doc is None else dump(classify(rel), doc)
 
     def _lines(self, rel: str) -> gitbase.Lines:
         """What the file went through in both folders."""
@@ -455,13 +480,15 @@ class _Merge:
     def _said(self, rel: str, content: Any) -> "_Said":
         raw = self._raw(content)
         if raw is None:
-            return _Said(content, content)
+            return _Said(content, {}, content)
         facts, asked = R.facts(rel, raw), R.questions(rel, raw)
         everything = hash((frozenset(facts.items()), frozenset(asked.items())))
         if rel == R.PROJECT:            # only what a record says of it, or a state from a record
             rec = R.record_of({rel: raw}, {}, 0)        # and one from a commit never are the same
-            facts = R.facts(rel, R.documents(rec)[rel]) if rec["id"] else facts
-        return _Said(hash(frozenset(facts.items())), everything)
+            raw = R.documents(rec)[rel] if rec["id"] else raw
+        return _Said(hash(frozenset(R.facts(rel, raw).items())),
+                     {p: hash(frozenset(said)) for p, said in R.items(rel, raw).items()},
+                     everything)
 
     def _side(self, i: int, rel: str) -> Side:
         """Who has changed a file on one side."""
