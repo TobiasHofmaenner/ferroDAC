@@ -437,8 +437,47 @@ def unanswered(before: Files, after: Files) -> list:
 _NTH = re.compile(r"\d+ ")                  # an item of a list, in a path of ``facts``
 
 
-def _is_item(path: tuple) -> bool:
+def is_item(path: tuple) -> bool:
+    """Whether a path of ``facts`` leads to an item of a list: a chart, a bookmark."""
     return bool(path) and bool(_NTH.match(str(path[-1])))
+
+
+def items(rel: str, raw: bytes) -> dict:
+    """``{path: all that a person put into it}`` of each chart, detector, processor, bookmark
+    and channel. The path is as in ``facts``."""
+    out: dict = {}
+    for path, text in facts(rel, raw).items():
+        n = next((n for n in range(1, len(path) + 1) if is_item(path[:n])), 0)
+        if n:
+            out.setdefault(path[:n], []).append((path[n:], text))
+    return out
+
+
+def item(doc: Any, path: tuple) -> Any:
+    """The item at such a path of a document; None: there is none."""
+    rows, n = _find(doc, path)
+    return None if n is None else rows[n]
+
+
+def put_item(doc: dict, path: tuple, new: Any) -> None:
+    """``new`` in place of the item at that path, or at the end of its list; None: without
+    that item. Where the document has no such list, nothing."""
+    rows, n = _find(doc, path)
+    if n is not None:
+        rows[n:n + 1] = [] if new is None else [new]
+    elif new is not None and isinstance(rows, list):
+        rows.append(new)
+
+
+def _find(doc: Any, path: tuple) -> tuple:
+    """(the list, the number of the item in it or None) of ``(..., "panels", "0 chart-3")``."""
+    nth, _s, name = str(path[-1]).partition(" ")
+    for key in path[:-1]:
+        doc = doc.get(key) if isinstance(doc, dict) else None
+    same = [n for n, x in enumerate(_list(doc))
+            if (str(x.get(next((k for k in ("id", "key", "name") if k in x), ""))
+                    if isinstance(x, dict) else x)) == name]
+    return doc, same[int(nth)] if len(same) > int(nth) else None
 
 
 @functools.lru_cache(maxsize=32)
@@ -448,7 +487,7 @@ def _things(rel: str, raw: bytes) -> dict:
     out: dict = {(): "there"}
     for path, text in facts(rel, raw).items():
         for i in range(1, len(path) + 1):
-            if _is_item(path[:i]):
+            if is_item(path[:i]):
                 out.setdefault(path[:i], str(path[i - 1]).partition(" ")[2])
                 if path[i:] in (("title",), ("name",)):
                     out[path[:i]] = text
@@ -474,7 +513,7 @@ def changes(before: Files, after: Files) -> dict:
                 continue
             if path not in a or path not in b:
                 whole.add(path)             # what is below came or went with it
-            elif _is_item(path):
+            elif is_item(path):
                 continue                    # its name differs, which is a value of its own
             out[rel, path] = a.get(path), b.get(path)
     return out
@@ -497,9 +536,9 @@ def taken_back(mine: list, docs: Files, files: Files) -> "tuple[list, list]":
         said = value(docs, rel, path)
         if path and new is None and rel not in docs:
             continue                        # the layout has gone, and that with it
-        there = _is_item(path) and said is not None and new is not None    # by any name
+        there = is_item(path) and said is not None and new is not None    # by any name
         if said == new or there:
             left.append(row)
-        elif (_is_item(path) or said in was) and value(files, rel, path) == said:
+        elif (is_item(path) or said in was) and value(files, rel, path) == said:
             undone.append((rel, path, new, said))
     return left, undone

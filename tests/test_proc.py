@@ -151,6 +151,29 @@ def test_time_up_ends_the_childs_helpers_too(leaving, tmp_path):
     assert _gone(helper)
 
 
+def test_a_child_with_helpers_ends_with_them_but_not_when_the_app_leaves(leaving, tmp_path):
+    t, box, helper = _run_with_helper(tmp_path, timeout=3, helpers=True)
+    leaving.stop_children_in(0.0)
+    t.join(20)
+    assert isinstance(box.get("raised"), subprocess.TimeoutExpired), box
+    assert box["raised"].timeout == 3 and _gone(helper)     # (not: at once)
+    # one is started also after that, and what it is given arrives, however slow it is
+    r = leaving.run_hidden([sys.executable, "-c", "import sys, time; time.sleep(.6); "
+                                                  "print(len(sys.stdin.read()))"],
+                           input=b"x" * 300_000, capture_output=True, timeout=30, helpers=True)
+    assert r.stdout.split() == [b"300000"]
+
+
+def test_a_child_that_stays_has_no_window_either(monkeypatch):
+    from ferrodac.core import proc
+    calls = []
+    monkeypatch.setattr(proc.subprocess, "Popen", lambda cmd, **kw: calls.append(kw))
+    for platform, flags in (("win32", {"creationflags": NO_WINDOW}), ("linux", {})):
+        monkeypatch.setattr(proc.sys, "platform", platform)
+        proc.start_hidden(["git", "cat-file"], stdin=-1)
+        assert calls[-1] == {"stdin": -1, **flags}
+
+
 def test_leaving_ends_a_stoppable_child_and_starts_no_more(leaving, tmp_path):
     t, box, helper = _run_with_helper(tmp_path, stoppable=True)     # without a limit
     time.sleep(0.6)
@@ -176,7 +199,7 @@ _ALLOWED = {
     ("ferrodac/core/proc.py", "subprocess.run"):
         "run_hidden itself (and what ends a stoppable child)",
     ("ferrodac/core/proc.py", "subprocess.Popen"):
-        "run_hidden itself, for a stoppable child",
+        "start_hidden, which run_hidden uses for a child with helpers",
     ("ferrodac/__init__.py", "subprocess.run"):
         "dev-checkout git describe; a frozen exe returns before it runs",
     ("ferrodac/ui/app.py", "subprocess.Popen"):

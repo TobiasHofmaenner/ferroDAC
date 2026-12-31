@@ -333,6 +333,184 @@ def test_it_looks_at_the_folders_that_ferrodac_opens(tmp_path, gitconfig, run, c
     assert not {migrate._key(f.path) for f in unused} & set(really.values())
 
 
+# -- the next sync -------------------------------------------------------------------------
+
+def _chart(*titles):
+    return {"version": 1, "layout": {"panels": [
+        {"id": f"chart-{n}", "kind": "chart", "title": t} for n, t in enumerate(titles, 1)]}}
+
+
+@pytest.fixture
+def team(tmp_path, gitconfig):
+    """``team(files, theirs, committed, changed)``: the data folder of a bench with one hub
+    project. All have had ``files``. ``theirs`` a colleague has pushed and this PC has fetched,
+    ``committed`` and ``changed`` were done here, and the last is not committed. None as a file:
+    deleted. A file over 1 MB is one letter many times."""
+    def put(folder, files):
+        for rel, content in files.items():
+            if content is None:
+                (folder / rel).unlink()
+            elif isinstance(content, bytes):
+                (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+                (folder / rel).write_bytes(content)
+            else:
+                _write(folder, {rel: content})
+
+    def make(files, theirs=None, committed=None, changed=None):
+        data = tmp_path / "data"
+        here = _project(data / "hub_cache" / "oven", "Oven", commit=False)
+        put(here, files)
+        ProjectRepo(str(here)).commit("first")
+        hub = tmp_path / "hub.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", hub], check=True)
+        _git(here, "remote", "add", "origin", hub.as_posix())
+        _git(here, "push", "-q", "origin", "main")
+        subprocess.run(["git", "clone", "-q", hub, tmp_path / "colleague"], check=True)
+        if theirs:
+            put(tmp_path / "colleague", theirs)
+            _git(tmp_path / "colleague", "add", "-A")
+            _git(tmp_path / "colleague", "commit", "-q", "-m",
+                 "Theirs\n\nferroDAC-Version: 1.5.0\nBench: ferrodac@Ben")
+            _git(tmp_path / "colleague", "push", "-q")
+        if committed:
+            put(here, committed)
+            ProjectRepo(str(here)).commit("ours")
+        _git(here, "fetch", "-q")
+        put(here, changed or {})
+        return data
+    return make
+
+
+def test_what_the_next_sync_will_do(team, run, tmp_path, monkeypatch):
+    """Also with what is not committed yet, which is the usual state before an update."""
+    text = "one\ntwo\nthree\nfour\nfive\n"
+    data = team(
+        {"layouts/Main.json": _chart("One", "Two", "Three"), "docs/a.md": text, "docs/b.md": text,
+         "docs/old.md": "old\n", "photo.jpg": b"\0" * 9, "video.dat": b"0" * (5 << 20),
+         "docs/Prüf 1.md": "x\n"},
+        theirs={"layouts/Main.json": _chart("One", "Ben's", "Three B"), "docs/old.md": None,
+                "docs/a.md": text.replace("one", "ONE"), "docs/b.md": "Ben\n", "new.csv": "1\n",
+                "photo.jpg": b"\0Ben", "video.dat": b"\0Ben", "docs/Prüf 1.md": "y\n"},
+        committed={"docs/a.md": text.replace("five", "FIVE")},
+        changed={"layouts/Main.json": _chart("Anna's", "Two", "Three A"), "docs/b.md": "Anna\n",
+                 "photo.jpg": b"\0Anna", "video.dat": b"1" * (5 << 20), "mine.csv": "2\n"})
+    before, temp = _snapshot(tmp_path), tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(temp))
+    code, report = run(data)
+    said = _about(report, "Oven")
+    assert code == 0
+    assert "Next sync 8 files will change here, as far as this PC has fetched." in said
+    assert "As the others have them: docs/Prüf 1.md, new.csv." in said
+    assert "With the changes of both sides: docs/a.md, layouts/Main.json." in said
+    assert "Deleted, as the others did: docs/old.md." in said
+    for name, copy in (("docs/b.md", "docs/b"), ("photo.jpg", "photo"), ("video.dat", "video")):
+        assert f"{name} is different on both sides and cannot be put together: this PC's " \
+            f"stays, and theirs is copied to conflicts/{copy} (Ben 20" in said
+    assert 'In layouts/Main.json both have changed the same: Chart "Three" > title. One of ' \
+        "the two counts until somebody says which is right." in said
+    # All of it was only computed: nothing has changed, and nothing is left.
+    assert not [*temp.iterdir()]
+    temp.rmdir()
+    after = _snapshot(tmp_path)
+    assert {p for p in after if after[p] != before.get(p)} <= {
+        str(tmp_path), str(tmp_path / "report.txt")} and before.keys() <= after.keys()
+
+
+def test_the_next_sync_has_nothing_to_do(team, run, tmp_path):
+    data = team({}, changed={"docs/notes.md": "# Notes\nmine\n"})
+    said = _about(run(data)[1], "Oven")
+    assert "Next sync nothing new from the others, as far as this PC has fetched." in said
+    here = data / "hub_cache" / "oven"
+    _git(here, "update-ref", "-d", "refs/remotes/origin/main")
+    assert "Next sync nothing can be said yet: this PC has not fetched" in _about(
+        run(data)[1], "Oven")
+
+
+def test_the_record_that_the_hub_has_sent_is_known(team, run):
+    """Both have taken in the record with chart 2, and Ben has given it another name since. For
+    git both have made a chart 2 of their own."""
+    from ferrodac.core import recordmerge as R
+    two, new = _chart("One", "Two"), _chart("One", "Ben's")
+    data = team({"layouts/Main.json": _chart("One")}, changed={"layouts/Main.json": two})
+    here = data / "hub_cache" / "oven"
+    files = {r: (here / r).read_bytes() for r in ("project.json", "layouts/Main.json")}
+    colleague = here.parents[2] / "colleague"
+    _write(colleague, {"layouts/Main.json": new})
+    _git(colleague, "commit", "-qam", "x\n\nferroDAC-Version: 1.5.0\nferroDAC-Record: 7")
+    _git(colleague, "push", "-q")
+    _git(here, "fetch", "-q")
+    said = _about(run(data)[1], "Oven")
+    assert "With the changes of both sides: layouts/Main.json" in said      # (three charts)
+    record = R.record_of(files, {}, 7, "2026-12-20T10:00:00+00:00")
+    _write(data, {"hub_cache/oven.applied": {"version": 7, "at": 1, "record": record}})
+    said = _about(run(data)[1], "Oven")
+    assert "As the others have it: layouts/Main.json." in said and "both" not in said
+
+
+def test_the_repository_of_another_project_is_said_beforehand(team, run, tmp_path):
+    data = team({})
+    here = data / "hub_cache" / "oven"
+    (here / "project.json").write_text(json.dumps({"id": "oven", "name": "Mine"}))
+    _git(here, "checkout", "-q", "--orphan", "new")
+    _git(here, "commit", "-qam", "a history of its own")
+    _git(here, "branch", "-M", "main")
+    _write(tmp_path / "colleague", {"project.json": {"id": "x", "name": "Furnace"}})
+    _git(tmp_path / "colleague", "commit", "-qam", "x")
+    _git(tmp_path / "colleague", "push", "-q")
+    _git(here, "fetch", "-q")
+    code, text = run(data)
+    assert code == 1 and '! It cannot be synced: the repository belongs to another project, ' \
+        '"Furnace".' in _about(text, "Mine")
+
+
+def test_a_preview_that_is_stopped_leaves_nothing(team, run, tmp_path, monkeypatch):
+    data = team({}, theirs={"docs/notes.md": "Ben\n"}, changed={
+        "docs/notes.md": "Anna\n", "new.dat": os.urandom(5 << 20)})
+    before, temp, seen = _snapshot(data), tmp_path / "temp", []
+    temp.mkdir()
+
+    def stopped(self, *_a):
+        seen.append((self.git, sum(p.stat().st_size for p in temp.rglob("*") if p.is_file())))
+        self.git.blob(self.git.store([b"x"])[0])        # (a process that waits for more)
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr("tempfile.tempdir", str(temp))
+        m.setattr(migrate.GitMerge, "plan", stopped)
+        with pytest.raises(KeyboardInterrupt):
+            run(data)
+    ((git, size),) = seen
+    assert 0 < size < 1 << 20                   # (nothing of the large file, but it is known)
+    assert not [*temp.iterdir()] and not git._readers and _snapshot(data) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows ends a process without a word to it")
+def test_a_preview_that_is_ended_from_outside_leaves_nothing(team, tmp_path):
+    data = team({}, theirs={"docs/notes.md": "Ben\n"}, changed={"docs/notes.md": "Anna\n"})
+    before, temp, slow = _snapshot(data), tmp_path / "temp", tmp_path / "bin"
+    temp.mkdir()
+    slow.mkdir()
+    (slow / "git").write_text(f"""#!/bin/sh
+for x; do [ "$x" = merge-base ] && touch '{tmp_path}/here' && sleep 60; done
+exec '{shutil.which("git")}' "$@"
+""")
+    (slow / "git").chmod(0o755)
+    code = ("import sys; from ferrodac import datafolder, migrate\n"
+            "datafolder.default_data_folder = lambda: sys.argv[1]\n"
+            "sys.exit(migrate.main(['--migrate', '--dry-run', '--out', sys.argv[2]]))")
+    p = subprocess.Popen([sys.executable, "-c", code, str(data), str(tmp_path / "out.txt")],
+                         cwd=_ROOT, env={**os.environ, "TMPDIR": str(temp),
+                                         "PATH": f"{slow}{os.pathsep}{os.environ['PATH']}"})
+    for _ in range(600):
+        if (tmp_path / "here").exists():
+            break
+        time.sleep(.05)
+    assert [*temp.iterdir()] and p.poll() is None
+    p.terminate()
+    assert p.wait(20) == 143
+    assert not [*temp.iterdir()] and _snapshot(data) == before
+
+
 # -- it writes nothing but the report ----------------------------------------------------
 
 def _snapshot(folder):
@@ -355,7 +533,8 @@ def test_it_changes_nothing(lab, run, tmp_path, gitconfig, monkeypatch):
     is the control: it rewrites the index and starts all of them."""
     data, _else_where = lab
     bake = data / "hub_cache" / "bake"
-    _write(bake, {".gitattributes": "*.json filter=trap\n"})
+    _write(bake, {".gitattributes": "*.json filter=trap\n", "sources.json": {"sources": []}})
+    _git(bake, "update-ref", "refs/remotes/origin/main", "HEAD")      # (as after a fetch)
     same = bake / "layouts" / "Main.json"
     os.utime(same, (1_700_000_000, 1_700_000_000))    # touched, not changed: git must read
     marks = {k: tmp_path / f"ran-{k}" for k in ("monitor", "hook", "filter")}

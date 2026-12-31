@@ -97,8 +97,14 @@ class Change(Author):
 
     @cached_property
     def docs(self) -> tuple:
-        return tuple(read(v)[0] if isinstance(v, bytes) else v
+        return tuple(_document(v) if isinstance(v, bytes) else v
                      for v in (self.before, self.after))
+
+
+@lru_cache(maxsize=4)
+def _document(raw: bytes) -> "dict | None":
+    """One change's ``after`` is the next one's ``before``: read once, and the same object."""
+    return read(raw)[0]
 
 
 @dataclass(frozen=True)
@@ -129,7 +135,7 @@ class Side(Author):
     def knows(self, since: str) -> bool:
         """Whether every version that wrote this side had what came with ``since``."""
         return not since or (self.version is not None
-                             and _numbers(self.version) >= _numbers(since))
+                             and numbers(self.version) >= numbers(since))
 
     def author(self, *made: Callable[[Any, Any], bool]) -> Author:
         """Who made the newest change that ``made(before, after)`` recognises; of
@@ -142,7 +148,7 @@ class Side(Author):
 
 
 @lru_cache(maxsize=64)
-def _numbers(version: str) -> tuple:
+def numbers(version: str) -> tuple:
     """(1, 5, 0) of "v1.5.0-rc1"; () of a text without a number."""
     m = re.match(r"\D*(\d+(?:\.\d+)*)", version)
     return tuple(int(n) for n in m[1].split(".")) if m else ()

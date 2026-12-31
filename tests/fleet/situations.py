@@ -21,7 +21,7 @@ OLD_SCREENS = dict(gap=20, stale=True)      # every layout is open all the time
 RESTORED = dict(gap=8, hub_back=1)          # the hub is put back to a backup in the middle
 #: git as today, and as it is planned: merged by the library, and an edit is a commit at once
 GIT_TODAY = dict(gap=15, drop=1 / 400, restart=1 / 900, settle=3000, git="146")
-GIT = {**GIT_TODAY, "git": "library", "fe6": True}
+GIT = {**GIT_TODAY, "git": "library", "fe6": True, "line": True, "first": True}
 CLOSED = {**GIT, "closed": (200, 600)}      # most projects are closed most of the time
 CLOSED_TODAY = {**GIT_TODAY, "closed": (200, 600)}
 

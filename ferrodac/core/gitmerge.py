@@ -1,839 +1,713 @@
-"""two commits of a project -> one, outside the
-folder. Reads commits, writes objects; no working file, no index, no branch is touched.
+"""Two commits of a project -> one, beside the folder.
 
-    plan = GitMerge(repo, records).plan(head, theirs)
-    plan.commit          what the branch is to point to (theirs itself: a fast-forward)
+    with Git(folder) as git:
+        plan = GitMerge(git, records, me, trailers, subject).plan(head, theirs, bench)
+    plan.commit             what the branch is to point to (``theirs`` itself: nothing of our
+                            own was to be merged)
+    plan.changed            what that changes in the folder, file by file
 
-Only commands that git 2.30 has. Every git gets its paths and ids over a pipe.
+Only git's objects are read and written (gitobjects.py). No file, no index and no branch
+changes; until gitput.py puts the plan into the folder, nothing has happened.
+
+What becomes of a file that both sides have changed depends on its kind (the table in
+sharedstate/table.py):
+
+* the project's own files (typed): the library merges them, value by value. Also if git sees
+  a change on one side only, and with a base of their own (gitbase.py).
+* documents: by lines. If both changed the same lines, ours stays and theirs is copied.
+* scripts: never mixed. Ours stays, theirs is copied.
+* what a procedure writes again with every run: the later one.
+* pictures, data and all others: ours stays, theirs is copied.
+
+A file that only one side has changed is taken as that side has it, and one that is deleted
+on one side and changed on the other stays. Copies go to ``conflicts/`` (``copy_name``), and
+nobody but the user deletes them there.
+
+Two benches that merge the same two commits get the same files, whichever of the two is
+their own, but for the choice which of two versions stays and which one is the copy. That is
+why it ends: whoever has nothing to add takes what is there.
 """
+
 from __future__ import annotations
 
+import functools
 import os
 import re
-import subprocess
 import tempfile
-import threading
 import time
+from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from ferrodac.core import gitbase
-from ferrodac.core import recordmerge as R
-from ferrodac.core.proc import run_hidden
-from ferrodac.core.projects import is_readme_starter
-from ferrodac.core.sharedstate import Change, Side, classify, dump
-from ferrodac.core.sharedstate.files import (
-    BYTES, CODE, DOCUMENT, MANAGED, REGENERABLE, TYPED, completed)
-from ferrodac.core.sharedstate import text3
-from ferrodac.core.sharedstate.text import read
+from . import gitbase
+from . import recordmerge as R
+from .gitobjects import Commit, Git, Refused, old, safe
+from .projects import is_readme_starter
+from .sharedstate import Change, Side, classify, text3
+from .sharedstate.files import (
+    BYTES,
+    CODE,
+    DOCUMENT,
+    MANAGED,
+    REGENERABLE,
+    TYPED,
+    completed,
+)
+from .sharedstate.merge3 import numbers
+from .sharedstate.table import CONFLICTS_DIR as COPIES
+from .sharedstate.text import crlf, read
 
-TYPED_MAX = 16 << 20            # bytes; a larger "typed" file is treated as bytes
-TEXT_MAX = 4 << 20              # … a larger document
-LINE_MAX = 3000                 # commits of a first-parent line that are looked at
-COPIES = "conflicts"
-BOTH = bool(os.environ.get("BOTH"))     # OWNER: lines both sides added at one place all stay
-PATIENCE = 120.0                # s for one git command that only reads or writes objects
-CACHE = 32 << 20                # bytes of small files kept in memory during one merge
-_SAFE: dict = {}                # what makes this git write its objects to the disk for good
+#: Whether two that add lines at the same place of a document (the end of a log) both keep
+#: theirs, the earlier ones first. Else one version stays and the other is copied, as with any
+#: other conflict. The project's owner decides, and until then it is off.
+KEEP_BOTH_ADDITIONS = False
 
+TYPED_MAX = 16 << 20            # bytes; a larger file of the project's own is merged as bytes
+TEXT_MAX = 4 << 20              # a larger document
+LINE_MAX = 3000                 # commits of one folder's line that are looked at
+CHANGES_MAX = 40                # changes of a file that the library is told of, the newest
+RENAMES_MAX = 200               # new documents that are compared to find a renamed one
+NAME_MAX = 150                  # bytes, for the path of a copy
 
-def safe(git: str, many: bool = False) -> dict:
-    """``many``: for a command that can write thousands of objects (add). git before 2.36 can
-    only flush one after the other, 4 ms each and more, so there it does not, as today."""
-    if git not in _SAFE:
-        v = subprocess.run([git, "--version"], capture_output=True, text=True).stdout
-        n = tuple(map(int, re.findall(r"\d+", v)[:2]))
-        _SAFE[git] = {"core.fsync": "all", "core.fsyncMethod": "batch"} if n >= (2, 36) \
-            else {"core.fsyncObjectFiles": "true"}
-    return {} if many and "core.fsync" not in _SAFE[git] else _SAFE[git]
+Files = Mapping[str, tuple]     # {path: (mode, id)}
 
-
-_VERSION = re.compile(r"^ferroDAC-Version:[ \t]*(\S+)", re.MULTILINE)
-_BENCH = re.compile(r"^Bench:[ \t]*(?:ferrodac@)?(\S+)", re.MULTILINE)
-_BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
-_COPY = re.compile(r" \([^()]{1,60} \d{4}-\d\d-\d\d [0-9a-f]{8}\)")
-
-
-class Refused(Exception):
-    """This repository cannot be merged by the app; the text is for the user."""
-
-
-@dataclass(frozen=True)
-class Commit:
-    sha: str
-    parents: tuple
-    tree: str
-    at: float
-    by: str
-    bench: str
-    version: "str | None"       # None: 1.4.0, or no ferroDAC
-    record: "int | None"
-    exact: bool
+_BAD = re.compile(r'[<>:"\\|?*\x00-\x1f]+')                     # not in a name on Windows
+_COPY = re.compile(r" \([^()]{1,60} \d{4}-\d\d-\d\d [0-9a-f]{8}\)")     # (see copy_name)
 
 
 @dataclass
 class Plan:
-    """What a merge comes to. ``changed``: {path: ((mode, blob) or None before, after)}
-    against ``head``. The rest is for the user and for what follows (``SyncResult``)."""
-    head: str
+    """What a merge comes to. The lists are for the user and for what follows the merge."""
+    head: str                   # what the branch points to, "": nothing is committed yet
     theirs: str
     commit: str
-    changed: dict = field(default_factory=dict)
-    asked: list = field(default_factory=list)
-    aside: list = field(default_factory=list)
-    copies: list = field(default_factory=list)      # [(file, copy, whose)]
-    gone: list = field(default_factory=list)
-    renamed: dict = field(default_factory=dict)
-    repaired: list = field(default_factory=list)    # fields of an older version put back
-    how: str = ""                                   # "", "fast-forward", "merge"
-    first: bool = False
+    changed: dict = field(default_factory=dict)     # {path: (entry before, entry after)}
+    asked: list = field(default_factory=list)       # new questions: [(file, what about)]
+    aside: list = field(default_factory=list)       # unreadable versions: [(file, bytes, why)]
+    copies: list = field(default_factory=list)      # [(file, its copy, whose)]
+    gone: list = field(default_factory=list)        # questions nobody answered (R.unanswered)
+    renamed: dict = field(default_factory=dict)     # {file: {space: {id here: its new id}}}
+    repaired: list = field(default_factory=list)    # files an older version had cut short
+    how: str = ""               # "" (nothing to do), "fast-forward", "merge", "nothing own"
+    first: bool = False         # the two had no common commit
     notes: list = field(default_factory=list)       # for the user, whole sentences
 
 
-def old(version) -> bool:
-    try:
-        return version is None or tuple(map(int, version.split("-")[0].split(".")[:2])) < (1, 5)
-    except ValueError:
-        return True
-
-
-class Git:
-    """The plumbing. ``env`` for a dry run (another object folder)."""
-
-    def __init__(self, path: str, env: "dict | None" = None, git: str = "git"):
-        self.path, self.env, self.git = path, env or {}, git
-        self._cat = None
-        self._kept: dict = {}
-        self.calls = 0
-
-    def cmd(self, *args, data=None, check=True, env=None, config=None, timeout=PATIENCE) -> bytes:
-        self.calls += 1
-        conf = [x for k, v in {**safe(self.git), "i18n.commitEncoding": "utf-8",
-                               **(config or {})}.items() for x in ("-c", f"{k}={v}")]
-        r = run_hidden([self.git, "-C", self.path, *conf, *args], input=data,
-                       capture_output=True, timeout=timeout,
-                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0",
-                            "LC_ALL": "C", **self.env, **(env or {})})
-        if check and r.returncode:
-            said = r.stderr.decode(errors="replace").strip().splitlines()
-            raise RuntimeError(f"git {args[0]}: " + next(
-                (x for x in said if x.startswith(("fatal:", "error:"))), (said or ["failed"])[-1]))
-        self.last = r
-        return r.stdout
-
-    def text(self, *args, **kw) -> str:
-        return self.cmd(*args, **kw).decode("utf-8", "surrogateescape")
-
-    def line(self, *args, **kw) -> str:
-        return self.text(*args, **kw).strip()
-
-    def blob(self, sha: str, limit: "int | None" = None) -> "bytes | None":
-        """The content of a blob; None when it is larger than ``limit``."""
-        if sha in self._kept:
-            return self._kept[sha]
-        if limit is not None and self.size(sha) > limit:
-            return None
-        raw = self._ask(1, sha)
-        if len(raw) < CACHE // 16:
-            if sum(map(len, self._kept.values())) > CACHE:
-                self._kept.clear()
-            self._kept[sha] = raw
-        return raw
-
-    def size(self, sha: str) -> int:
-        return self._ask(0, sha)
-
-    def _ask(self, what: int, sha: str):
-        """One git process answers all questions for sizes (0), another those for contents (1).
-        One that says nothing for ``PATIENCE`` (a partial clone, and no network) is ended."""
-        if self._cat is None:
-            self.calls += 2
-            self._cat = [subprocess.Popen(
-                [self.git, "-C", self.path, "cat-file", how], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **self.env})
-                for how in ("--batch-check", "--batch")]
-        p = self._cat[what]
-        late = threading.Timer(PATIENCE, p.kill) if what else None      # (a size is local)
-        if late:
-            late.daemon = True
-            late.start()
-        try:
-            p.stdin.write(sha.encode() + b"\n")
-            p.stdin.flush()
-            head = p.stdout.readline().split()
-            if len(head) != 3:
-                raise RuntimeError(f"a part of the history is damaged or missing ({sha})")
-            if not what:
-                return int(head[2])
-            raw = p.stdout.read(int(head[2]))
-            p.stdout.read(1)
-            return raw
-        finally:
-            if late:
-                late.cancel()
-
-    def write(self, data: bytes) -> str:
-        return self.line("hash-object", "-w", "--stdin", data=data)
-
-    def tree(self, commit: "str | None") -> dict:
-        """{path: (mode, id)} of all files."""
-        if not commit:
-            return {}
-        out = {}
-        for row in self.text("ls-tree", "-r", "-z", "--full-tree", commit).split("\0"):
-            if row:
-                meta, _tab, path = row.partition("\t")
-                mode, _type, sha = meta.split(" ")
-                out[path] = (mode, sha)
-        return out
-
-    def commits(self, *what) -> list:
-        """The commits of a range, oldest first, parents before children."""
-        fields = "%H%x01%P%x01%T%x01%at%x01%ct%x01%an%x01%B"
-        out = []
-        for row in self.text("log", "--topo-order", "--reverse", "-z", "--no-show-signature",
-                             f"--format={fields}", *what).split("\0"):
-            if not row.strip("\n"):
-                continue
-            sha, parents, tree, written, committed, by, msg = row.lstrip("\n").split("\x01", 6)
-            v, b = _VERSION.search(msg), _BENCH.search(msg)
-            v = v and v[1]
-            record, exact = gitbase.record_named(msg, float(written), float(committed))
-            out.append(Commit(sha, tuple(parents.split()), tree, float(committed), by,
-                              b[1] if b else by, None if v in (None, "0.0.0") else v,
-                              record, exact))
-        return out
-
-    def changes(self, *what) -> dict:
-        """{commit: {path: ((mode, id) or None before, the same after)}}, against the first
-        parent."""
-        out: dict = {}
-        now = None
-        parts = iter(self.text("log", "-m", "--first-parent", "--root", "--raw", "--no-abbrev",
-                               "--no-renames", "-z", "--format=%x01%H", *what).split("\0"))
-        for part in parts:
-            part = part.lstrip("\n")
-            if part.startswith("\x01"):
-                now = out.setdefault(part[1:41 if len(part) < 60 else 65].strip(), {})
-            elif part.startswith(":") and now is not None:
-                m1, m2, b1, b2, _status = part[1:].split(" ")
-                now[next(parts)] = (None if m1 == "000000" else (m1, b1),
-                                    None if m2 == "000000" else (m2, b2))
-        return out
-
-    def close(self) -> None:
-        for p in self._cat or ():
-            p.stdin.close()
-            p.wait()
-            p.stdout.close()
-        self._cat = None
-
-
 class GitMerge:
-    """One merge. ``records``: [(version, when it was published, {path: bytes})] of the hub
-    records this bench knows; ``me``: (name, email) for the commit; ``trailers(files,
-    named)``: the text that goes below the message of a merge with these typed files;
-    ``named``: the highest record that a commit below it has in it."""
+    """``records``: [(version, when it was published, {path: bytes})] of the hub records this
+    bench knows. ``me``: (name, email) for the commit. ``trailers(files, named)``: the last
+    paragraph of a merge's message, for these typed files; ``named`` is the newest record that
+    the merged commits name, 0 for none. ``subject``: the first line."""
 
-    def __init__(self, git: Git, records=(), me=None, trailers=lambda files, named: "",
+    def __init__(self, git: Git, records: Any = (), me: "tuple | None" = None,
+                 trailers: Callable[[dict, int], str] = lambda files, named: "",
                  subject: str = ""):
         self.git, self.me, self.trailers = git, me, trailers
-        self.records = {n: docs for n, _at, docs in records}
-        self.made = {n: at for n, at, _docs in records}
+        self.records = tuple(records)
         self.subject = subject or "Merge branch 'main' of the hub"
-        self.said: dict = {}
 
-    # -- the whole -----------------------------------------------------------------------
     def plan(self, head: str, theirs: str, bench: str = "") -> Plan:
-        """``head`` "": nothing is committed here yet, all of theirs is new. ``bench``: this
-        one; a merge of its own that nobody has got yet is made anew, not merged once more."""
-        g = self.git
-        bases, last = [], head
-        if head and bench:
-            c = g.commits("--no-walk", head)[0]
-            if len(c.parents) == 2 and c.bench == bench and not old(c.version):
-                g.cmd("merge-base", "--is-ancestor", c.parents[1], theirs, check=False)
-                if g.last.returncode == 0:
-                    g.cmd("merge-base", "--is-ancestor", head, theirs, check=False)
-                    if g.last.returncode:
-                        head = c.parents[0]
-        if head:
-            bases = g.line("merge-base", "--all", head, theirs, check=False).split()
-            if g.last.returncode > 1:
-                raise Refused("git cannot compare the two histories: "
-                              + g.last.stderr.decode(errors="replace").strip())
-        if theirs in bases:
-            return Plan(last, theirs, last, how="")
-        tip = theirs
-        theirs, repaired = self.repair(head, theirs) if bases else (theirs, [])
-        self.bases, self.heads = bases, (head, theirs)
-        self.ours, self.theirs = g.tree(head), g.tree(theirs)
-        self.old = self._old_tree()
-        plan = Plan(head, tip, theirs, repaired=repaired, how="fast-forward",
-                    first=bool(head) and not bases)
-        if head and head not in bases:
-            self.sides = [g.commits(tip, *[f"^{x}" for x in (other, *bases)])
-                          for tip, other in ((head, theirs), (theirs, head))]
-            self.touched = [self._touched(c) for c in self.sides]
-            if plan.first:
-                self._same_project()
-            self._merge(plan)
-        if last != head:                    # the folder has the merge that was not wanted
-            plan.head, self.ours = last, g.tree(last)
-        self._compare(plan)
-        return plan
-
-    def _old_tree(self) -> dict:
-        """The files of git's merge base. There can be several (somebody has pulled from
-        another bench's folder): then per file the version that is newer than what those
-        bases had in common, and of two such ones the same on every bench."""
-        g = self.git
-        trees = [g.tree(b) for b in self.bases] or [{}]
-        if len(trees) == 1:
-            return trees[0]
-        before = g.tree(g.line("merge-base", "--octopus", *self.bases, check=False))
-        out = {}
-        for rel in {r for t in trees for r in t}:
-            found = {t.get(rel) for t in trees}
-            if len(found) > 1:
-                found.discard(before.get(rel))
-            self._keep(out, rel, min(found, key=str))
-        return out
-
-    def _same_project(self) -> None:
-        ids = [(read(self._typed(t.get(R.PROJECT)) or b"{}")[0] or {}) for t in (self.ours, self.theirs)]
-        if all(d.get("id") for d in ids) and ids[0]["id"] != ids[1]["id"]:
-            raise Refused(f'the repository belongs to another project, "{ids[1].get("name", "")}". '
-                          "Connect this one to an empty repository, or open that project from the hub.")
-
-    def _touched(self, commits: list) -> dict:
-        """{path: [(commit, before, after)]} of the commits that are no merge."""
-        out: dict = {}
-        if commits:
-            plain = {c.sha: c for c in commits if len(c.parents) < 2}
-            raw = self.git.text("diff-tree", "--stdin", "-r", "--root", "--raw", "--no-abbrev",
-                                "--no-renames", "-z", data="\n".join(plain).encode() + b"\n")
-            parts, now = iter(raw.split("\0")), None
-            for part in parts:
-                if part in plain:
-                    now = plain[part]
-                elif part.startswith(":"):
-                    m1, m2, b1, b2, _s = part[1:].split(" ")
-                    out.setdefault(next(parts), []).append(
-                        (now, None if m1 == "000000" else b1, None if m2 == "000000" else b2))
-        return out
-
-    # -- what older versions did to the files ----------------------------------------------
-    def repair(self, head: str, theirs: str) -> tuple:
-        """(the commit to merge instead of ``theirs``, [files]). In the commits that only
-        1.4.x has seen so far, a file may lack the fields that version does not know. They are
-        put back, in one commit on top.
-
-        Every bench that meets the same commits makes the same commit, to the byte, so nobody
-        has to merge two repairs. And none that has a newer version's commit above it: whoever
-        made that one has been here, and what was put back may have been changed since."""
-        g = self.git
-        there = g.commits(theirs, f"^{head}")
-        seen: set = set()
-        for c in reversed(there):               # children before parents
-            if c.sha in seen or not old(c.version):
-                seen |= {c.sha, *c.parents}
-        left = [c for c in there if c.sha not in seen]
-        if not left:
-            return theirs, []
-        tree, new = g.tree(theirs), {}
-        self._fill_in(left, tree, new)
-        new = {r: raw for r, raw in new.items()
-               if r not in tree or _says_more(r, self._typed(tree[r]), raw)}
-        if not new:
-            return theirs, []
-        at = f"@{int(there[-1].at)} +0000"
-        who = {f"GIT_{x}_{k}": v for x in ("AUTHOR", "COMMITTER") for k, v in (
-            ("NAME", "ferroDAC"), ("EMAIL", "ferrodac@localhost"), ("DATE", at))}
-        entries = {r: ((tree.get(r) or ("100644",))[0], g.write(raw)) for r, raw in new.items()}
-        return self._commit(theirs, entries, (theirs,), (
-            "Put back what an older version left out\n\n" + "\n".join(sorted(new))
-            + "\n\nferroDAC-Version: 1.5.0\n"), who), sorted(new)
-
-    def _fill_in(self, left: list, tree: dict, new: dict) -> None:
-        touched = self._touched(left)
-        for rel in sorted(touched):
-            if classify(rel).name != TYPED or rel not in tree:
-                continue
-            first, before, _after = touched[rel][0]
-            now = self._typed(tree[rel])
-            was = self._raw(before)
-            if was is not None and now is not None:
-                new[rel] = completed(rel, was, now, Side(first.at, version=None))
-
-    # -- a real merge
-    def _merge(self, plan: Plan) -> None:
-        plan.how = "merge"
-        out: dict = {}
-        every = self.ours.keys() | self.theirs.keys() | self.old.keys()
-        self._typed_files(plan, out, every)
-        kinds = {rel: classify(rel).name if not rel.startswith(COPIES + "/") else BYTES
-                 for rel in sorted(every) if rel not in self.done}
-        units: dict = {}
-        for rel, kind in kinds.items():
-            if kind == CODE:
-                units.setdefault(unit(rel), []).append(rel)
-        for rels in units.values():
-            if self._two_scripts(plan, out, rels):
-                for rel in rels:
-                    del kinds[rel]
-        left = []
-        for rel, kind in kinds.items():
-            o, t, b = (v.get(rel) for v in (self.ours, self.theirs, self.old))
-            if o == t or (t == b and not plan.first):
-                self._keep(out, rel, o)
-            elif o == b and not plan.first:
-                self._keep(out, rel, t)
-            else:
-                left.append((rel, kind, b, o, t))
-        moved = self._moved(left)
-        for rel, kind, b, o, t in left:
-            self._one(plan, out, rel, kind, b, o, t, moved)
-        self._no_file_is_a_folder(plan, out)
-        extra = {r: v for r, v in out.items() if v != self.ours.get(r)}
-        extra.update({r: None for r in self.ours if r not in out})
-        note = self._note(plan)
-        typed = {r: raw for r in self.done if r in out and (raw := self._typed(out[r])) is not None}
-        if all(c.exact for c in self.sides[0]) and all(map(travels, self.touched[0])) \
-                and self._tree(plan.head, extra) == self.git.line("rev-parse", self.heads[1] + "^{tree}"):
-            # all we have is records that we took in, and theirs says the same: nothing to add
-            plan.commit, plan.how = self.heads[1], "nothing own"
-            return
-        named = max((c.record or 0 for side in self.sides for c in side), default=0)
-        plan.commit = self._commit(plan.head, extra, (plan.head, plan.theirs),
-                                   f"{self.subject}\n\n{note}{self.trailers(typed, named)}")
+        """The merge of ``theirs`` into ``head``. ``bench``: this one's name, to know its own
+        merges by."""
+        git = self.git
+        if not head:
+            return self._compared(Plan("", theirs, theirs, how="fast-forward"),
+                                  {}, git.tree(theirs))
+        start, past = head, _Past(git, head, theirs)
+        if theirs in past.bases:
+            return Plan(head, theirs, head)
+        if before := past.own_merge(bench):
+            start, past = before, _Past(git, before, theirs)
+        plan = Plan(head, theirs, theirs, how="fast-forward", first=not past.bases)
+        if past.bases:
+            plan.commit, plan.repaired = self._repaired(past)
+            if plan.repaired:
+                past = _Past(git, start, plan.commit)
+        ours, files = git.tree(head), git.tree(plan.commit)
+        if start not in past.bases:
+            files = _Merge(self, past, plan,
+                           ours if start == head else git.tree(start), files).run()
+        return self._compared(plan, ours, files)
 
     @staticmethod
-    def _keep(out, rel, entry) -> None:
-        if entry is not None:
-            out[rel] = entry
+    def _typed(git: Git, files: Files, rels: Any) -> dict:
+        """{path: bytes} of those of ``rels`` that are the project's own files."""
+        return {r: raw for r in rels if r in files and classify(r).name == TYPED
+                and (raw := _content(git, files[r])) is not None}
 
-    # -- typed files: all through the library, also where git sees a change on one side only
-    def _typed(self, entry) -> "bytes | None":
-        return None if entry is None or entry[0] not in ("100644", "100755") \
-            else self.git.blob(entry[1], TYPED_MAX)
+    def _compared(self, plan: Plan, before: Files, after: Files) -> Plan:
+        plan.changed = {r: (before.get(r), after.get(r)) for r in sorted(before.keys() | after)
+                        if before.get(r) != after.get(r)}
+        plan.gone = R.unanswered(*(self._typed(self.git, files, plan.changed)
+                                   for files in (before, after)))
+        return plan
 
-    def _typed_files(self, plan, out, every) -> None:
-        trees: list = [{}, {}, {}]
-        self.done: set = set()
-        same: dict = {}
-        for rel in every:
-            if classify(rel).name != TYPED:
-                continue
-            o, t = self.ours.get(rel), self.theirs.get(rel)
-            raw = [self._typed(e) for e in (o, t)]
-            if any(e is not None and r is None for e, r in zip((o, t), raw)):
-                continue                # a link, or absurdly large: bytes
-            self.done.add(rel)
-            for tree, r in zip(trees[1:], raw):
-                if r is not None:
-                    tree[rel] = r
-            if o == t:
-                same[rel] = o
-                if raw[0] is not None:
-                    trees[0][rel] = raw[0]
-                continue
-            was = self._typed_base(rel)
-            if was is None and plan.first and None not in raw:
-                # a first sync, and nothing in common: the team's file stays, whole, and
-                # ours goes into conflicts/. (As if we had not touched it since the base.)
-                was = raw[0]
-                if _facts(rel, raw[0]) != _facts(rel, raw[1]):
-                    self._copy(plan, out, rel, o, 0)
-            if was is not None:
-                trees[0][rel] = was
-        for rel in sorted(self.done - same.keys()):
-            for i in (0, 1):            # what an older version cannot know is not deleted
-                b, x, y = (v.get(rel) for v in (trees[0], trees[2 - i], trees[1 + i]))
-                side = self._side(i, rel)
-                if None not in (b, y) and x == b != y and side.changes and old(side.version):
-                    new = completed(rel, b, y, side)
-                    if _says_more(rel, y, new):
-                        trees[1 + i][rel] = new
-                        plan.repaired.append(rel)
-        got = R.merge_trees(*trees, lambda rel: (self._side(0, rel), self._side(1, rel)))
-        for rel, data in got.files.items():
-            entry = self.ours.get(rel) or self.theirs.get(rel)
-            for e, tree in ((self.ours.get(rel), trees[1]), (self.theirs.get(rel), trees[2])):
-                if e is not None and tree.get(rel) == data and self._typed(e) == data:
-                    out[rel] = e        # as it is stored already
-                    break
+    def _repaired(self, past: "_Past") -> tuple:
+        """(the commit to merge instead of theirs, [files]).
+
+        A 1.4.x that saves a file leaves out what it does not know (a layout's colour scheme,
+        open questions). In commits that nobody newer has seen so far that is put back, in a
+        commit on top of theirs. Every bench that meets them makes the same commit, to the
+        byte, so there are no two repairs to merge. Not in those that have a commit of 1.5
+        above them: whoever made it has been here, and may have changed it since."""
+        git, theirs = self.git, past.tips[1]
+        seen: set = set()
+        for c in reversed(past.sides[1]):
+            if c.sha in seen or not old(c.version):
+                seen |= {c.sha, *c.parents}
+        left = [c for c in past.sides[1] if c.sha not in seen]
+        files = git.tree(theirs) if left else {}
+        new = {}
+        for rel, found in sorted(_touched(left, git.changes(left)).items() if left else ()):
+            if classify(rel).name == TYPED and rel in files:
+                first, before, _after = found[0]
+                now = _content(git, files[rel])
+                full = completed(rel, _content(git, before), now, Side(first.at))
+                if now is not None and full is not None and _says_more(rel, now, full):
+                    new[rel] = full
+        if not new:
+            return theirs, []
+        ids = git.store([*new.values()])
+        tree = git.write_tree({**files, **{r: (files[r][0], i)
+                                           for r, i in zip(new, ids, strict=True)}})
+        at = f"@{int(past.sides[1][-1].at)} +0000"
+        return git.commit(
+            tree, [theirs], "Put back what an older version left out\n\n" + "\n".join(new)
+            + f"\n\nferroDAC-Version: {R.VERSION}\n", env={
+                f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER") for key, value in (
+                    ("NAME", "ferroDAC"), ("EMAIL", "ferrodac@localhost"), ("DATE", at))},
+        ), [*new]
+
+
+class _Past:
+    """What happened on the two sides since they parted. A side is a commit that has things the
+    other one has not; ``sides`` are all such commits, in order, ours and theirs."""
+
+    def __init__(self, git: Git, head: str, theirs: str):
+        self.git, self.tips = git, (head, theirs)
+        self.bases = sorted(git.line("merge-base", "--all", head, theirs, ok=(0, 1)).split())
+        apart = git.commits(f"{head}...{theirs}")
+        ours = {head}
+        for c in reversed(apart):
+            if c.sha in ours:
+                ours.update(c.parents)
+        self.sides = ([c for c in apart if c.sha in ours], [c for c in apart if c.sha not in ours])
+
+    def own_merge(self, bench: str) -> str:
+        """If our side ends with a merge that this bench has made and nobody has got: what we
+        had before it, else "". It lost a race for the server, and such a merge is made anew
+        with what came in between. To merge the merge would give another one in every round,
+        and its copies once more."""
+        last = self.sides[0][-1] if self.sides[0] else None
+        if not bench or last is None or last.bench != bench or len(last.parents) != 2 \
+                or old(last.version) or any(c.sha == last.parents[1] for c in self.sides[0]):
+            return ""
+        return last.parents[0]
+
+    @functools.cached_property
+    def lines(self) -> tuple:
+        """The commits of each folder itself (git's first-parent line), oldest first, from the
+        newest one on that is on both. What a merge brought in is no state of the folder."""
+        parents = {sha: rest for sha, *rest in map(str.split, self.git.text(
+            "rev-list", "--first-parent", "--parents", f"--max-count={2 * LINE_MAX}",
+            *self.tips).splitlines())}
+        lines: list = [[], []]
+        for line, tip in zip(lines, self.tips, strict=True):
+            sha = tip
+            while sha in parents and len(line) < LINE_MAX:
+                line.append(sha)
+                sha = next(iter(parents[sha]), "")
+        there = set(lines[1])
+        meet = next((sha for sha in lines[0] if sha in there), "")
+        lines = [line[:line.index(meet) + 1] if meet else line for line in lines]
+        known = {c.sha: c for side in self.sides for c in side}
+        rest = {sha for line in lines for sha in line} - known.keys()
+        if rest:
+            known.update((c.sha, c) for c in self.git.commits("--no-walk=unsorted", *rest))
+        return tuple([known[sha] for sha in reversed(line)] for line in lines)
+
+    def taken(self, i: int) -> "int | None":
+        """The first of these steps that has git's merge base in it."""
+        have = set(self.bases)
+        for c in self.sides[i]:
+            if not have.isdisjoint(c.parents):
+                have.add(c.sha)
+        return next((n for n, c in enumerate(self.lines[i]) if c.sha in have), None)
+
+    @functools.cached_property
+    def changes(self) -> dict:
+        """What each commit has changed, {id: {path: (entry before, entry after)}}."""
+        return self.git.changes({c.sha: c for commits in (*self.sides, *self.lines)
+                                 for c in commits}.values())
+
+
+def _touched(commits: list, changes: Mapping) -> dict:
+    """{path: [(commit, entry before, entry after)]}, without the merges, which only bring
+    together what others did."""
+    out: dict = {}
+    for c in commits:
+        for rel, (before, after) in changes.get(c.sha, {}).items() if len(c.parents) < 2 else ():
+            out.setdefault(rel, []).append((c, before, after))
+    return out
+
+
+class _Merge:
+    """One merge of two commits that both have something the other one has not. ``out`` is
+    the result as it grows, {path: entry}."""
+
+    def __init__(self, job: GitMerge, past: _Past, plan: Plan, ours: Files, theirs: Files):
+        self.job, self.git, self.past, self.plan = job, job.git, past, plan
+        self.ours, self.theirs = ours, theirs
+        self.old = self._base_files()
+        self.kinds = {r: classify(r).name for r in sorted(ours.keys() | theirs.keys() | self.old.keys())}
+        self.touched = [_touched(side, past.changes) for side in past.sides]
+        self.out: dict = {}
+        self.records = {n: files for n, _at, files in job.records}
+        self.made = {n: at for n, at, _files in job.records}
+        self.typed = gitbase.Typed(         # (an entry, or the file as a hub record has it)
+            lambda c: _content(self.git, c) if isinstance(c, tuple) else c)
+
+    def _base_files(self) -> dict:
+        """The files of git's merge base. There can be several, if somebody has pulled from
+        another bench's folder. Then per file the version that is newer than what those had in
+        common, and of two such ones the same on every bench."""
+        trees = [self.git.tree(sha) for sha in self.past.bases]
+        if len(trees) < 2:
+            return trees[0] if trees else {}
+        before = self.git.tree(self.git.line("merge-base", "--octopus", *self.past.bases,
+                                             ok=(0, 1)))
+        out = {}
+        for rel in {r for files in trees for r in files}:
+            found = {files.get(rel) for files in trees}
+            if len(found) > 1:
+                found.discard(before.get(rel))
+            out[rel] = min(found, key=str)
+        return {r: e for r, e in out.items() if e is not None}
+
+    def run(self) -> dict:
+        plan = self.plan
+        plan.how = "merge"
+        if plan.first:
+            self._same_project()
+        self._typed_files()
+        rest = [r for r in self.kinds if r not in self.done]
+        rest = self._scripts(rest)
+        both = []
+        for rel in rest:
+            b, o, t = self._three(rel)
+            if o == t or t == b and not plan.first and not (t and self._came_back(rel)):
+                self._take(rel, o)
+            elif o == b and not plan.first and not (o and self._came_back(rel)):
+                self._take(rel, t)
             else:
-                out[rel] = (entry[0], self.git.write(data))
-        plan.asked = [(rel, c.get("label") or c["field"]) for rel, c in got.asked]
-        plan.aside = got.aside
-        plan.renamed = got.renamed
+                both.append(rel)
+        renamed = [self._renamed(i, [r for r in both if self._three(r)[1 + i] is None])
+                   for i in (0, 1)]
+        for rel in both:
+            self._both_changed(rel, renamed)
+        self._no_file_is_a_folder()
+        self._commit()
+        return self.out
 
-    def _typed_base(self, rel) -> "bytes | None":
-        lines = self._lines(rel)
-        found = gitbase.common(*lines, lambda c: self._says(rel, c))
-        if found is gitbase.OLDER:
-            was = self._typed(self.old.get(rel))
-        else:
-            if found is not None:
-                found = tuple([self._bytes(c) for c in side] for side in found)
-            was = gitbase.typed_base(rel, found, _all, _without_questions, len)
-        ours, theirs = (self._typed(v.get(rel)) for v in (self.ours, self.theirs))
-        if None in (was, ours, theirs):
-            return was
-        return by_item(rel, was, ours, theirs, lines, self._bytes, self._typed(self.old.get(rel)))
+    def _came_back(self, rel: str) -> bool:
+        """A document that both have written in is as git's merge base has it, on one side. The
+        other side may have what was taken back here (gitbase.common)."""
+        return self.kinds[rel] == DOCUMENT and all(rel in side for side in self.touched)
 
-    def _bytes(self, content) -> "bytes | None":
-        """``content``: a file in a hub record, or an entry of a tree."""
-        return self._typed(content) if isinstance(content, tuple) else content
+    def _three(self, rel: str) -> tuple:
+        return self.old.get(rel), self.ours.get(rel), self.theirs.get(rel)
 
-    def _says(self, rel, content):
-        if not isinstance(content, tuple):
-            return _facts(rel, content)
-        k = rel, content[1]
-        if k not in self.said:
-            raw = self._typed(content)
-            self.said[k] = content if raw is None else _facts(rel, raw)
-        return self.said[k]
+    def _take(self, rel: str, entry: "tuple | None") -> None:
+        if entry is not None:
+            self.out[rel] = entry
 
-    def _lines(self, rel) -> list:
-        """The states of one file on both first-parent lines (gitbase.py)."""
-        self._read_lines()
-        records = {n: d.get(rel) for n, d in self.records.items()} if travels(rel) else {}
-        entries = [self._at(line, at, rel) for line, at in self.lines]
-        if travels(rel):
-            for (line, _at), now in zip(self.lines, entries):
-                for n, i in gitbase.learnt([s for _c, s in line], self.made).items():
-                    records.setdefault(n, now[i])
-        return [gitbase.states([s for _c, s in line], now, records, self.made, taken)
-                for (line, _at), now, taken in zip(self.lines, entries, self.taken)]
-
-    def _at(self, line, at, rel) -> list:
-        """The entry of ``rel`` after each step, from what the steps changed."""
-        first, steps = at
-        now, out = None, []
-        # before the first step it was what the first change found there, or what it is now
-        for c, _s in line:
-            if rel in steps.get(c.sha, {}):
-                now = steps[c.sha][rel][0]
-                break
-        else:
-            now = first.get(rel)
-        for c, _s in line:
-            if rel in steps.get(c.sha, {}):
-                now = steps[c.sha][rel][1]
-            out.append(now)
-        return out
-
-    def _read_lines(self) -> None:
-        """Both first-parent lines from the commit that is on both, or as far as they go."""
-        if hasattr(self, "lines"):
+    def _commit(self) -> None:
+        git, past, plan = self.git, self.past, self.plan
+        tree = git.write_tree(self.out)
+        if tree == past.sides[1][-1].tree and all(c.exact for c in past.sides[0]) \
+                and all(map(travels, self.touched[0])):
+            # All that we have is hub records, and theirs has the same: nothing to add.
+            plan.commit, plan.how = past.tips[1], "nothing own"
             return
-        g, tips = self.git, self.heads
-        shas = [g.text("rev-list", "--first-parent", f"--max-count={LINE_MAX}", t).split()
-                for t in tips]
-        both = set(shas[1])
-        meet = next((s for s in shas[0] if s in both), None)
-        self.lines, self.taken = [], []
-        for tip, line, side, tree in zip(tips, shas, self.sides, (self.ours, self.theirs)):
-            upto = line[:line.index(meet) + 1] if meet else line
-            known = {c.sha: c for c in side}
-            if any(s not in known for s in upto):
-                known.update({c.sha: c for c in g.commits(
-                    "--first-parent", f"--max-count={len(upto)}", tip)})
-            others = {p for s in upto for p in known[s].parents[1:]} - known.keys()
-            if others:
-                known.update({c.sha: c for c in g.commits("--no-walk=unsorted", *others)})
-            steps = []
-            for s in reversed(upto):
-                c = known[s]
-                n = c.record
-                if len(c.parents) > 1 and not old(c.version):
-                    # what a merge brought in has its records in it
-                    n = max([x.record or 0 for x in (c, *(known[p] for p in c.parents[1:]))])
-                steps.append((c, gitbase.Step(c.at, n or None, c.exact and n == c.record)))
-            self.lines.append((steps, (tree, g.changes(f"--max-count={len(upto)}", tip))))
-            self.taken.append(self._has_base(steps, side))
+        lines = []
+        if plan.copies:
+            lines.append("Both sides changed: " + ", ".join(
+                f"{rel} (copy: {copy})" for rel, copy, _whose in sorted(plan.copies)))
+        lines += plan.notes
+        if plan.asked:
+            lines.append("New questions in: " + ", ".join(sorted({r for r, _w in plan.asked})))
+        named = max((c.record or 0 for side in past.sides for c in side), default=0)
+        paragraphs = (self.job.subject, "\n".join(lines),
+                      self.job.trailers(self.job._typed(git, self.out, self.out), named))
+        plan.commit = git.commit(tree, past.tips, "\n\n".join(filter(None, paragraphs)),
+                                 self.job.me)
 
-    def _has_base(self, steps, side) -> "int | None":
-        """The first step that has git's merge base in it."""
-        has = set(self.bases)
-        for c in side:                  # parents before children
-            if not has.isdisjoint(c.parents):
-                has.add(c.sha)
-        return next((i for i, (c, _s) in enumerate(steps) if c.sha in has), None)
+    # -- the project's own files -------------------------------------------------------------
+    def _same_project(self) -> None:
+        a, b = ((read(_content(self.git, files.get(R.PROJECT)) or b"{}")[0] or {})
+                for files in (self.ours, self.theirs))
+        if a.get("id") and b.get("id") and a["id"] != b["id"]:
+            raise Refused(
+                f'the repository belongs to another project, "{b.get("name", "")}". Connect this '
+                "one to an empty repository, or open that project from the hub.")
+
+    def _typed_files(self) -> None:
+        git, plan = self.git, self.plan
+        base, ours, theirs = {}, {}, {}
+        self.done = set()
+        for rel in (r for r, kind in self.kinds.items() if kind == TYPED):
+            older, *entries = self._three(rel)
+            raws = [_content(git, e) for e in entries]
+            if any(e and raw is None for e, raw in zip(entries, raws, strict=True)):
+                continue                        # a link, or absurdly large
+            self.done.add(rel)
+            for files, raw in zip((ours, theirs), raws, strict=True):
+                if raw is not None:
+                    files[rel] = raw
+            was = raws[0]
+            if entries[0] != entries[1]:
+                was = self.typed.base(rel, self._lines(rel), older, *entries)
+                if was is None and plan.first and None not in raws:
+                    # Two histories that have nothing in common: the team's file stays whole,
+                    # as if we had not touched it since the base, and ours is copied.
+                    was = raws[0]
+                    if len({self.typed.said(rel, e).facts for e in entries}) > 1:
+                        self._copy(rel, entries[0], 0)
+            if was is not None:
+                base[rel] = was
+        got, repaired = merge_typed(base, ours, theirs, self._side)
+        plan.repaired += repaired
+        new = []
+        for rel, raw in got.files.items():
+            stored = [e for e in (self.ours.get(rel), self.theirs.get(rel))
+                      if e and _content(git, e) == raw]
+            if stored:
+                self.out[rel] = (_mode(*self._three(rel)), stored[0][1])
+            else:
+                new.append(rel)
+        for rel, sha in zip(new, git.store([got.files[r] for r in new]), strict=True):
+            self.out[rel] = (_mode(*self._three(rel)), sha)
+        plan.asked = [(rel, c.get("label") or c["field"]) for rel, c in got.asked if not any(
+            ("_conflicts", c["field"]) in R.questions(rel, files[rel])
+            for files in (ours, theirs) if rel in files)]
+        plan.aside, plan.renamed = got.aside, got.renamed
+
+    def _lines(self, rel: str) -> gitbase.Lines:
+        """What the file went through in both folders."""
+        steps, contents = zip(*(self._line(i, rel) for i in (0, 1)), strict=True)
+        records = {n: d.get(rel) for n, d in self.records.items()} if travels(rel) else {}
+        if travels(rel):
+            for line, content in zip(steps, contents, strict=True):
+                for n, at in gitbase.learnt(line, self.made).items():
+                    records.setdefault(n, content[at])
+        return gitbase.side_by_side(*(
+            gitbase.states(steps[i], contents[i], records, self.made, self.past.taken(i))
+            for i in (0, 1)))
+
+    def _line(self, i: int, rel: str) -> tuple:
+        """(the steps of one folder, the file's entry after each of them)"""
+        steps = [gitbase.Step(c.at, c.record, c.exact) for c in self.past.lines[i]]
+        contents: list = []
+        now = (self.ours, self.theirs)[i].get(rel)
+        found = [(n, self.past.changes.get(c.sha, {}).get(rel))
+                 for n, c in enumerate(self.past.lines[i])]
+        found = [(n, change) for n, change in found if change]
+        if found:                               # what the first change found there
+            now = found[0][1][0]
+        for n, (_before, after) in found:
+            contents += [now] * (n - len(contents))
+            now = after
+        return steps, contents + [now] * (len(steps) - len(contents))
 
     def _side(self, i: int, rel: str) -> Side:
-        """Who changed a file since the two histories parted, and the oldest version that
-        did (merge3 takes no missing field for deleted that this version did not know)."""
+        """Who has changed a file on one side."""
         found = self.touched[i].get(rel, ())
         if not found:
             return Side()
         last = found[-1][0]
         versions = [c.version for c, *_ in found]
-        v = None if None in versions else min(versions, key=_numbers)
-        return Side(last.at, last.sha[:8], last.by, last.bench, v, changes=tuple(
-            Change(c.at, c.sha[:8], c.by, c.bench, before=self._raw(b), after=self._raw(a))
-            for c, b, a in found[-40:]))
+        return Side(
+            last.at, last.sha[:8], last.by, last.bench,
+            None if None in versions else min(versions, key=numbers),
+            changes=tuple(Change(c.at, c.sha[:8], c.by, c.bench, before=_content(self.git, b),
+                                 after=_content(self.git, a)) for c, b, a in found[-CHANGES_MAX:]))
 
-    def _raw(self, sha):
-        return None if sha is None else self.git.blob(sha, TYPED_MAX)
+    # -- scripts -----------------------------------------------------------------------------
+    def _scripts(self, rels: list) -> list:
+        """The procedures that cannot be merged file by file; what is left of ``rels``.
 
-    # -- the others
-    def _one(self, plan, out, rel, kind, b, o, t, moved) -> None:
-        """A file that both sides changed (or a first sync, where both have it)."""
-        if o is None or t is None:              # deleted here, changed there, or the other way
-            i = 0 if t is None else 1
-            here = o or t
-            if rel in moved[1 - i]:             # … no: the other side has renamed it
-                new = moved[1 - i][rel]
-                target = (self.theirs, self.ours)[i][new]
-                entry = self._text(b, *((here, target) if i == 0 else (target, here)))
-                if entry is not None:
-                    out[new] = entry
-                    return
-            out[rel] = here
-            return
-        if "160000" in (o[0], t[0]):            # another repository in a folder: only a person
-            out[rel] = t if plan.first else o   # who works in it can say which commit it is
-            plan.notes.append(f"{rel} (a git submodule) differs; this PC's stays")
-            return
-        if all(map(_plain, (b, o, t))) and (o[0] != b[0] or t[0] != b[0]):
-            mode = t[0] if o[0] == b[0] else o[0]       # "may be run" is one change, the
-            b, o, t = ((mode, x[1]) for x in (b, o, t))         # content is another
-            if o == t or b in (o, t):
-                out[rel] = t if o == b else o
-                return
-        if _plain(o) and _plain(t):
-            if kind == DOCUMENT and not plan.first:
-                found = gitbase.common(*self._lines(rel), self._words)
-                was = b if found is gitbase.OLDER else found and found[0][0]
-                entry = self._text(was, o, t, self._earlier(rel)) if was else None
-                if entry is not None:
-                    out[rel] = entry
-                    return
-            elif kind == MANAGED:
-                entry = self._text(b, o, t, union=True)
-                out[rel] = entry or o
-                return
-            elif kind == REGENERABLE:           # made by a run of a procedure: the later one
-                out[rel] = t if self._earlier(rel) == "ours" else o
-                return
-        # ours stays, and theirs is put beside it; a first sync the other way round: the
-        # team's copy stays where everybody has it
-        stay, other, i = (t, o, 0) if plan.first else (o, t, 1)
-        out[rel] = stay
-        self._copy(plan, out, rel, other, i)
+        A script, its text and its templates are usually files like all others. But if both
+        sides have changed the script itself, one side's version of the whole procedure
+        stays: a template of the other script would break this one. And one that a side has
+        deleted and the other has changed stays complete."""
+        units: dict = {}
+        for rel in rels:
+            if self.kinds[rel] == CODE:
+                units.setdefault(_procedure(rel), []).append(rel)
+        done: set = set()
+        for unit in units.values():
+            if self._script(unit):
+                done.update(unit)
+        return [r for r in rels if r not in done]
 
-    def _earlier(self, rel) -> str:
-        """Which side changed the file earlier; the same on every bench."""
-        at = [(self._side(i, rel).at or 0.0, str(tree.get(rel)))
-              for i, tree in enumerate((self.ours, self.theirs))]
-        return "ours" if at[0] < at[1] else "theirs"
-
-    def _words(self, entry):
-        raw = self.git.blob(entry[1], TEXT_MAX)
-        return entry[1] if raw is None else raw.replace(b"\r\n", b"\n")
-
-    def _text(self, b, o, t, first: str = "", union: bool = False) -> "tuple | None":
-        """Three versions of a text -> an entry, or None: a conflict, or one is no text."""
-        raws = [b"" if e is None else self.git.blob(e[1], TEXT_MAX) for e in (b, o, t)]
-        if any(r is None for r in raws):
-            return None
-        merged = merge_text(self.git, *raws, first, union)
-        for e, raw in ((o, raws[1]), (t, raws[2])):
-            if merged == raw:
-                return e
-        return None if merged is None else (o[0], self.git.write(merged))
-
-    def _moved(self, left) -> tuple:
-        """({old path: new path} on our side, the same on theirs) of files that one side
-        renamed and the other edited. git is only asked when there is a candidate."""
-        out = []
-        for i, tip in enumerate(self.heads):
-            gone = {rel for rel, kind, b, o, t in left if b and (o, t)[i] is None
-                    and kind in (DOCUMENT, BYTES)}
-            found = {}
-            if gone and self.bases:
-                rows = iter(self.git.text("diff-tree", "-r", "-M", "-z", "--diff-filter=R",
-                                          "--raw", min(self.bases), tip).split("\0"))
-                for row in rows:
-                    if row.startswith(":"):
-                        a, b = next(rows), next(rows)
-                        if a in gone and (self.theirs, self.ours)[i].get(b) is None:
-                            found[a] = b
-            out.append(found)
-        return tuple(out)
-
-    def _two_scripts(self, plan, out, rels) -> bool:
-        """A script with its text and its templates (``rels``). Usually these are files like
-        all others. But if both sides changed the script itself, what stays is one side's, all
-        of it: a template of the other script would break this one. And a procedure that one
-        side has deleted and the other has changed stays as the other has it, complete.
-        Whether that was the case."""
-        was, mine, other = ({r: v[r] for r in rels if r in v}
-                            for v in (self.old, self.ours, self.theirs))
-        script = [r for r in rels if r.endswith(".py")]
-        new = [any(v.get(r) != was.get(r) for r in script) for v in (mine, other)]
-        for v, w, changed in ((mine, other, new[0]), (other, mine, new[1])):
-            if changed and not any(r in v for r in script) and w != was:
-                out.update(w)                   # v has deleted it, w has not
-                return True
-        if not all(new) or all(mine.get(r) == other.get(r) for r in script):
-            return False
-        stay, copy, i = (other, mine, 0) if plan.first else (mine, other, 1)
-        out.update(stay)
-        for r, e in copy.items():
-            if e not in (stay.get(r), was.get(r)):
-                self._copy(plan, out, r, e, i)
+    def _script(self, rels: list) -> bool:
+        was, *sides = ({r: files[r] for r in rels if r in files}
+                       for files in (self.old, self.ours, self.theirs))
+        script = [r for r in rels if r.endswith(".py") and sides[0].get(r) != sides[1].get(r)]
+        new = [any(files.get(r) != was.get(r) for r in script) for files in sides]
+        copied = 0 if self.plan.first else 1
+        for i in (0, 1):
+            if new[i] and not any(r in sides[i] for r in script) and sides[1 - i] != was:
+                copied = i                      # deleted here, changed there
+                break
+        else:
+            if not all(new):
+                return False
+        stays = sides[1 - copied]
+        self.out.update(stays)
+        for rel, entry in sides[copied].items():
+            if entry not in (stays.get(rel), was.get(rel)):
+                self._copy(rel, entry, copied)
         return True
 
-    # -- conflicts/
-    def _copy(self, plan, out, rel, entry, i) -> None:
-        """The version of side ``i`` goes into conflicts/. The name says whose it is, and
-        since when; the content makes it unique, so whoever merges the same makes the same."""
-        if rel in ("README.md",) and i == 0 and plan.first and self._starter(entry):
+    # -- all others --------------------------------------------------------------------------
+    def _both_changed(self, rel: str, renamed: list) -> None:
+        kind = self.kinds[rel]
+        b, o, t = self._three(rel)
+        if o is None or t is None:              # one side has deleted it, or renamed it
+            i, left = (0, t) if o is None else (1, o)
+            new = renamed[i].get(rel)
+            moved = self._merged(b, left, (self.ours, self.theirs)[i][new]) if new and left \
+                else None
+            self._take(new if moved else rel, moved or left)
             return
-        c = (self.touched[i].get(rel) or [(self.sides[i][-1], 0, 0)])[-1][0]
-        path = self._copy_path(rel, entry, c)
-        while out.get(path) not in (None, (path_mode(entry), entry[1])):
-            path = f"{path}~"                   # (somebody has changed the copy of that name)
-        out[path] = (path_mode(entry), entry[1])
-        plan.copies.append((rel, path, c.bench))
+        if "160000" in (o[0], t[0]):            # another repository in a folder: which of its
+            self.out[rel] = t if self.plan.first else o     # commits it is only a person knows
+            self.plan.notes.append(f"{rel} (a git submodule) differs; this PC's stays")
+            return
+        if _plain(o) and _plain(t):
+            merged = None
+            if kind == DOCUMENT and not self.plan.first:
+                found = gitbase.common(self._lines(rel), self._words)
+                merged = self._merged(found[0][0] if found else b, o, t, self._earlier(rel))
+            elif o[1] == t[1] or b and b[1] in (o[1], t[1]):    # at most one new content, and
+                merged = t if b and o[1] == b[1] else o         # one side says "may be run"
+            elif kind == MANAGED:
+                merged = self._merged(b, o, t, self._earlier(rel), union=True)
+            elif kind == REGENERABLE:
+                merged = t if self._earlier(rel) == "ours" else o
+            if merged:
+                self.out[rel] = (_mode(b, o, t), merged[1])
+                return
+        # Ours stays. In a first sync the other way round: the team's stays where all have it.
+        stays, copied, i = (t, o, 0) if self.plan.first else (o, t, 1)
+        self.out[rel] = (_mode(b, o, t), stays[1]) if _plain(o) and _plain(t) else stays
+        self._copy(rel, copied, i)
 
-    @staticmethod
-    def _copy_path(rel, entry, c: Commit) -> str:
-        folder, _s, name = rel.removeprefix(COPIES + "/").rpartition("/")
-        name = _COPY.sub("", name) or name      # a copy of a copy is one of the file
-        stem, dot, ext = name.rpartition(".") if "." in name[1:] else (name, "", "")
-        day = time.strftime("%Y-%m-%d", time.gmtime(c.at))
-        whose = _BAD.sub("-", c.bench)[:24].strip(" .") or "unknown"
-        tail = f" ({whose} {day} {entry[1][:8]}){dot}{ext}"
-        folder = f"{COPIES}/{folder}" if folder else COPIES
-        return f"{folder}/{_short(stem, 150 - len(folder) - len(tail))}{tail}"
+    def _earlier(self, rel: str) -> str:
+        """Which side has changed the file earlier."""
+        ours, theirs = ((self._last(i, rel).at, str(files.get(rel)))
+                        for i, files in enumerate((self.ours, self.theirs)))
+        return "ours" if ours < theirs else "theirs"
 
-    def _starter(self, entry) -> bool:
-        return is_readme_starter(self.git.blob(entry[1], TEXT_MAX) or b"")
+    def _last(self, i: int, rel: str) -> Commit:
+        """The commit in which side ``i`` got the file as it is."""
+        found = self.touched[i].get(rel) or self.touched[1 - i].get(rel)
+        return found[-1][0] if found else min((side[-1] for side in self.past.sides if side),
+                                              key=lambda c: c.sha)
 
-    def _no_file_is_a_folder(self, plan, out) -> None:
-        """One side made ``a`` a file, the other a folder: the file moves out of the way."""
-        for rel in sorted(out):
-            parent = rel.rpartition("/")[0]
-            while parent:
-                if parent in out:
-                    entry = out.pop(parent)
-                    self._copy(plan, out, parent, entry, 0 if self.ours.get(parent) == entry else 1)
-                parent = parent.rpartition("/")[0]
+    def _words(self, entry: tuple) -> Any:
+        """What a document says: line ends do not count."""
+        raw = _content(self.git, entry, TEXT_MAX)
+        return entry if raw is None else raw.replace(b"\r\n", b"\n")
 
-    # -- the commit
-    def _note(self, plan) -> str:
-        lines = []
-        if plan.copies:
-            lines.append("Both sides changed: " + ", ".join(
-                f"{a} (copy: {b})" for a, b, _w in sorted(plan.copies)))
-        lines += plan.notes
-        if plan.asked:
-            lines.append("Open questions in: " + ", ".join(sorted({r for r, _f in plan.asked})))
-        return "".join(f"{x}\n" for x in lines) + "\n" if lines else ""
+    def _merged(self, b: "tuple | None", o: tuple, t: tuple, earlier: str = "",
+                union: bool = False) -> "tuple | None":
+        """Three versions of a text -> an entry; None: a conflict, or it is no text."""
+        if b and b[1] in (o[1], t[1]):          # (then it can be anything, and is not read)
+            return _mode(b, o, t), t[1] if b[1] == o[1] else o[1]
+        was, mine, other = (_content(self.git, e, TEXT_MAX) if e else b"" for e in (b, o, t))
+        if was is None or mine is None or other is None:
+            return None
+        merged = merge_text(self.git, was, mine, other, earlier, union)
+        return None if merged is None else (_mode(b, o, t), self.git.store([merged])[0])
 
-    def _commit(self, on: str, extra: dict, parents: tuple, message: str, who=None) -> str:
-        tree = self._tree(on, extra)
-        conf = {}
-        if self.me and who is None:
-            conf = {"user.name": self.me[0], "user.email": self.me[1]}
-        args = [x for p in parents for x in ("-p", p)]
-        return self.git.line("commit-tree", tree, *args, "-F", "-", env=who, config=conf,
-                             data=message.encode("utf-8", "surrogateescape"))
+    def _renamed(self, i: int, gone: list) -> dict:
+        """{old name: new name} for those of the files ``gone`` from side ``i`` that it has
+        under another name: with the same content, or a document with more than half of its
+        lines."""
+        files, other = (self.ours, self.theirs)[::1 if i == 0 else -1]
+        new = {r: e for r, e in sorted(files.items()) if r not in self.old and r not in other} \
+            if gone else {}
+        out: dict = {}
+        for rel in gone:
+            b = self.old.get(rel)
+            left = {r: e for r, e in new.items() if r not in out.values()}
+            if not b or self.kinds[rel] not in (DOCUMENT, BYTES) or not _plain(b) \
+                    or not self.git.size(b[1]):
+                continue
+            same = [r for r, e in left.items() if e[1] == b[1]]
+            texts = [r for r in left if self.kinds[r] == DOCUMENT and _plain(left[r])]
+            if same:
+                out[rel] = same[0]
+            elif self.kinds[rel] == DOCUMENT and len(texts) <= RENAMES_MAX:
+                how = {r: _alike(*(_content(self.git, e, TEXT_MAX) for e in (b, left[r])))
+                       for r in texts}
+                best = max(how, key=lambda r: how[r], default="")
+                if best and how[best] > .5:
+                    out[rel] = best
+        return out
 
-    def _tree(self, on: str, extra: dict) -> str:
-        with tempfile.TemporaryDirectory(prefix="ferrodac-index-") as d:
-            env = {"GIT_INDEX_FILE": os.path.join(d, "index")}
-            self.git.cmd("read-tree", on, env=env, config={"core.protectNTFS": "false"})
-            if extra:
-                self.git.cmd("update-index", "-z", "--index-info", env=env,
-                             config={"core.protectNTFS": "false"}, data=b"".join(
-                    (f"0 {'0' * len(on)}\t{r}" if e is None else f"{e[0]} {e[1]}\t{r}")
-                    .encode("utf-8", "surrogateescape") + b"\0"
-                    for r, e in sorted(extra.items(), key=lambda x: (x[1] is not None, x[0]))))
-            return self.git.line("write-tree", env=env)
+    def _no_file_is_a_folder(self) -> None:
+        """One side has a file where the other one has a folder: the file moves away."""
+        for rel in sorted(self.out):
+            above = rel.rpartition("/")[0]
+            while above:
+                if above in self.out:
+                    entry = self.out.pop(above)
+                    self._copy(above, entry, 0 if self.ours.get(above) == entry else 1)
+                above = above.rpartition("/")[0]
 
-    def _compare(self, plan) -> None:
-        now = self.git.tree(plan.commit)
-        plan.changed = {r: (self.ours.get(r), now.get(r)) for r in self.ours.keys() | now.keys()
-                        if self.ours.get(r) != now.get(r)}
-        before, after = ({r: self._typed(v[i]) or b"" for r, v in plan.changed.items()
-                          if classify(r).name == TYPED and v[i]} for i in (0, 1))
-        plan.gone = R.unanswered(before, after)
+    def _copy(self, rel: str, entry: tuple, i: int) -> None:
+        """What side ``i`` has goes to ``conflicts/``. The name says whose it is and since
+        when, and has a part of the content's id: whoever merges the same makes the same."""
+        if rel == "README.md" and i == 0 and self.plan.first \
+                and is_readme_starter(_content(self.git, entry, TEXT_MAX) or b""):
+            return                              # nobody has written anything into it yet
+        c = self._last(i, rel)
+        whose = _short(c.bench, 24) or "unknown"
+        path = copy_name(rel, f"{whose} {time.strftime('%Y-%m-%d', time.gmtime(c.at))} "
+                              f"{entry[1][:8]}")
+        copy = ("100644" if _plain(entry) else entry[0], entry[1])      # (a copy is not run)
+        while any(files.get(path, copy) != copy for files in (self.out, self.ours, self.theirs)):
+            path += "~"                         # somebody has changed the copy of that name
+        self.out[path] = copy
+        self.plan.copies.append((rel, path, c.bench))
 
 
-def merge_text(git: Git, was: bytes, mine: bytes, other: bytes, first: str = "",
+def merge_typed(base: dict, ours: dict, theirs: dict, side: Callable[[int, str], Side]) -> tuple:
+    """(the library's merge of the project's own files, those that an older version had cut
+    short): what it did not write because it does not know it has not been deleted."""
+    ours, theirs, repaired = dict(ours), dict(theirs), []
+    for i, mine, other in ((0, ours, theirs), (1, theirs, ours)):
+        for rel in base.keys() & mine.keys():
+            if mine[rel] != base[rel] == other.get(rel):
+                who = side(i, rel)
+                full = completed(rel, base[rel], mine[rel], who) \
+                    if who.changes and old(who.version) else None
+                if full is not None and _says_more(rel, mine[rel], full):
+                    mine[rel] = full
+                    repaired.append(rel)
+    return R.merge_trees(base, ours, theirs, lambda rel: (side(0, rel), side(1, rel))), \
+        sorted(repaired)
+
+
+# --- a copy, and its name ----------------------------------------------------------------------
+
+def copy_name(rel: str, mark: str) -> str:
+    """Where a copy of ``rel`` goes: ``conflicts/docs/notes (A 2026-12-31 3dcbad9c).md``.
+    ``mark``: what stands in the brackets. Every PC can have a file of that name. The copy of
+    a copy is one of the file it was made from."""
+    *folders, name = rel.removeprefix(COPIES + "/").split("/")
+    name = _COPY.sub("", name) or name
+    stem, dot, ext = name.rpartition(".")
+    if not stem or not 0 < _size(ext) <= 16:
+        stem, dot, ext = name, "", ""
+    tail = f" ({mark}){dot}{_short(ext, 16)}"
+    path = [COPIES, *(_short(x, 60) or "-" for x in folders)]
+    while _size("/".join(path)) > NAME_MAX // 2:
+        path.pop()                              # (the first ones say more about where it was)
+    room = NAME_MAX - _size("/".join(path) + "/" + tail)
+    return "/".join((*path, (_short(stem, room) or "-") + tail))
+
+
+def _short(text: str, most: int) -> str:
+    """A part of a name that is possible on every PC, ``most`` bytes long: a disk counts
+    bytes, or characters."""
+    raw = _BAD.sub("-", text).encode("utf-8", "surrogateescape")[:max(0, most)]
+    return raw.decode("utf-8", "ignore").rstrip(" .").lstrip(" ")
+
+
+def _size(text: str) -> int:
+    return len(text.encode("utf-8", "surrogateescape"))
+
+
+# --- texts ---------------------------------------------------------------------------------------
+
+def merge_text(git: Git, was: bytes, mine: bytes, other: bytes, earlier: str = "",
                union: bool = False) -> "bytes | None":
-    """Three versions of a text -> one, or None: both sides changed the same lines, or it is no
-    text. Line ends do not count, and stay what they are where both sides have the same.
+    """Three versions of a text -> one by lines, or None: both sides changed the same lines, or
+    it is no text. Line ends do not count, and stay the Windows way where both have them so.
 
-    ``first``: the side ("ours", "theirs") that wrote earlier. With it, one text that is the
-    other a moment later wins (two benches in one live document), and with ``BOTH`` the lines
-    that both added at one place stay, all of them, the earlier ones first."""
-    raws = was, mine, other
-    if any(b"\0" in r[:8000] for r in raws):
+    ``earlier``: which side wrote first, "ours" or "theirs". With it, of two texts of which one
+    is the other a moment later that one is taken: two benches that have a live document open
+    together both save it. ``union``: where both changed the same lines, both stay."""
+    if any(b"\0" in raw[:8000] for raw in (was, mine, other)):      # (how git tells, too)
         return None
-    x = [r.replace(b"\r\n", b"\n") for r in raws]
-    if x[1] == x[2]:                        # (only their line ends differ)
-        return min(mine, other, key=lambda r: (b"\r\n" in r, r))
-    if x[0] in x[1:]:
-        return other if x[1] == x[0] else mine
-    merged = _merge_file(git, *x)
+    b, o, t = (raw.replace(b"\r\n", b"\n") for raw in (was, mine, other))
+    if o == t:                                  # only their line ends differ
+        return min(mine, other, key=crlf)
+    if b in (o, t):
+        return other if b == o else mine
+    one, two = sorted((o, t))                   # (the same question on both benches)
+    merged = _merge_file(git, b, one, two)
     if merged is None and union:
-        merged = _merge_file(git, *x, "--union")
-    if merged is None and first:
-        t = [r.decode("utf-8", "surrogateescape") for r in x]
-        if text3.typed_further(t[1], t[2], t[0]):
+        one, two = (t, o) if earlier == "theirs" else (o, t)
+        merged = _merge_file(git, b, one, two, "--union")
+    if merged is None and earlier:
+        was_, mine_, other_ = (raw.decode("utf-8", "surrogateescape") for raw in (b, o, t))
+        if text3.typed_further(mine_, other_, was_):
             return mine
-        if text3.typed_further(t[2], t[1], t[0]):
+        if text3.typed_further(other_, mine_, was_):
             return other
-        if BOTH and (both := text3.merge(*t, both=first)) is not None:
-            merged = both.encode("utf-8", "surrogateescape")
-    if merged is not None and all(b"\r\n" in r for r in raws[1:]):
+        both = text3.merge(was_, mine_, other_, both=earlier) if KEEP_BOTH_ADDITIONS and b \
+            else None
+        merged = None if both is None else both.encode("utf-8", "surrogateescape")
+    if merged is not None and crlf(mine) and crlf(other):
         merged = merged.replace(b"\n", b"\r\n")
     return merged
 
 
-def _merge_file(git: Git, was, mine, other, *how) -> "bytes | None":
-    with tempfile.TemporaryDirectory(prefix="ferrodac-") as d:
-        names = []
-        for n, r in zip(("ours", "base", "theirs"), (mine, was, other)):
-            names.append(os.path.join(d, n))
-            with open(names[-1], "wb") as fh:
-                fh.write(r)
+def _merge_file(git: Git, was: bytes, one: bytes, other: bytes, *how: str) -> "bytes | None":
+    with tempfile.TemporaryDirectory(prefix="ferrodac-") as folder:
+        names = [os.path.join(folder, n) for n in ("one", "base", "other")]
+        for name, raw in zip(names, (one, was, other), strict=True):
+            with open(name, "wb") as fh:
+                fh.write(raw)
         got = git.cmd("merge-file", "-p", "-q", *how, *names, check=False)
     return got if git.last.returncode == 0 else None
 
 
-# --- small things ---------------------------------------------------------------------------
-
-def _plain(e) -> bool:
-    return e is not None and e[0] in ("100644", "100755")
-
-
-def path_mode(e) -> str:
-    """The mode of a copy: a script that is only kept is not run."""
-    return "100644" if _plain(e) else e[0]
+def _alike(a: "bytes | None", b: "bytes | None") -> float:
+    """How much of two texts is the same lines, 0 to 1."""
+    if not a or not b:
+        return 0.0
+    x, y = (Counter(raw.replace(b"\r\n", b"\n").split(b"\n")) for raw in (a, b))
+    return sum(n * (len(line) + 1) for line, n in (x & y).items()) / max(len(a), len(b))
 
 
-def _numbers(v: str) -> tuple:
-    return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+# --- entries, and typed files ------------------------------------------------------------------
+
+def _plain(entry: "tuple | None") -> bool:
+    return entry is not None and entry[0] in ("100644", "100755")
 
 
-def _short(stem: str, room: int) -> str:
-    raw = stem.encode("utf-8", "surrogateescape")       # (a disk counts bytes, or characters)
-    return stem if len(raw) <= room else raw[:max(8, room)].decode("utf-8", "ignore").rstrip(" .")
+def _content(git: Git, entry: "tuple | None", limit: int = 0) -> "bytes | None":
+    """None also for what is no plain file, or too large."""
+    return git.blob(entry[1], limit or TYPED_MAX) if entry and _plain(entry) else None
 
 
-def _says_more(rel: str, was: "bytes | None", now: bytes) -> bool:
+def _mode(b: "tuple | None", o: "tuple | None", t: "tuple | None") -> str:
+    """"May be run" is a change of its own, and the content another one."""
+    was, ours, theirs = (e[0] if e else None for e in (b, o, t))
+    if ours is None or theirs is None or ours == theirs:
+        return ours or theirs or was or "100644"
+    return theirs if ours == was else ours if theirs == was else max(ours, theirs)
+
+
+def _says_more(rel: str, was: bytes, now: bytes) -> bool:
     """Whether a person would see a difference (not: a key that holds nothing)."""
-    if was is None or was == now or classify(rel).name != TYPED:
-        return was != now
     a, b = ({k: v for k, v in R.facts(rel, raw).items() if v not in ("{}", "[]", '""', "null")}
             for raw in (was, now))
     return a != b or R.questions(rel, was) != R.questions(rel, now)
@@ -844,112 +718,14 @@ def travels(rel: str) -> bool:
     return rel in (R.PROJECT, R.SOURCES) or R.is_layout(rel)
 
 
-def unit(rel: str) -> str:
-    """The files of one procedure: ``<stem>.py``, ``<stem>.md``, ``templates/<stem>.*``."""
+def _procedure(rel: str) -> str:
+    """What the files of one procedure have in common: ``procedures/<name>.py``,
+    ``procedures/<name>.md``, ``procedures/templates/<name>.*``."""
     parts = rel.split("/")
     if len(parts) == 2 or len(parts) == 3 and parts[1] == "templates":
         return parts[-1].partition(".")[0]
     return rel
 
 
-def _once(fn):
-    seen: dict = {}
-
-    def get(rel, raw):
-        k = rel, raw
-        if k not in seen:
-            if len(seen) > 4000:
-                seen.clear()
-            seen[k] = fn(rel, raw)
-        return seen[k]
-    return get
-
-
-@_once
-def _facts(rel, raw):
-    if rel == R.PROJECT:                # what a record says of it, or two could not be compared
-        rec = R.record_of({rel: raw}, {}, 0)
-        raw = R.documents(rec)[rel] if rec["id"] else raw
-    return hash(tuple(sorted(R.facts(rel, raw).items())))
-
-
-def by_item(rel: str, was: bytes, ours: bytes, theirs: bytes, lines, raw_of, older) -> bytes:
-    """The base ``was`` of a typed file, and in it the same rule (gitbase.common) once more for
-    each chart, detector, processor, bookmark and channel that the two sides differ in. A side
-    can have had a chart that is still in the other one's last commit, and have deleted it
-    since, with no state of the whole file that both went through.
-
-    ``raw_of``: the bytes of a state's content. ``older``: the file at git's merge base."""
-    a, b, new = _items(rel, ours), _items(rel, theirs), None
-    said = {id(s.content): raw_of(s.content) for line in lines for s in line}
-    for at in sorted(a.keys() | b.keys()):
-        if a.get(at, _NONE)[0] == b.get(at, _NONE)[0]:
-            continue
-
-        def of(content, at=at):
-            raw = said[id(content)]
-            return None if raw is None else _items(rel, raw).get(at, _NONE)[0]
-        found = gitbase.common(*lines, of)
-        if found is None:
-            continue
-        raw = older if found is gitbase.OLDER else raw_of(found[0][-1])
-        item = _items(rel, raw).get(at, _NONE) if raw is not None else _NONE
-        if item[0] != _items(rel, was).get(at, _NONE)[0]:
-            new = new or read(was)[0]
-            _put_item(new, at, item[1])
-    return was if new is None else dump(classify(rel), new)
-
-
-_NONE = (None, None)
-
-
-@_once
-def _items(rel, raw) -> dict:
-    """{path of an item of a list: (what a person put into it, the item as it stands there)}"""
-    out: dict = {}
-    for path, text in R.facts(rel, raw).items():
-        i = next((i for i in range(1, len(path) + 1) if R._is_item(path[:i])), None)
-        if i:
-            out.setdefault(path[:i], []).append((path[i:], text))
-    doc = read(raw)[0]
-    return {at: (hash(tuple(sorted(v))), _item(doc, at)[2]) for at, v in out.items()}
-
-
-def _item(doc: dict, at: tuple) -> tuple:
-    """(the list, the place in it, the item) of a path like ("layout", "panels", "0 chart-3")."""
-    nth, _s, name = at[-1].partition(" ")
-    rows: Any = doc
-    for k in at[:-1]:
-        rows = rows.get(k) if isinstance(rows, dict) else None
-    same = [i for i, x in enumerate(rows if isinstance(rows, list) else [])
-            if str(next((x[k] for k in ("id", "key", "name") if k in x), None)
-                   if isinstance(x, dict) else x) == name]
-    i = same[int(nth)] if len(same) > int(nth) else None
-    return rows, i, None if i is None else rows[i]
-
-
-def _put_item(doc: dict, at: tuple, item) -> None:
-    rows, i, _was = _item(doc, at)
-    if not isinstance(rows, list):
-        return
-    if i is not None:
-        rows[i:i + 1] = [] if item is None else [item]
-    elif item is not None:
-        rows.append(item)
-
-
-@_once
-def _all(rel, raw):
-    return hash((tuple(sorted(R.facts(rel, raw).items())),
-                 tuple(sorted(R.questions(rel, raw).items()))))
-
-
-@_once
-def _without_questions(rel, raw):
-    doc = read(raw)[0]
-    if doc is None or "_conflicts" not in doc:
-        return raw
-    return dump(classify(rel), {k: v for k, v in doc.items() if k != "_conflicts"})
-
-
-__all__ = ["Git", "GitMerge", "Plan", "Refused"]
+__all__ = ["COPIES", "KEEP_BOTH_ADDITIONS", "TYPED_MAX", "Git", "GitMerge", "Plan", "Refused",
+           "copy_name", "merge_text", "safe", "travels"]

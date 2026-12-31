@@ -1764,7 +1764,8 @@ published last `test_1_4_6_opens_a_clone_again_that_this_version_backed_up`.)
 
 **Looking beforehand: `ferroDAC --migrate --dry-run [--out FILE]` (built 2026-12-24).**
 Writes down for a person what 1.5.0 will find and do in this data folder: per project what
-kind it is, its backup, what is not committed, a merge that was never finished, the shared
+kind it is, its backup, what is not committed, what the next sync will merge, copy and ask
+as far as this PC has fetched (2026-12-31), a merge that was never finished, the shared
 files that cannot be read and what is still to be decided in the others, and whether git
 can read the whole history (it makes the bundle and throws it away, which takes as long as
 the backup itself); at the end what somebody has to do something about. The Windows build
@@ -1779,6 +1780,10 @@ command that migrates, because the first sync does all of it; `--migrate` alone 
   hooks, filters): `_Looker` switches that off. A test compares every byte, time and mode
   of a data folder before and after, with git settings that start a program at each of
   these occasions.
+- *The merge is the real one* (`core/gitmerge`), with what is not committed yet: a commit of
+  it and the merge are made as git objects in a temporary folder, which git is told to write
+  to (`GIT_OBJECT_DIRECTORY`) while it reads the project's own ones beside them. That folder
+  goes when the preview ends, also when it is stopped.
 - It takes no lock, so it runs beside a running ferroDAC, and a file that is just being
   written is read again. What cannot be looked at is a line in the report, never a crash.
 - `main.py` and `python -m ferrodac` start it before the app is imported, like

@@ -1,5 +1,5 @@
 """Random fleets on one hub project (tests/fleet): it ends, everybody has the same, and no edit
-is lost between benches of this version. Fixed seeds, no processes, about half a minute of one
+is lost between benches of this version. Fixed seeds, no processes, less than a minute of one
 core. Long hunts, and fleets with released versions: test_record_releases.py."""
 
 from __future__ import annotations
@@ -33,6 +33,22 @@ def test_no_edit_is_lost(name, seeds):
     assert total["edits"] > 200 and total["crashes"] and total["moved"], T.line(name, rows)
     # and it is quiet: hardly more records than edits, and a few after the last one
     assert total["sent"] < total["edits"] and total["most_after_end"] <= 4, T.line(name, rows)
+
+
+@pytest.mark.parametrize("line", [True, "exact"])
+def test_no_edit_is_lost_when_records_and_commits_cross(line):
+    """The project is open, and each edit goes out on both ways. The commits name the record
+    that is in them, and with the word "exact" (gitbase.SAY_EXACT) a bench also learns from
+    them the records that it was too late for."""
+    rows = three("git", range(10, 20), line=line)
+    total = T.total(rows)
+    # (a layout that was deleted in the moment before an app dies can come back: below)
+    lost = [op for r in rows for op in r["why"]["lost"]
+            if not (op[0][0] == "lay" and op[1].startswith("DEL"))]
+    assert not lost and not total["differ"] and not total["endless"], T.why(rows)
+    # Without the word one that was away takes a chart for new that everybody has: seed 19.
+    assert total["twice"] <= (0 if line == "exact" else 2), T.why(rows)
+    assert total["edits"] > 400 and total["crashes"] and total["moved"], T.line("git", rows)
 
 
 @pytest.mark.parametrize("name, more", [

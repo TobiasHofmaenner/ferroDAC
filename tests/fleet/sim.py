@@ -81,6 +81,7 @@ class Hub:
     def __init__(self, sim, rec):
         self.sim, self.rec, self.links = sim, rec, []
         self.taken = self.refused = 0
+        self.made = {rec["version"]: sim.now}       # when it took each of them
         self.refuse = False                 # takes nothing any more
         self.keep = lambda rec: None
 
@@ -91,6 +92,7 @@ class Hub:
             return
         self.rec = {**rec, "git_remote": rec.get("git_remote") or cur.get("git_remote", "")}
         self.taken += 1
+        self.made[rec["version"]] = self.sim.now
         self.keep(self.rec)
         for other in self.links:
             if other.up:
@@ -504,7 +506,8 @@ OPTS = dict(
     hub_restart=0, hub_back=0,              # it starts again; and from a backup
     refuse=False,                           # it takes nothing
     git=False, git_period=120.0,            # False, "146" as today, "library": a model
-    trailer=False,                          # commits say which record they follow
+    line=False,                             # commits say which record they have: True, "exact"
+    first=False,                            # a sync waits for the record of an own edit
     fe6=False,                              # an edit is a commit at once
     closed=None,                            # (open for, closed for): only an open one syncs
     stale=False, hot=False,                 # 1.4.x saves old screens; all work on one layout
@@ -557,10 +560,10 @@ class World:
         self.last = self.last_edit = self.sim.now
         if self.o["git"]:
             self.origin = gitmodel.Commit(dict(self.benches[0].get()), (), self.sim.now, "o",
-                                          "1.4.6", rec["version"] if self.o["trailer"] else None)
+                                          "1.4.6", rec["version"] if self.o["line"] else None)
             for b in self.benches:
                 b.put({**b.get(), **self.origin.tree} if b.version == "1.5" else self.origin.tree)
-                b.head, b.touch, b.synced_at = self.origin, None, float("-inf")
+                b.head, b.touch, b.synced_at, b.waited = self.origin, None, float("-inf"), 0
                 self.sim.after(self.sim.rng.uniform(0, self.o["git_period"]), self._period, b)
         self.spans: dict = {}
         if self.o["closed"]:
@@ -620,9 +623,16 @@ class World:
             b.head = self._as_commit(b, tree, (b.head,))
 
     def _as_commit(self, b, tree, parents):
-        new = b.version == "1.5"
-        return gitmodel.Commit(tree, parents, self.sim.now, b.name, "1.5.0" if new else b.version,
-                               b.records.note["version"] if new and self.o["trailer"] else None)
+        if b.version != "1.5":
+            return gitmodel.Commit(tree, parents, self.sim.now, b.name, b.version)
+        note, exact = b.records.note, False
+        n = note["version"] if self.o["line"] else None
+        if n and (len(parents) > 1 or self.o["line"] == "exact"):
+            exact = not R.news(tree, note, True)
+            if len(parents) > 1 and not exact:      # (as ProjectRepo.record_line)
+                n = max(c.record or 0 for c in parents) or None
+        return gitmodel.Commit(tree, parents, self.sim.now, b.name, "1.5.0", n,
+                               exact and self.o["line"] == "exact")
 
     def _touch(self, b):
         if b.touch is None:
@@ -641,6 +651,12 @@ class World:
         if b.version == "1.5" and b.records.busy:
             self.sim.after(5.0, self._touch, b)
             return
+        if b.version == "1.5" and self.o["first"] and b.records.own and b.waited < 10:
+            b.waited += 1                   # the record of an own edit first, git after it
+            b.touch = self.sim.now + 1.0
+            self.sim.after(1.0, self._sync, b)
+            return
+        b.waited = 0
         b.synced_at = self.sim.now
         self._commit(b)
         theirs = self.origin
@@ -648,11 +664,11 @@ class World:
             if theirs.has(b.head):
                 b.head = theirs
             else:
-                base = gitmodel.merge_base(b.head, theirs)
                 if b.version == "1.5" and self.o["git"] == "library":
                     tree = gitmodel.merge_by_library(
-                        base, b.head, theirs, dict(b.records.older)).files
+                        b.head, theirs, b.records.older, self.hub.made).files
                 else:
+                    base = gitmodel.merge_base(b.head, theirs)
                     tree = gitmodel.merge_146(base.tree, b.head.tree, theirs.tree)
                 b.head = self._as_commit(b, tree, (b.head, theirs))
             if b.head.tree != b.get():

@@ -10,7 +10,8 @@ pending by itself, before the first sync of it. This lets somebody look beforeha
   files are read here, by the same rules as there (which folders are projects, which copy
   of a project counts).
 - git only through ``_Looker``: commands that read, and nothing that they would write or
-  start on the side.
+  start on the side. The merge of the next sync is computed, and what that writes goes to a
+  folder of its own (``_merge``).
 - no log, no settings, no store, no lock, no window. Qt only says where Documents is.
 
 It may run beside a running ferroDAC, and what lies in the folder can be anything. What
@@ -25,16 +26,21 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
 from . import __version__
+from .core import gitbase
+from .core import recordmerge as R
 from .core.gitbin import probe_git
+from .core.gitmerge import TEXT_MAX, TYPED_MAX, Git, GitMerge, Plan, Refused
 from .core.projectgit import (
     _MIN_BUNDLE_ESTIMATE,
     BACKUP_DIR,
@@ -106,6 +112,12 @@ def _when(utc) -> str:
 
 def _count(n: int, one: str, many: str = "") -> str:
     return f"{n} {one if n == 1 else many or one + 's'}"
+
+
+def _names(paths) -> str:
+    """The first of them, and how many more there are."""
+    said = ", ".join(_line(p) for p in paths[:NAMES])
+    return said + (f" and {len(paths) - NAMES} more" if len(paths) > NAMES else "")
 
 
 def _para(text: str, first: str = "", indent: str = "") -> list:
@@ -374,6 +386,115 @@ def _look(f: Found, data: str, shared: set, opened: dict, git: str) -> None:
                        "knows git."))
         return
     _backup(f, repo, size, first)
+    if f.backup in ("due", "taken") and repo.is_repo() and not repo.in_conflict():
+        when = "Next Pull" if "Pull" in first else "Next sync"
+        try:
+            _merge(f, repo, when)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            f.say(when, f"cannot be looked at beforehand: {_why(exc)}.")
+
+
+def _merge(f: Found, repo: _Looker, when: str) -> None:
+    """What will be merged, copied and asked, as far as this PC has fetched. It is the merge
+    that the sync computes, with what is not committed yet; but all that git writes for it,
+    and that is objects, goes to a folder that is deleted in the end, however this ends."""
+    def git_id(*what) -> str:
+        return repo._git("rev-parse", "-q", *what, check=False).stdout.strip()
+    theirs = git_id("--verify", f"refs/remotes/origin/{repo.current_branch()}")
+    if not theirs:
+        f.say(when, "nothing can be said yet: this PC has not fetched what the others have.")
+        return
+    with tempfile.TemporaryDirectory(prefix="ferrodac-", ignore_cleanup_errors=True) as folder, \
+            Git(f.path, {**repo._env, "GIT_OBJECT_DIRECTORY": folder,
+                         "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(
+                             f.path, git_id("--git-path", "objects"))}) as git:
+        for key, _is, value in (setting.partition("=") for setting in repo._off):
+            git.config[key] = value
+        records = _records(f.path)
+        try:
+            head = _with_changes(git, folder, git_id("--verify", "HEAD"),
+                                 [path for _xy, path in repo._status()], records)
+            plan = GitMerge(git, records, _ME).plan(head, theirs)
+            for text in _planned(plan, git.tree(theirs)):
+                f.say(when, text)
+                when = ""
+        except Refused as exc:
+            f.todo.append((f"It cannot be synced: {_line(exc)}.".replace("..", "."),
+                           "Send this report to whoever looks after ferroDAC."))
+
+
+_ME = ("ferroDAC", "ferrodac@localhost")
+
+
+def _records(folder: str) -> list:
+    """The hub's record that this PC has taken in last, as the merge wants it."""
+    try:
+        rec = (_json(folder + ".applied")[0] or {})["record"]
+        return [(rec["version"], R.hub_side(rec).at or 0.0, R.documents(rec))]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return []                               # none yet
+
+
+def _with_changes(git: Git, folder: str, head: str, changed: list, records: list) -> str:
+    """The commit that ferroDAC makes of what is not committed yet, before it merges; ``head``
+    if there is nothing. A large file is not read here, and neither does the merge: something
+    else stands for it."""
+    small, large = [], []
+    for rel in changed:
+        try:
+            st = os.lstat(os.path.join(git.path, rel))
+        except (OSError, ValueError):           # deleted
+            st = None
+        if st and st.st_size > (TYPED_MAX if classify(rel).name == TYPED else TEXT_MAX):
+            large.append((rel, st))
+        elif not rel.endswith("/"):             # (that is a repository in the folder)
+            small.append(rel)
+    if not small and not large:
+        return head
+    env = {"GIT_INDEX_FILE": os.path.join(folder, "index")}
+    git.cmd("read-tree", head or "--empty", env=env)
+    git.cmd("update-index", "-z", "--add", "--remove", "--replace", "--stdin", env=env,
+            data="".join(f"{rel}\0" for rel in small))
+    ids = git.store([f"{st.st_size} {st.st_mtime_ns} {st.st_ino}".encode() for _r, st in large])
+    git.cmd("update-index", "-z", "--add", "--replace", "--index-info", env=env, data="".join(
+        f"100644 {sha}\t{rel}\0" for (rel, _st), sha in zip(large, ids, strict=True)))
+    line = gitbase.record_line(records[0][0]) if records else ""
+    return git.commit(git.line("write-tree", env=env), [head] if head else [],
+                      f"Preview\n\nferroDAC-Version: {R.VERSION}\n{line}", _ME)
+
+
+def _planned(plan: Plan, theirs: dict) -> list:
+    """A merge in sentences, for the user."""
+    copies = {copy for _rel, copy, _whose in plan.copies}
+    new = {rel: after for rel, (_before, after) in plan.changed.items() if rel not in copies}
+    if not plan.changed:
+        return ["nothing new from the others, as far as this PC has fetched."]
+    gone = [rel for rel, after in new.items() if after is None]
+    merged = [rel for rel, after in new.items() if after and after != theirs.get(rel)]
+    taken = [rel for rel, after in new.items() if after and after == theirs.get(rel)]
+    out = [f"{_count(len(plan.changed), 'file')} will change here, as far as this PC has "
+           "fetched."]
+    if taken:
+        out.append(f"As the others have {'it' if len(taken) == 1 else 'them'}: {_names(taken)}.")
+    if merged:
+        out.append(f"With the changes of both sides: {_names(merged)}.")
+    if gone:
+        out.append(f"Deleted, as the others did: {_names(gone)}.")
+    if plan.repaired:
+        out.append(f"What an older version had left out is put back: {_names(plan.repaired)}.")
+    for each in (
+            [f"{_line(rel)} is different on both sides and cannot be put together: "
+             + ("theirs stays, and this PC's" if plan.first else "this PC's stays, and theirs")
+             + f" is copied to {_line(copy)}." for rel, copy, _whose in plan.copies],
+            [f"In {_line(rel)} both have changed the same: {_line(what)}. One of the two counts "
+             "until somebody says which is right." for rel, what in plan.asked],
+            [f"{_line(rel)} of one side cannot be read ({_line(why)}); the other one stays."
+             for rel, _raw, why in plan.aside],
+            [f"{_line(note)}." for note in plan.notes]):
+        out += each[:NAMES]
+        if len(each) > NAMES:
+            out.append(f"And the same for {len(each) - NAMES} more.")
+    return out
 
 
 def _history(f: Found, repo: _Looker, size: int, first: str) -> int:
@@ -390,10 +511,8 @@ def _history(f: Found, repo: _Looker, size: int, first: str) -> int:
                        "folder says how)."))
     changed = [p for _xy, p in repo._status()]
     if changed:
-        names = ", ".join(_line(p) for p in changed[:NAMES])
-        more = f" and {len(changed) - NAMES} more" if len(changed) > NAMES else ""
         f.say("Changes", f"{_count(len(changed), 'file')} changed since the last entry in "
-              f"the project's history: {names}{more}."
+              f"the project's history: {_names(changed)}."
               + (f" {'It is' if len(changed) == 1 else 'They are'} entered there before "
                  f"{first}." if first and not stopped else ""))
     size = repo._bundle_estimate()
@@ -515,7 +634,9 @@ def report(data: str, git: "str | None" = None) -> tuple:
                  "the two. Before it does so in a project for the first time, it makes a "
                  f"backup of that project by itself, in the folder {BACKUP_DIR} of the data "
                  "folder, so that there is a way back. You do not have to do anything for "
-                 "that. Measured data is not touched by any of this.")
+                 "that. Of a file that cannot be put together, a picture for example, one "
+                 "version stays in its place and the other one is copied into the folder "
+                 "conflicts of the project. Measured data is not touched by any of this.")
     head = f"Projects ({len(found)})"
     out += ["", "", head, "-" * len(head)]
     for f in found:
@@ -573,6 +694,7 @@ def main(argv=None) -> int:
     """The command line. 0: nothing to do, 1: something needs attention, 2 (from
     argparse): a wrong command line, a report that cannot be written included."""
     from .datafolder import default_data_folder
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))     # (it tidies up, then)
     cli = argparse.ArgumentParser(prog="ferroDAC", allow_abbrev=False)
     cli.add_argument("--migrate", action="store_true", required=True,
                      help="with --dry-run: write down what this version will find and do")

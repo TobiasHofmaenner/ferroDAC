@@ -10,6 +10,7 @@ import json
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+from ferrodac.core import gitbase
 from ferrodac.core import recordmerge as R
 from ferrodac.core import recordstate as S
 
@@ -87,8 +88,15 @@ def left_alone(patch):
     return {"midedit": .3}
 
 
+def gits_base(patch):
+    """Git merges from its own merge base, whatever both sides have had since."""
+    patch(gitbase, "common", lambda lines, key: None)
+    return {"gap": 5, "git": "library", "fe6": True, "line": True, "first": True}
+
+
 FAULTS = {f.__name__: f for f in (
-    ahead, replaced, now_and_then, no_questions, deaf_channels, no_journal, left_alone)}
+    ahead, replaced, now_and_then, no_questions, deaf_channels, no_journal, left_alone,
+    gits_base)}
 
 
 @contextmanager

@@ -31,11 +31,13 @@ from ferrodac.core.sharedstate import (
     Kind,
     Place,
     Rule,
+    Side,
     check,
     classify,
     dump,
     merge_file,
 )
+from ferrodac.core.sharedstate.files import completed
 from ferrodac.core.sharedstate.types import Map, Record, Value
 
 NAMES = Kind(TYPED, Record({"names": Map(Value("Name of"))}), "Channel names",
@@ -424,6 +426,23 @@ def test_a_rule_keeps_the_line_ends_of_a_file():
             for x, end in (("a", b"\r\n"), ("b", b"\n"))}
     a, b = check(tree, [UNIQUE], TABLE).values()
     assert a.count(b"\n") == a.count(b"\r\n") > 5 and b"\r" not in b
+
+
+
+def test_what_an_old_version_could_not_know_is_put_back_into_its_file():
+    """The theme of an export came with 1.4.5: 1.4.4 leaves it out when it saves a layout, and
+    that is no edit."""
+    def layout(dpi, **theme):
+        return file({"layout": {"export_default": {"width": 1600, "height": 0, "dpi": dpi, **theme}}})
+    path, before, after = "layouts/X.json", layout(96, theme="dark"), layout(300)
+    side = Side(1.0, version="1.4.4")
+    assert json.loads(completed(path, before, after, side)) == json.loads(layout(300, theme="dark"))
+    # nothing to put back: the bytes as they are
+    assert completed(path, layout(96), after, side) is after
+    for data in (b"{", None):                               # broken, or deleted
+        assert completed(path, before, data, side) is data
+    assert completed(path, None, after, side) is after      # new
+    assert completed("notes.md", b"one", b"two", side) == b"two"
 
 
 # --- the package as others use it -------------------------------------------------------------------
