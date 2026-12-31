@@ -169,7 +169,8 @@ def _own_lines(base: str, text: str, now: str) -> "tuple[str, str]":
         x for x, n in Counter(theirs).items() if n == 1}
     changed = {a: b for op, i, j, k, m in SequenceMatcher(None, old, mine).get_opcodes()
                if op == "replace" for a, b in zip(old[i:j], mine[k:m], strict=False) if a in once}
-    return tuple("\n".join(changed.get(x, x) for x in lines) for lines in (old, theirs))
+    return ("\n".join(changed.get(x, x) for x in old),
+            "\n".join(changed.get(x, x) for x in theirs))
 
 
 def _set_aside(folder: str, path: str) -> str:

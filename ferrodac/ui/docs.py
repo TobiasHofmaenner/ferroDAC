@@ -514,7 +514,7 @@ class DocView(QWidget):
         try:
             there = read_lines(self._path) if self._path else None
         except (OSError, ValueError):    # held by another program, or no text
-            report(log, "document read", key=self._path)
+            report(log, "document read", key=self._path or "")
             trouble = "⚠ cannot be read (see the log)"
         if there is None and self._loaded:
             trouble = trouble or "deleted"
@@ -726,7 +726,7 @@ class DocView(QWidget):
         """Nobody looks at this view any more (its window is closed, its panel removed).
         It goes as soon as the page has saved what was typed in the last moment."""
         self._stop_collab()
-        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self.hide()
         self.setParent(None)
         self.finish(self.deleteLater)

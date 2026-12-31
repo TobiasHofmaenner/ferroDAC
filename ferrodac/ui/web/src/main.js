@@ -86,6 +86,7 @@ let lastSynced = "";
 let saveTimer = null;
 let saves = 0;            // all saves this page has sent, …
 let unanswered = 0;       // … and those Qt has not answered yet
+let unsaved = false;      // the last one did not get into the file
 // The document the editor holds: Qt's key for it (its absolute path). Every save
 // names it, so text can only land in the file it was typed in — a save that
 // reaches Qt after a doc switch still goes to its own file, never the new one.
@@ -303,7 +304,7 @@ function saveNow() {                            // SOLO only: land pending edits
   // when a session starts must not run in it: the editor is cleared while a joining
   // view awaits the room's state, and that "" would be written over the file.
   if (collabActive) return;
-  if (text() !== lastSynced) save(text());
+  if (unsaved || text() !== lastSynced) save(text());
 }
 
 // Every save goes through here: Qt writes the text into the .md (the file stays truth), and
@@ -314,7 +315,7 @@ function save(t, then) {
   readRoom();
   const key = docKey, joined = joining;
   const base = joined ? roomText : lastSynced;
-  joining = false;
+  joining = unsaved = false;
   lastSynced = t;
   saves++;
   unanswered++;
@@ -323,6 +324,7 @@ function save(t, then) {
     if (key !== docKey) return;                 // the editor holds another document now
     const now = JSON.parse(answer);
     if (now === null) {                         // the header says so; try again in a while
+      unsaved = true;
       clearTimeout(saveTimer);
       saveTimer = setTimeout(() => { if (key === docKey && holdsText()) save(text()); }, 5000);
     } else if (then) then(now);
@@ -350,7 +352,7 @@ function onFile(now) {
     return;
   }
   // Being edited: the next save puts it together, and the answer brings it here.
-  if (now === lastSynced || text() !== lastSynced) return;
+  if (now === lastSynced || unsaved || text() !== lastSynced) return;
   lastSynced = now;
   applyTextToEditor(now, true);
   renderPreview();
@@ -622,6 +624,7 @@ function onIncoming(key, incoming) {
   if (collabActive) leaveCollab(); else saveNow();
   docKey = key;
   lastSynced = incoming;
+  unsaved = false;
   showReload(false);
   resetEditor(incoming);
   renderPreview();
