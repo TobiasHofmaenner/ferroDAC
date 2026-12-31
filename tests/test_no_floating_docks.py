@@ -274,67 +274,79 @@ def _strand(qapp, dock, elsewhere):
                     qapp.processEvents())
 
 
-def test_a_dock_stranded_by_a_lost_drag_is_docked_again(qapp, make_window, caplog):
-    """A drag whose mouse grab is lost leaves its dock floating (the one way left to
-    get a floating dock). Toggling Edit layout docks it again a turn later, as do
-    entering full screen (before the stash) and leaving it; never mid-drag."""
+@pytest.fixture
+def stranding(qapp, make_window):
+    """A window in Edit layout with a dock in the workspace (B), one in a group box (C)
+    and one of its own (Log); ``strand()`` loses the drag of each. Every test has a window
+    of its own: Qt (6.9.3) itself crashes now and then when the drags of one window are
+    lost over and over, which no user does (2026-12-31: 2 of 160 runs; no use of freed
+    memory, no crash with one round per window, nor in plain Qt)."""
+    from types import SimpleNamespace
+
     from qtpy.QtCore import Qt
     from qtpy.QtTest import QTest
     from qtpy.QtWidgets import QApplication
     w = make_window()
-    try:
-        w.resize(1000, 700)
-        w.show()
-        QTest.qWaitForWindowExposed(w)
-        dash = w.dashboard
-        dash.add_panel("numeric", title="A")
-        b = dash.add_panel("numeric", title="B")
-        gid = dash.add_panel("group", title="Turbo")
-        c = dash.add_panel("numeric", group=gid, title="C")
-        grp = dash.panel(gid).area
-        docks = {"B": (w.workspace, w.workspace._docks[dash.panel(b)], dash.panel(b)),
-                 "C": (grp, grp._docks[dash.panel(c)], dash.panel(c)),
-                 "Log": (w, w.log_dock, w.log_dock.widget())}
-        w.log_dock.setVisible(True)
-        w.edit_action.setChecked(True)
-        _settle(qapp)
-        homes = {n: host.dockWidgetArea(d) for n, (host, d, _) in docks.items()}
+    w.resize(1000, 700)
+    w.show()
+    QTest.qWaitForWindowExposed(w)
+    dash = w.dashboard
+    dash.add_panel("numeric", title="A")
+    b = dash.add_panel("numeric", title="B")
+    gid = dash.add_panel("group", title="Turbo")
+    c = dash.add_panel("numeric", group=gid, title="C")
+    grp = dash.panel(gid).area
+    docks = {"B": (w.workspace, w.workspace._docks[dash.panel(b)], dash.panel(b)),
+             "C": (grp, grp._docks[dash.panel(c)], dash.panel(c)),
+             "Log": (w, w.log_dock, w.log_dock.widget())}
+    w.log_dock.setVisible(True)
+    w.edit_action.setChecked(True)
+    _settle(qapp)
+    homes = {n: host.dockWidgetArea(d) for n, (host, d, _) in docks.items()}
 
-        def strand_all():
-            for _, dock, _ in docks.values():
-                finish = _strand(qapp, dock, w.menuBar())
-                if dock is w.log_dock:                   # a drag in progress is never cut
-                    w._redock_strays()                   # short, by any of the triggers
-                    assert dock.isFloating()
-                    assert QApplication.mouseButtons() != Qt.MouseButton.NoButton
-                finish()
-                assert dock.isFloating()                 # stranded
-            assert QApplication.mouseButtons() == Qt.MouseButton.NoButton
+    def strand(names=("B", "C", "Log"), elsewhere=None):
+        for name in names:
+            dock = docks[name][1]
+            finish = _strand(qapp, dock, elsewhere or w.menuBar())
+            if dock is w.log_dock:                   # a drag in progress is never cut
+                w._redock_strays()                   # short, by any of the triggers
+                assert dock.isFloating()
+                assert QApplication.mouseButtons() != Qt.MouseButton.NoButton
+            finish()
+            assert dock.isFloating()                 # stranded
+        assert QApplication.mouseButtons() == Qt.MouseButton.NoButton
 
-        def all_docked():
-            return all(not d.isFloating() and host.dockWidgetArea(d) == homes[n]
-                       and d.widget() is content and d.isVisible()
-                       for n, (host, d, content) in docks.items())
+    def all_docked():
+        return all(not d.isFloating() and host.dockWidgetArea(d) == homes[n]
+                   and d.widget() is content and d.isVisible()
+                   for n, (host, d, content) in docks.items())
+    yield SimpleNamespace(w=w, docks=docks, strand=strand, all_docked=all_docked)
+    w.close()
 
-        caplog.set_level(logging.INFO, logger="ferrodac")
-        strand_all()
-        w.edit_action.setChecked(False)                  # locking (Ctrl+E) docks them
-        assert _process_until(qapp, all_docked)
-        msgs = [r.getMessage() for r in caplog.records if "re-docked" in r.getMessage()]
-        assert len(msgs) == 1 and "3 floating dock(s) after Edit layout" in msgs[0], msgs
 
-        _settle(qapp)
-        w.edit_action.setChecked(True)
-        _settle(qapp)
-        strand_all()
-        w.fullscreen_action.trigger()                    # F11 docks them before the stash
-        assert w.isFullScreen() and all(not d.isFloating() for _, d, _ in docks.values())
-        _settle(qapp)
-        for name in ("B", "C"):                          # stranded inside full screen (the
-            dock = docks[name][1]                        # Log dock is hidden there)
-            _strand(qapp, dock, w.workspace)()
-            assert dock.isFloating()
-        w._fs_escape.trigger()                           # Esc docks them again too
-        assert not w.isFullScreen() and all_docked()
-    finally:
-        w.close()
+def test_a_dock_stranded_by_a_lost_drag_is_docked_again(qapp, stranding, caplog):
+    """A drag whose mouse grab is lost leaves its dock floating (the one way left to
+    get a floating dock). Toggling Edit layout docks it again a turn later, as do
+    entering full screen (before the stash) and leaving it; never mid-drag."""
+    caplog.set_level(logging.INFO, logger="ferrodac")
+    stranding.strand()
+    stranding.w.edit_action.setChecked(False)            # locking (Ctrl+E) docks them
+    assert _process_until(qapp, stranding.all_docked)
+    msgs = [r.getMessage() for r in caplog.records if "re-docked" in r.getMessage()]
+    assert len(msgs) == 1 and "3 floating dock(s) after Edit layout" in msgs[0], msgs
+
+
+def test_a_stranded_dock_is_docked_before_full_screen(stranding):
+    stranding.strand()
+    stranding.w.fullscreen_action.trigger()              # F11 docks them before the stash
+    assert stranding.w.isFullScreen()
+    assert all(not d.isFloating() for _, d, _ in stranding.docks.values())
+
+
+def test_a_dock_stranded_in_full_screen_is_docked_by_leaving_it(qapp, stranding):
+    w = stranding.w
+    w.fullscreen_action.trigger()
+    _settle(qapp)
+    stranding.strand(("B", "C"), w.workspace)            # (the Log dock is hidden there)
+    w._fs_escape.trigger()                               # Esc docks them again too
+    assert not w.isFullScreen() and stranding.all_docked()
