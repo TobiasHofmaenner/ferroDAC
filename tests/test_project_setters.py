@@ -159,7 +159,6 @@ WRITERS = {
     "curate": lambda p: p.curate(add=["z/9"]),
     "set_source_name": lambda p: p.set_source_name("a/1", "Pump"),
     "colours": lambda p: channelcolors.write(p.path, {"a/1": "#010203"}),
-    "colours merged": lambda p: channelcolors.replace_entries(p.path, {"a/1": "#010203"}),
     "put_layout": lambda p: put_layout(p.layout_path("Main"), b"{}"),
     "delete_layout": lambda p: p.delete_layout("Main"),
     "rename_layout": lambda p: p.rename_layout("Main", "Zwei"),

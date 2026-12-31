@@ -298,7 +298,7 @@ def test_what_a_turn_did_not_get_to_is_not_forgotten(qapp, pc, hub):
     held, done = threading.Event(), threading.Event()
 
     def merge():
-        with project_lock(it.folder).hold("a merge", slow=True):
+        with project_lock(it.folder).hold("a merge"):
             held.set()
             done.wait(20.0)
     t = threading.Thread(target=merge)
@@ -733,7 +733,7 @@ def test_the_lab_is_never_merged(qapp, pc, hub):
     p = it.mgr.apply_hub_record(lab)
     assert ProjectRepo(p.path).commit("start")
     it.w.hub._on_project_gui({**lab, "version": 6, "name": "Newer"})
-    it.r.synced(LAB_PROJECT_ID)
+    it.r.synced(LAB_PROJECT_ID, [])
     it.w._republish_if_hub(p)
     assert it.settled() and LAB_PROJECT_ID not in it.r._projects
     assert it.mgr.hub_copy(LAB_PROJECT_ID).name == "Newer"

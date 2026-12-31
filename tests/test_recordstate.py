@@ -653,20 +653,18 @@ def test_layouts_that_something_else_took_away_are_no_deletion(pc, gone, then):
 
 
 @pytest.mark.parametrize("noted", [False, True])
-@pytest.mark.parametrize("how", ["taken away", "by a git sync", "by some pull", "by the user"])
+@pytest.mark.parametrize("how", ["taken away", "by a git sync", "by the user"])
 def test_a_layout_that_goes_while_the_app_runs(pc, how, noted):
     """By whoever deleted it, that goes up. If it was nobody, it does not: with a new link the
     files are compared again, whatever is noted. (``noted``: ferroDAC has noted deletions in
-    this folder before.)"""
+    this folder before. What a sync deletes it notes itself.)"""
     pc.start()
     pc.connect()
-    if noted:
-        pc.store.mark([SECOND] if how == "by the user" else [])
+    if noted or how == "by a git sync":
+        pc.store.mark([] if how == "taken away" else [SECOND])
     pc.write({SECOND: None})
-    if how == "by the user":
-        pc.records.edited()
-    elif how != "taken away":
-        pc.records.synced([SECOND] if how == "by a git sync" else None)
+    if how != "taken away":
+        getattr(pc.records, "edited" if how == "by the user" else "synced")()
     assert pc.records.unsent() == (how != "taken away")
     pc.settle()
     pc.records.link(False)
@@ -762,8 +760,9 @@ def test_a_deletion_by_git_that_the_hub_did_not_answer(pc):
     """The app was closed before that. What we have sent says that it was meant."""
     pc.start()
     pc.connect()
+    pc.store.mark([SECOND])
     pc.write({SECOND: None})
-    pc.records.synced([SECOND])
+    pc.records.synced()
     pc.now += 5
     assert list(pc.records.work().send["layouts"]) == ["Main"]     # (the hub never gets it)
     pc.start()
@@ -795,7 +794,7 @@ def test_it_waits_for_the_lock_and_comes_again(pc):
     has, may = threading.Event(), threading.Event()
 
     def git():
-        with project_lock(pc.folder).hold("a git merge", slow=True):
+        with project_lock(pc.folder).hold("a git merge"):
             has.set()
             may.wait(10)
     t = threading.Thread(target=git)
@@ -852,7 +851,11 @@ def test_looking_for_git_s_journal_and_writing_ours_is_one_hold(pc, monkeypatch)
 
     def look(path):
         got = []                            # what another thread can do at this moment
-        other = threading.Thread(target=lambda: got.append(lock._take(0.01) and not lock._give()))
+
+        def ask():
+            with lock.brief() as has:
+                got.append(has)
+        other = threading.Thread(target=ask)
         other.start()
         other.join()
         looked.append((os.path.basename(path), got, os.path.exists(f"{pc.folder}.taking")))
@@ -862,7 +865,7 @@ def test_looking_for_git_s_journal_and_writing_ours_is_one_hold(pc, monkeypatch)
 
     def spy(src, dst):
         if str(dst).endswith(".taking"):
-            held.append(lock._owner == threading.get_ident())
+            held.append(lock._lock._is_owned())
         replace(src, dst)
     monkeypatch.setattr(os, "replace", spy)
     pc.start()

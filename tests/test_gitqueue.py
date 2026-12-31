@@ -46,7 +46,7 @@ class FakeRunner:
         call.on_error(msg)
 
 
-def _queue():
+def _queue(did=None):
     from ferrodac.ui.gitqueue import GitOpQueue
     runner = FakeRunner()
     commits = []                                # (path, message, author)
@@ -54,7 +54,7 @@ def _queue():
     class FakeRepo:
         def __init__(self, path):
             self.path = path
-            self.last_error = None
+            self.last_error, self.did = None, did
 
         def commit(self, message, author=None):
             commits.append((self.path, message, author))
@@ -102,6 +102,21 @@ def test_commits_serialize_and_coalesce(qapp, tmp_path):
     assert len(runner.calls) == 2
     assert got == {"A": [(SHA, None)], "B": [(SHA, None)], "C": [(SHA, None)]}
     assert not q.busy(p) and not q.busy()
+
+
+@pytest.mark.parametrize("did, heard", [
+    ({"pulled": ["a.txt"]}, True), ({"behind": {"b.txt": {"kind": "held"}}}, True), ({}, False)])
+def test_a_commit_that_finished_a_merge_says_so_first(qapp, tmp_path, did, heard):
+    """The app hears of the files that changed before the commit's own callback runs, and only
+    where there is something to hear."""
+    from ferrodac.core.projectgit import SyncResult
+    did = SyncResult(True, "", **did)
+    runner, _commits, q = _queue(did)
+    order, path = [], os.path.abspath(str(tmp_path))
+    q.on_did = lambda *a: order.append(a)
+    q.commit(path, "A", on_done=lambda sha, err: order.append(sha))
+    runner.complete(runner.calls[0])
+    assert order == [(path, did)] * heard + [SHA]
 
 
 def test_coalesced_message_is_capped():
