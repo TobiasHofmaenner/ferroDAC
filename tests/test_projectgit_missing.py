@@ -164,6 +164,28 @@ def test_a_folder_that_was_wiped(pair):
     assert b.repo.sync().ok and b.committed() == FILES.keys()
 
 
+@pytest.mark.parametrize("rel", ["docs", "layouts/Main.json"])
+def test_something_else_is_where_the_files_were(pair, rel):
+    """A file instead of a folder, a folder instead of a file: the others keep what they have,
+    the rest is synced, and when it is gone the files are there again."""
+    a, b = pair
+    if rel == "docs":
+        shutil.rmtree(a.path / rel)
+        a.write({rel: b"a file\n"})
+    else:
+        a.write({rel: None})
+        a.write({f"{rel}/x.txt": b"in a folder\n"})
+    a.write({"README.md": b"mine\n"})
+    lost = {r for r in FILES if r.startswith(rel)}
+    for _ in range(2):
+        out = a.repo.sync()
+        assert out.ok and out.behind.keys() == lost and set(a.behind().values()) == {"folder"}
+    assert b.repo.sync().ok and b.committed() == FILES.keys() and b.read("README.md") == b"mine\n"
+    (os.remove if rel == "docs" else shutil.rmtree)(a.path / rel)
+    out = a.repo.sync()
+    assert out.ok and not out.behind and set(out.pulled) == lost and not a.repo.is_dirty()
+
+
 def test_a_folder_that_a_person_renames(pair):
     """Six documents of one folder are gone at once, and all of them are in another."""
     a, b = pair

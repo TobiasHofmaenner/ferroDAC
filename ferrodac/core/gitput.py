@@ -215,7 +215,8 @@ class GitPut:
             return {}
         tree, there = self.git.tree(commit), Names(self.folder)
         return {rel: (n["has"] and tuple(n["has"]), tree.get(rel)) for rel, n in notes.items()
-                if not (n["kind"] == "missing" and there.has(rel))}     # (put back by hand)
+                if not (n["kind"] == "missing" and there.has(rel)               # (put back by hand)
+                        and not _is_folder(self._path(rel)))}
 
     def late(self) -> "Report | None":
         """The files that could not go in so far, if one of them can now. None: nothing to do."""
