@@ -503,8 +503,8 @@ class BaseDevice(Device):
         self._thread.start()
 
     def stop(self) -> None:
-        """End streaming and the reconnect supervisor (until the next start()); the
-        poll thread is joined for at most 2 s."""
+        """End streaming and the reconnect supervisor (until the next connect() or
+        start()); the poll thread is joined for at most 2 s."""
         self._stop_requested = True         # first: a late poll cycle never reconnects
         self._want_port(False)
         self._streaming = False
@@ -641,8 +641,8 @@ class BaseDevice(Device):
         while the port is present, and resume on success. Meanwhile no new discovery probe
         starts on the port, for LINK_LOST_FIRST_S or until the port is gone: what is plugged
         in under its name then may be another instrument. Runs on the poll thread. Never
-        after stop() (until the next start()): a poll thread that outlives stop()'s bounded
-        join must not reopen a link that disconnect() has closed."""
+        after stop() (until the next connect() or start()): a poll thread that outlives
+        stop()'s bounded join must not reopen a link that disconnect() has closed."""
         if not self.reconnectable or self._stop_requested:
             return
         if self._status == Status.ERROR:                 # -- reconnect phase --
