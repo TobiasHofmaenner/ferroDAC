@@ -5097,6 +5097,12 @@ class DocPanel(Panel):
         if self._view is not None:
             self._view.open(path)
 
+    def cleanup(self) -> None:
+        """The panel goes; its view follows when it has saved the last of the typing."""
+        if self._view is not None:
+            self._view.let_go()
+            self._view = None
+
     def set_doc_macros(self, on_list_recordings, on_export_recording,
                        on_list_recording_exports=None, on_list_processors=None,
                        on_processor_source=None, on_device_table=None,

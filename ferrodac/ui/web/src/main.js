@@ -9,7 +9,7 @@
 //     awareness. Three view modes — Read / Edit / Split. Bundled offline (no CDN).
 
 import { EditorView, basicSetup } from "codemirror";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorState, Transaction } from "@codemirror/state";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { languages } from "@codemirror/language-data";
 import { startCompletion } from "@codemirror/autocomplete";
@@ -79,8 +79,13 @@ let awaitingProcInsert = false;         // a picked processor's source is being 
 let awaitingDevTable = false;           // the /dev instruments table is being built
 let awaitingMeta = false;               // the /meta front-matter block is being built
 let mode = "read";        // read | edit | split
-let lastSynced = "";      // the text the file currently holds (per our knowledge)
+// The text the editor last loaded or saved: what the next save is made from. The file may
+// hold more than that by then (a colleague's lines that git brought, another program's), and
+// Qt puts the three together (save, below).
+let lastSynced = "";
 let saveTimer = null;
+let saves = 0;            // all saves this page has sent, …
+let unanswered = 0;       // … and those Qt has not answered yet
 // The document the editor holds: Qt's key for it (its absolute path). Every save
 // names it, so text can only land in the file it was typed in — a save that
 // reaches Qt after a doc switch still goes to its own file, never the new one.
@@ -93,7 +98,8 @@ let collabReady = false;  // have we got our initial state? (gates materialise)
 let ydoc = null;
 let awareness = null;
 let actorName = "";
-let pendingDiskText = null;  // external .md edit awaiting an explicit "reload from disk"
+let joining = false;      // joined a room that has a text, and not saved it here yet
+let roomText = null;      // that text, before anybody changed it here
 let matTimer = null;      // debounce: materialise the text → local .md + server snapshot
 // Periodic checkpoint: while collaborating, every 5 s check whether the doc changed
 // and 30 s passed since the last checkpoint or 200 updates accumulated; if so send
@@ -297,12 +303,58 @@ function saveNow() {                            // SOLO only: land pending edits
   // when a session starts must not run in it: the editor is cleared while a joining
   // view awaits the room's state, and that "" would be written over the file.
   if (collabActive) return;
-  const t = text();
-  if (t !== lastSynced && bridge) {
-    lastSynced = t;
-    bridge.save(docKey, t);       // → Qt writes the .md (file stays truth)
-    status("saved");
+  if (text() !== lastSynced) save(text());
+}
+
+// Every save goes through here: Qt writes the text into the .md (the file stays truth), and
+// with it what the file has got since the text this one was made from. It answers with what
+// the file holds then, or null if it could not be written; `then` gets that (else: onFile).
+function save(t, then) {
+  if (!bridge) return;
+  readRoom();
+  const key = docKey, joined = joining;
+  const base = joined ? roomText : lastSynced;
+  joining = false;
+  lastSynced = t;
+  saves++;
+  unanswered++;
+  bridge.save(key, base, t, joined, (answer) => {
+    unanswered--;
+    if (key !== docKey) return;                 // the editor holds another document now
+    const now = JSON.parse(answer);
+    if (now === null) {                         // the header says so; try again in a while
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => { if (key === docKey && holdsText()) save(text()); }, 5000);
+    } else if (then) then(now);
+    else {
+      if (!collabActive && text() === t) status("saved");
+      onFile(now);
+    }
+  });
+}
+
+function holdsText() {     // (a view that waits for the room's state has no document)
+  return !collabActive || collabReady;
+}
+
+// What the file holds, as Qt has just read or written it.
+function onFile(now) {
+  if (unanswered) return;                       // our last save was not in it yet: Qt answers that
+  if (!holdsText()) { lastSynced = now; return; }
+  if (collabActive) {                           // the live session is truth, not the file
+    // What the file has more stays there, and is not put into the session unasked: every
+    // member gets the same lines by git, and they would be in it once per member.
+    const more = now !== lastSynced && now !== text();
+    showReload(more);
+    if (more) status("⚠ changed on disk");
+    return;
   }
+  // Being edited: the next save puts it together, and the answer brings it here.
+  if (now === lastSynced || text() !== lastSynced) return;
+  lastSynced = now;
+  applyTextToEditor(now, true);
+  renderPreview();
+  status("");
 }
 
 function status(s) {
@@ -550,11 +602,6 @@ function makeEditor(initial) {
                             parent: $("editor") });
 }
 
-function setEditorText(t) {
-  if (!editor) { makeEditor(t); return; }
-  editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: t } });
-}
-
 // A fresh editor state (a new undo history) for a text that is NOT an edit of what
 // the editor held: an undo could otherwise bring that text back, and the autosave
 // would write it into this file. No update listener runs: the caller re-renders.
@@ -566,42 +613,18 @@ function resetEditor(t) {
 // A document arrived from Qt: the initial load, ANOTHER document (a doc or project
 // switch: a new key), or an EXTERNAL edit of this one (file-watch: the same key).
 function onIncoming(key, incoming) {
-  if (key !== docKey) {
-    // What belongs to the old doc lands in ITS file first: a live session's final
-    // text (Qt stops the session before it switches) or edits still waiting on the
-    // autosave debounce. Both saves name the old key. Then the new doc replaces the
-    // editor outright, so neither "local edits win" below nor an undo can carry the
-    // old text into the new doc.
-    if (collabActive) leaveCollab(); else saveNow();
-    docKey = key;
-    lastSynced = incoming;
-    pendingDiskText = null;
-    showReload(false);
-    resetEditor(incoming);
-    renderPreview();
-    return;
-  }
-  if (collabActive) {                           // the live session is truth, not the file
-    // Don't auto-merge — an external save is a snapshot that could clobber others'
-    // live edits. Offer an explicit "↻ Reload from disk" instead.
-    if (incoming !== text()) {
-      pendingDiskText = incoming;
-      showReload(true);
-      status("⚠ changed on disk");
-    } else {
-      pendingDiskText = null;
-      showReload(false);
-    }
-    return;
-  }
-  if (incoming === lastSynced) return;          // our own save echoed back — ignore
-  if (!editor || text() === lastSynced) {       // no unsaved local edits → take it
-    lastSynced = incoming;
-    setEditorText(incoming);
-    renderPreview();
-  } else {
-    status("⚠ changed on disk");                // local edits in flight win (last writer)
-  }
+  if (key === docKey) { onFile(incoming); return; }
+  // What belongs to the old doc lands in ITS file first: a live session's final
+  // text (Qt stops the session before it switches) or edits still waiting on the
+  // autosave debounce. Both saves name the old key. Then the new doc replaces the
+  // editor outright, so neither a save nor an undo can carry the old text into
+  // the new doc.
+  if (collabActive) leaveCollab(); else saveNow();
+  docKey = key;
+  lastSynced = incoming;
+  showReload(false);
+  resetEditor(incoming);
+  renderPreview();
 }
 
 // -- collaboration --------------------------------------------------------
@@ -623,10 +646,16 @@ function scheduleMaterialise() {
   matTimer = setTimeout(() => {
     if (!collabActive || !collabReady || !bridge) return;
     const t = text();
-    lastSynced = t;
-    bridge.save(docKey, t);           // local .md — file-as-truth on this client
+    save(t);                          // local .md — file-as-truth on this client
     bridge.collabSendSnapshot(t);     // server .md — the hub honours only the leader's
   }, 800);
+}
+
+// Joined a room that has a text already: what the room had is no edit made here. Our file
+// may hold what the room does not know, as others worked on it without a session, so the
+// first save is made from the room's text as it was before the first change made here.
+function readRoom() {
+  if (joining && collabReady && roomText === null) roomText = ydoc.getText("md").toString();
 }
 
 function enterCollab(shouldSeed, seedText, actor) {
@@ -654,6 +683,7 @@ function enterCollab(shouldSeed, seedText, actor) {
     // .md snapshot is re-sent (the hub honours only the leader's).
     if (shouldSeed && !collabReady && ydoc) {
       const ytext = ydoc.getText("md");
+      joining = false;
       if (ytext.length === 0)
         ydoc.transact(() => ytext.insert(0, lastSynced || seedText || ""), "reseed");
       collabReady = true;
@@ -686,6 +716,7 @@ function enterCollab(shouldSeed, seedText, actor) {
     // which fires AFTER y-codemirror reflects this change into the editor — so it
     // reads FRESH text. Rendering here would read the editor before that sync.
   });
+  ydoc.on("beforeTransaction", (tr) => { if (tr.local) readRoom(); });
   awareness = new Awareness(ydoc);
   awareness.setLocalStateField("user", { name: actorName, color: colorFor(actorName) });
   awareness.on("update", ({ added, updated, removed }) => {
@@ -698,6 +729,8 @@ function enterCollab(shouldSeed, seedText, actor) {
   if (!editor) makeEditor("");
   collabActive = true;
   collabReady = shouldSeed;                      // seeder has state now; others await it
+  joining = !shouldSeed;
+  roomText = null;
   updatesSinceCompact = 0;
   lastCompactAt = Date.now();
   compactTimer = setInterval(() => maybeCompact(false), 5000);
@@ -718,7 +751,8 @@ function leaveCollab() {
   // cleared on entry): saving its text would wipe the file. It goes back to the
   // text it had (the file's, as last synced) and saves nothing.
   const hadState = collabReady;
-  const finalText = hadState ? text() : lastSynced;
+  if (hadState) save(text());            // land the final text in its own .md
+  joining = false;
   editor.dispatch({ effects: collabCompartment.reconfigure([]) });
   if (awareness) awareness.destroy();
   if (ydoc) ydoc.destroy();
@@ -730,11 +764,8 @@ function leaveCollab() {
   clearInterval(compactTimer);
   compactTimer = null;
   updatesSinceCompact = 0;
-  lastSynced = finalText;
-  if (!hadState) { resetEditor(finalText); renderPreview(); }   // nothing to save
-  else if (bridge) bridge.save(docKey, finalText);  // land the final text in its own .md
+  if (!hadState) { resetEditor(lastSynced); renderPreview(); }   // nothing to save
   renderPresence([]);
-  pendingDiskText = null;
   showReload(false);
   status("");
 }
@@ -744,30 +775,81 @@ function showReload(on) {
   if (b) b.hidden = !on;
 }
 
-// Explicit "↻ Reload from disk": apply the on-disk text to the LIVE doc (one Yjs
-// transaction, broadcast to peers). Last-writer-wins by the user's choice.
+// Explicit "↻ Reload from disk": what the file has more goes into the LIVE doc (one Yjs
+// transaction, broadcast to peers). The save says what that is, as of this very moment:
+// if somebody typed on until its answer came, it is asked again.
 function reloadFromDisk() {
-  if (pendingDiskText == null || !ydoc) return;
-  applyTextToYText(ydoc.getText("md"), pendingDiskText);
-  pendingDiskText = null;
-  showReload(false);
-  status("collaborating");
+  if (!collabActive || !collabReady) return;
+  const t = text();
+  save(t, (now) => {
+    if (!collabActive) return;
+    if (text() !== t) { reloadFromDisk(); return; }
+    applyTextToYText(ydoc.getText("md"), now);
+    showReload(false);
+    status("collaborating");
+  });
 }
 
-// Replace ytext's content with newText via a minimal prefix/suffix diff — keeps the
-// untouched regions (and cursors there) instead of churning the whole doc.
+// What makes `b` of `a`: [{from, to, insert}], the positions in `a`. Many small changes, not
+// one large one, so that the cursors, the undo history and what others type at the moment
+// stay where they are when lines come in above AND below. By lines: those that are in both
+// texts only once hold the rest in place.
+function changesBetween(a, b) {
+  const lines = (s) => s.match(/[^\n]*\n|[^\n]+$/g) || [];
+  const A = lines(a), B = lines(b), at = [0], out = [];
+  for (const line of A) at.push(at[at.length - 1] + line.length);
+  const between = (a0, a1, b0, b1) => {
+    while (a0 < a1 && b0 < b1 && A[a0] === B[b0]) { a0++; b0++; }
+    while (a0 < a1 && b0 < b1 && A[a1 - 1] === B[b1 - 1]) { a1--; b1--; }
+    if (a0 === a1 && b0 === b1) return;
+    const pins = commonOnce(A, a0, a1, B, b0, b1);
+    for (const [i, j] of pins) { between(a0, i, b0, j); a0 = i + 1; b0 = j + 1; }
+    if (pins.length) { between(a0, a1, b0, b1); return; }
+    const old = a.slice(at[a0], at[a1]), now = B.slice(b0, b1).join("");
+    let s = 0, e = 0;                           // within the lines: only what differs
+    const most = Math.min(old.length, now.length);
+    while (s < most && old[s] === now[s]) s++;
+    if (s && /[\ud800-\udbff]/.test(old[s - 1])) s--;           // (never half an emoji)
+    while (e < most - s && old[old.length - 1 - e] === now[now.length - 1 - e]) e++;
+    if (e && /[\udc00-\udfff]/.test(old[old.length - e])) e--;
+    out.push({ from: at[a0] + s, to: at[a1] - e, insert: now.slice(s, now.length - e) });
+  };
+  between(0, A.length, 0, B.length);
+  return out;
+}
+
+// [[place in A, place in B]] of lines that are in both parts exactly once, as many as stand
+// in the same order in both.
+function commonOnce(A, a0, a1, B, b0, b1) {
+  const seen = new Map();                       // line → [times in A, where, times in B, where]
+  for (let i = a0; i < a1; i++) {
+    const w = seen.get(A[i]);
+    if (w) w[0]++; else seen.set(A[i], [1, i, 0, 0]);
+  }
+  for (let j = b0; j < b1; j++) {
+    const w = seen.get(B[j]);
+    if (w) { w[2]++; w[3] = j; }
+  }
+  const ends = [];                              // ends[n]: the best chain of n + 1 so far
+  for (const [inA, i, inB, j] of seen.values()) {
+    if (inA !== 1 || inB !== 1) continue;
+    let lo = 0, hi = ends.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (ends[m].j < j) lo = m + 1; else hi = m; }
+    ends[lo] = { i, j, before: ends[lo - 1] };
+  }
+  const chain = [];
+  for (let x = ends[ends.length - 1]; x; x = x.before) chain.push([x.i, x.j]);
+  return chain.reverse();
+}
+
 function applyTextToYText(ytext, newText) {
-  const old = ytext.toString();
-  if (old === newText) return;
-  const m = Math.min(old.length, newText.length);
-  let s = 0;
-  while (s < m && old[s] === newText[s]) s++;
-  let e = 0;
-  while (e < m - s && old[old.length - 1 - e] === newText[newText.length - 1 - e]) e++;
+  const changes = changesBetween(ytext.toString(), newText);
+  if (!changes.length) return;
   ytext.doc.transact(() => {
-    if (old.length - s - e > 0) ytext.delete(s, old.length - s - e);
-    const ins = newText.slice(s, newText.length - e);
-    if (ins) ytext.insert(s, ins);
+    for (const c of changes.reverse()) {        // from the end: the places before it stay true
+      if (c.to > c.from) ytext.delete(c.from, c.to - c.from);
+      if (c.insert) ytext.insert(c.from, c.insert);
+    }
   }, "reload");
 }
 
@@ -777,17 +859,14 @@ function applyTextToYText(ytext, newText) {
 // result back here. Collaborating, it lands as one minimal-diff Yjs transaction (so
 // it rides the CRDT to every peer); solo, as one editor change saved at once (so the
 // editor's next autosave cannot overwrite it). Both return the text that results.
-function applyTextToEditor(newText) {
-  if (!editor) { setEditorText(newText); return; }
-  const old = editor.state.doc.toString();
-  if (old === newText) return;
-  const m = Math.min(old.length, newText.length);
-  let s = 0;
-  while (s < m && old[s] === newText[s]) s++;
-  let e = 0;
-  while (e < m - s && old[old.length - 1 - e] === newText[newText.length - 1 - e]) e++;
-  editor.dispatch({ changes: { from: s, to: old.length - e,
-                               insert: newText.slice(s, newText.length - e) } });
+// `byOthers`: it came from the file. Then an undo passes over it: Ctrl+Z takes back what was
+// typed here, not a colleague's lines, which the next save would take out of the file.
+function applyTextToEditor(newText, byOthers = false) {
+  if (!editor) { makeEditor(newText); return; }
+  const changes = changesBetween(editor.state.doc.toString(), newText);
+  if (!changes.length) return;
+  editor.dispatch({ changes,
+                    annotations: Transaction.addToHistory.of(!byOthers) });
 }
 
 // A collaborating view that has not received the room's state yet holds an EMPTY
@@ -824,7 +903,14 @@ function applyText(newText, key) {
   return currentText(key);
 }
 
-window.__ferrodac = { currentText, applyText };
+// The window closes, or the app: what waits for a pause in the typing is saved now. Returns
+// how many saves this page has sent, so that Qt can wait until it has had them all.
+function finish() {
+  if (collabActive) leaveCollab(); else saveNow();
+  return saves;
+}
+
+window.__ferrodac = { currentText, applyText, finish };
 
 function setMode(m) {
   mode = m;
@@ -994,6 +1080,12 @@ window.__doc = {
   html: () => $("doc").innerHTML,
   text,
   postProcess,                                  // the image/link fix-up, on any HTML
+  changesBetween,
+  cursor: (at) => {                             // put it somewhere, or ask where it is
+    if (at !== undefined) editor.dispatch({ selection: { anchor: at } });
+    return editor.state.selection.main.head;
+  },
+  type: (s) => editor.dispatch(editor.state.replaceSelection(s)),
   // send the periodic compaction NOW (skips the 30 s / 200-update thresholds)
   compactNow: () => maybeCompact(true),
   // /rec macro test hooks

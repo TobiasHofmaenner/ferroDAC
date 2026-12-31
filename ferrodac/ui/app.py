@@ -14,6 +14,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import time
 from typing import Any
 
@@ -3968,6 +3969,9 @@ class MainWindow(QMainWindow):
             old = os.path.basename(pay["path"])
             name, ok = QInputDialog.getText(self, "Rename doc", "New name:", text=old)
             if ok and p.rename_doc(old, name):
+                for view in self._doc_views():        # (it follows, where it is open)
+                    view.moved(pay["path"], os.path.join(p.docs_dir, name.strip()))
+                self._refresh_doc_collab()
                 self._refresh_explorer()
         elif verb == "delete_doc":
             name = os.path.basename(pay["path"])
@@ -8224,6 +8228,11 @@ class MainWindow(QMainWindow):
                     fn()
             return step
 
+        def open_documents() -> None:
+            docs = sys.modules.get(f"{__package__}.docs")   # (none was ever shown: not there)
+            if docs is not None:
+                docs.save_open_documents()
+
         def session_autosave() -> None:
             self._arrangement_timer.stop()  # (this bench's arrangement: saved here)
             self._do_autosave()
@@ -8250,6 +8259,7 @@ class MainWindow(QMainWindow):
         return [
             # (set by main() only) a start from here on waits longer, and says why
             ("data folder lock", optional("folder_lock", "say_closing")),
+            ("open documents", open_documents),
             # cancel runs (bounded join) before the render FIFO, the tags save and
             # git stop
             ("procedures", optional("procedures", "shutdown")),

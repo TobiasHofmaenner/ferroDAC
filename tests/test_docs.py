@@ -80,7 +80,7 @@ def test_docview_edit_mode_mounts_and_saves(qapp):
                 break
         assert got["v"] == "yes", "CodeMirror did not mount in Edit mode"
         # the editor autosaves via bridge.save (naming its doc) → the file is written
-        dv.bridge.save(dv.path, "# edited in app\n\n$$x^2$$\n")
+        dv.bridge.save(dv.path, "# original\n", "# edited in app\n\n$$x^2$$\n")
         for _ in range(10):
             qapp.processEvents()
             time.sleep(0.02)
@@ -594,8 +594,8 @@ def test_collab_reload_from_disk(qapp):
         _wait_html(qapp, dv.view, "live")
         dv.bridge.collabSeed.emit(True, "", "alice")     # enter collab, seed local "# live"
         _pump(qapp, lambda: True, 0.5)
-        # an EXTERNAL editor saved the file → Qt pushes the new text in
-        dv.bridge.set_doc(dv.path, "# external edit\n")
+        with open(p, "w", encoding="utf-8") as fh:       # an EXTERNAL editor saved the file
+            fh.write("# external edit\n")
         assert _pump(qapp, lambda: _js(
             qapp, dv.view, "!document.getElementById('reload').hidden") is True), \
             "reload affordance did not appear on an external change"
@@ -1547,12 +1547,18 @@ def test_doc_link_not_followed_while_collaborating(qapp, tmp_path, monkeypatch):
         dv.deleteLater()
 
 
+def _disk_full(*_a, **_k):
+    raise OSError(28, "No space left on device")
+
+
 @pytest.mark.ui
-def test_failed_save_is_reported_and_shown(qapp, tmp_path, caplog):
+def test_failed_save_is_reported_and_shown(qapp, tmp_path, caplog, monkeypatch):
     """A save that cannot be written is reported (WARNING with the traceback, R1)
     and shown in the header until a save lands again; a failing post-save hook is
     reported while the save itself stands (exception policy, quality-F11)."""
     import logging
+
+    from ferrodac.ui import docwrite
     from ferrodac.ui.docs import DocServices, DocView
 
     def hook():
@@ -1563,17 +1569,17 @@ def test_failed_save_is_reported_and_shown(qapp, tmp_path, caplog):
     dv = DocView(DocServices(saved=hook))
     try:
         dv.open(str(p))
-        (tmp_path / "README.md.tmp").mkdir()       # the temp file cannot be created
-        with caplog.at_level(logging.WARNING, logger="ferrodac.ui.docs"):
-            dv._write("# lost\n")
+        with caplog.at_level(logging.WARNING, logger="ferrodac.ui.docs"), \
+                monkeypatch.context() as full:
+            full.setattr(docwrite, "write_text_atomic", _disk_full)
+            assert dv.bridge.save(str(p), "# original\n", "# lost\n") == "null"
         assert p.read_text(encoding="utf-8") == "# original\n"
         assert "NOT saved" in dv._title.text()
         recs = [r for r in caplog.records if "document save" in r.getMessage()]
         assert recs and recs[0].exc_info is not None and str(p) in recs[0].getMessage()
-        (tmp_path / "README.md.tmp").rmdir()
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="ferrodac.ui.docs"):
-            dv._write("# saved\n")
+            assert dv.bridge.save(str(p), "# lost\n", "# saved\n") == '"# saved\\n"'
         assert p.read_text(encoding="utf-8") == "# saved\n"   # the hook failing
         assert dv._title.text() == "README.md"                # does not undo it
         assert any("post-save hook" in r.getMessage() for r in caplog.records)
@@ -1703,11 +1709,11 @@ def test_a_save_lands_only_in_a_doc_the_view_showed(qapp, tmp_path, caplog):
     try:
         dv.open(str(a))
         dv.open(str(b))
-        dv.bridge.save(str(b), "B2\n")
-        dv.bridge.save(str(a), "A2\n")                 # late, for the previous doc
+        dv.bridge.save(str(b), "B\n", "B2\n")
+        dv.bridge.save(str(a), "A\n", "A2\n")          # late, for the previous doc
         with caplog.at_level(logging.WARNING, logger="ferrodac.ui.docs"):
-            dv.bridge.save(str(c), "never\n")          # never shown here
-            dv.bridge.save("", "never\n")
+            dv.bridge.save(str(c), "C\n", "never\n")   # never shown here
+            dv.bridge.save("", "", "never\n")
         assert b.read_text(encoding="utf-8") == "B2\n"
         assert a.read_text(encoding="utf-8") == "A2\n"
         assert c.read_text(encoding="utf-8") == "C\n"
@@ -1855,11 +1861,13 @@ def test_joining_a_room_right_after_typing_never_empties_the_file(qapp, tmp_path
 
 
 @pytest.mark.ui
-def test_a_failed_late_save_of_the_previous_doc_is_named_as_that_doc(qapp, tmp_path):
+def test_a_failed_late_save_of_the_previous_doc_is_named_as_that_doc(qapp, tmp_path,
+                                                                     monkeypatch):
     """The final save of a.md reaching Qt after b.md was opened, and failing, set
     the header to "⚠ a.md — NOT saved" while b.md was shown, and marked b.md as
     the unsaved one. It now names a.md as the previous doc after b.md's name,
     until the next doc is opened; b.md's own saves are unaffected."""
+    from ferrodac.ui import docwrite
     from ferrodac.ui.docs import DocView
     a = tmp_path / "a.md"
     b = tmp_path / "b.md"
@@ -1870,16 +1878,16 @@ def test_a_failed_late_save_of_the_previous_doc_is_named_as_that_doc(qapp, tmp_p
     try:
         dv.open(str(a))
         dv.open(str(b))
-        (tmp_path / "a.md.tmp").mkdir()                 # a.md cannot be written
-        dv.bridge.save(str(a), "late\n")
+        with monkeypatch.context() as full:             # a.md cannot be written
+            full.setattr(docwrite, "write_text_atomic", _disk_full)
+            dv.bridge.save(str(a), "x\n", "late\n")
         title = dv._title.text()
         assert title.startswith("b.md") and "a.md (previous doc) — NOT saved" in title
         assert not dv._save_failed
-        dv.bridge.save(str(b), "B\n")                   # b.md's own save: fine
+        dv.bridge.save(str(b), "x\n", "B\n")            # b.md's own save: fine
         assert b.read_text(encoding="utf-8") == "B\n"
         assert "a.md (previous doc)" in dv._title.text()
         dv.open(str(c))
         assert dv._title.text() == "c.md"
     finally:
-        (tmp_path / "a.md.tmp").rmdir()
         dv.deleteLater()
