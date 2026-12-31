@@ -34,7 +34,7 @@ from typing import Any
 
 from . import recordmerge as R
 from .sharedstate import classify, dump
-from .sharedstate.text import read
+from .sharedstate.text import loose, read
 
 #: Whether a commit that holds what record N says and nothing else says that, too:
 #: ``ferroDAC-Record: N exact``. A bench that was away gets only the newest record; from such
@@ -150,8 +150,8 @@ def _runs(line: Sequence[State]) -> list:
 
 
 def common(lines: Lines, key: Callable[[Any], Hashable]) -> "tuple[list, list] | None":
-    """The base: (the contents on our line, the contents on theirs) that say the same there,
-    oldest first. None: git's merge base is it, if there is one.
+    """The base: (the states on our line, those on theirs) that say the same there, oldest
+    first. None: git's merge base is it, if there is one.
 
     It is the end of the longest line of states that both have gone through in the same order.
     Not simply the newest state that is on both: if somebody has taken his own change back, his
@@ -172,21 +172,21 @@ def common(lines: Lines, key: Callable[[Any], Hashable]) -> "tuple[list, list] |
     best = min(ends)[:3]                # of two equally long ones the older state: the other
     same = [(i, j) for *how, i, j in ends if tuple(how) == best]        # one was made after it
     if len(same) > 1:                   # in the same second: any, but the same on both benches
-        same.sort(key=lambda at: min(map(repr, (*a[at[0]][1], *b[at[1]][1]))))
+        same.sort(key=lambda at: min(repr(s.content) for s in (*a[at[0]][1], *b[at[1]][1])))
     i, j = same[0]
     return a[i][1], b[j][1]
 
 
 def _said(line: list, key: Callable[[Any], Hashable]) -> list:
-    """[[key, contents, since when, has git's base]]: neighbours that say the same are one."""
+    """[[key, states, since when, has git's base]]: neighbours that say the same are one."""
     out: list = []
     for s in line:
         k = None if s.content is None else key(s.content)
         if out and out[-1][0] == k:
-            out[-1][1].append(s.content)
+            out[-1][1].append(s)
             out[-1][3] |= s.has_base
         else:
-            out.append([k, [s.content], s.at, s.has_base])
+            out.append([k, [s], s.at, s.has_base])
     return out
 
 
@@ -198,6 +198,7 @@ class Said:
     facts: Any                  # what a person has put into it
     items: dict                 # {path: the same of one item of a list}, a chart or a bookmark
     everything: Any             # with the open questions; of project.json also what no record has
+    values: Any                 # and with what the app sets by itself
 
 
 class Typed:
@@ -212,27 +213,33 @@ class Typed:
         found = common(lines, lambda content: self.said(rel, content).facts)
         if found is None:
             was = self.raw(older)
-        elif found[0][0] is None:               # the last thing both had is: no such file
+        elif found[0][0].content is None:       # the last thing both had is: no such file
             was = None
         else:
-            was = self._one_of(rel, found)
+            was = self._one_of(rel, Lines(*found, lines.limited))
         if was is None or ours is None or theirs is None:
             return was
         return self._item_by_item(rel, was, lines, older, ours, theirs)
 
-    def _one_of(self, rel: str, found: tuple) -> bytes:
+    def _one_of(self, rel: str, lines: Lines) -> bytes:
         """Of versions of a file that say the same: the one for the base."""
         # Not all have the same open questions (a hub record has none of project.json). One
-        # that both had with the same ones; if there is none, the base has none. The longest
-        # is a folder's own, not what a record says of it.
-        both = set.intersection(*({self.said(rel, c).everything for c in side} for side in found))
-        same = [c for side in found for c in side if self.said(rel, c).everything in both]
-        raw = max((self.raw(c) or b"" for c in same or [*found[0], *found[1]]),
-                  key=lambda raw: (len(raw), raw))
+        # that both had with the same ones; if there is none, the base has none.
+        same = common(lines, lambda c: self.said(rel, c).everything)
+        raw = self._nearest(rel, Lines(*same, lines.limited) if same else lines)
         doc = read(raw)[0]
         if same or doc is None or "_conflicts" not in doc:
             return raw
         return dump(classify(rel), {k: v for k, v in doc.items() if k != "_conflicts"})
+
+    def _nearest(self, rel: str, lines: Lines) -> bytes:
+        """The one that both had with every value. What nobody is asked about (a colour, where a
+        window stands) is no fact, but who has changed it since counts. Else, and among those,
+        the longest: it is a folder's own, not what a record says of it."""
+        ours, theirs = common(lines, lambda c: self.said(rel, c).values) \
+            or (lines.ours, lines.theirs)
+        return max((self.raw(s.content) or b"" for s in (*ours, *theirs)),
+                   key=lambda raw: (len(raw), raw))
 
     def _item_by_item(self, rel: str, was: bytes, lines: Lines, older: Any, ours: Any,
                       theirs: Any) -> bytes:
@@ -244,22 +251,23 @@ class Typed:
         doc = None
         for path in sorted(p for p in now.keys() | other.keys() if now.get(p) != other.get(p)):
             found = common(lines, lambda c, p=path: self.said(rel, c).items.get(p))
-            content = found[0][-1] if found else older
+            content = found[0][0].content if found else older
             items = {} if content is None else self.said(rel, content).items
             if items.get(path) != base.get(path):
                 doc = doc or read(was)[0] or {}
-                R.put_item(doc, path, R.item(read(self.raw(content) or b"")[0], path))
+                raw = self._nearest(rel, Lines(*found, lines.limited)) if found else self.raw(older)
+                R.put_item(doc, path, R.item(read(raw or b"")[0], path))
         return was if doc is None else dump(classify(rel), doc)
 
     def _said(self, rel: str, content: Any) -> Said:
         raw = self.raw(content)
         if raw is None:                         # no plain file: the same only if it is the same
-            return Said(content, {}, content)
-        facts, asked = R.facts(rel, raw), R.questions(rel, raw)
+            return Said(content, {}, content, content)
+        facts, asked, values = R.facts(rel, raw), R.questions(rel, raw), hash(loose(read(raw)[0]))
         everything = hash((frozenset(facts.items()), frozenset(asked.items())))
         if rel == R.PROJECT:            # only what a record says of it, or a state from a record
             rec = R.record_of({rel: raw}, {}, 0)        # and one from a commit never are the same
             raw = R.documents(rec)[rel] if rec["id"] else raw
         return Said(hash(frozenset(R.facts(rel, raw).items())),
                     {path: hash(frozenset(said)) for path, said in R.items(rel, raw).items()},
-                    everything)
+                    everything, values)

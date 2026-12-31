@@ -61,8 +61,14 @@ def line(*steps, records=None, made=None, taken=None):
     return B.states(at, [c for c, _n in steps], records, made or dict.fromkeys(records, 0.0), taken)
 
 
+def common(ours, theirs, key=str):
+    """``B.common`` of the two, the contents only."""
+    found = B.common(B.side_by_side(ours, theirs), key)
+    return found and tuple([s.content for s in side] for side in found)
+
+
 def base(ours, theirs):
-    found = B.common(B.side_by_side(ours, theirs), str)
+    found = common(ours, theirs)
     return found and found[0][-1]
 
 
@@ -90,7 +96,7 @@ def test_what_an_exact_commit_shows():
     assert B.learnt(steps, {3: 150.0}) == {4: 0, 6: 2}      # (clocks are not that good)
 
 
-@pytest.mark.parametrize("ours, theirs, common", [
+@pytest.mark.parametrize("ours, theirs, last", [
     ("abc", "abd", "b"),
     ("abc", "ab", "b"),
     ("a", "b", None),
@@ -102,16 +108,16 @@ def test_what_an_exact_commit_shows():
     ("abcab", "abcd", "c"),
     ("ab", "ba", "a"),                          # of two equally long lines the older state
 ])
-def test_the_last_state_that_both_have_gone_through(ours, theirs, common):
+def test_the_last_state_that_both_have_gone_through(ours, theirs, last):
     a, b = (line(*((None if c == "-" else c, None) for c in x)) for x in (ours, theirs))
-    for found in (B.common(B.side_by_side(a, b), str), B.common(B.side_by_side(b, a), str)):
-        assert (found and (found[0][-1] or "-")) == common
+    for found in (common(a, b), common(b, a)):
+        assert (found and (found[0][-1] or "-")) == last
 
 
 def test_all_versions_that_say_the_same_come_with_it():
     """An upper case letter says what the lower case one does."""
     a, b = line(("a", None), ("b", None), ("B", None), ("c", None)), line(("a", None), ("B", None))
-    assert B.common(B.side_by_side(a, b), str.lower) == (["b", "B"], ["B"])
+    assert common(a, b, str.lower) == (["b", "B"], ["B"])
 
 
 def test_from_the_last_record_that_both_have_on():
@@ -167,4 +173,4 @@ def test_only_what_matters_is_read():
         read.append(content)
         return content
     a, b = line(*[("a", None)] * 50, ("b", None)), line(*[("a", None)] * 50, ("c", None))
-    assert B.common(B.side_by_side(a, b), key) == (["a"], ["a"]) and sorted(read) == list("aabc")
+    assert common(a, b, key) == (["a"], ["a"]) and sorted(read) == list("aabc")

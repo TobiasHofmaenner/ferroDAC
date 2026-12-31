@@ -58,11 +58,6 @@ from .sharedstate.merge3 import numbers
 from .sharedstate.table import CONFLICTS_DIR as COPIES
 from .sharedstate.text import crlf, read
 
-#: Whether two that add lines at the same place of a document (the end of a log) both keep
-#: theirs, the earlier ones first. Else one version stays and the other is copied, as with any
-#: other conflict. The project's owner decides, and until then it is off.
-KEEP_BOTH_ADDITIONS = False
-
 TYPED_MAX = 16 << 20            # bytes; a larger file of the project's own is merged as bytes
 TEXT_MAX = 4 << 20              # a larger document
 LINE_MAX = 3000                 # commits of one folder's line that are looked at
@@ -490,7 +485,7 @@ class _Merge:
             merged = None
             if kind == DOCUMENT and not self.plan.first:
                 found = gitbase.common(self._lines(rel), self._words)
-                merged = self._merged(found[0][0] if found else b, o, t, self._earlier(rel))
+                merged = self._merged(found[0][0].content if found else b, o, t, self._earlier(rel))
             elif o[1] == t[1] or b and b[1] in (o[1], t[1]):    # at most one new content, and
                 merged = t if b and o[1] == b[1] else o         # one side says "may be run"
             elif kind == MANAGED:
@@ -661,8 +656,8 @@ def merge_text(git: Git, was: bytes, mine: bytes, other: bytes, earlier: str = "
             return mine
         if text3.typed_further(other_, mine_, was_):
             return other
-        both = text3.merge(was_, mine_, other_, both=earlier) if KEEP_BOTH_ADDITIONS and b \
-            else None
+        both = text3.merge(was_, mine_, other_, both=earlier) \
+            if text3.KEEP_BOTH_ADDITIONS and b else None
         merged = None if both is None else both.encode("utf-8", "surrogateescape")
     if merged is not None and crlf(mine) and crlf(other):
         merged = merged.replace(b"\n", b"\r\n")
@@ -727,5 +722,5 @@ def _procedure(rel: str) -> str:
     return rel
 
 
-__all__ = ["COPIES", "KEEP_BOTH_ADDITIONS", "TYPED_MAX", "Git", "GitMerge", "Plan", "Refused",
+__all__ = ["COPIES", "TYPED_MAX", "Git", "GitMerge", "Plan", "Refused",
            "copy_name", "merge_text", "safe", "travels"]

@@ -15,6 +15,7 @@ from git_history import T0, History, layout, panels, project
 from ferrodac.core import gitbase, gitmerge
 from ferrodac.core import recordmerge as R
 from ferrodac.core.gitmerge import Git, GitMerge, Refused, copy_name
+from ferrodac.core.sharedstate import text3
 
 MAIN = "layouts/Main.json"
 ONE, TWO, THREE = ("chart-1", "One"), ("chart-2", "Two"), ("chart-3", "Three")
@@ -51,6 +52,42 @@ def test_the_library_merges_where_git_sees_no_conflict(h, start):
     b = h.commit({MAIN: layout(("chart-3", "yours"), ONE, TWO)}, start, by="B")
     got = panels(h.both(a, b).files[MAIN])
     assert len(got) == len(dict(got)) == 4 and {"mine", "yours"} <= {t for _i, t in got}
+
+
+def _colours(**of) -> bytes:
+    return json.dumps({"colors": of}, indent=2, sort_keys=True).encode() + b"\n"
+
+
+@pytest.mark.parametrize("rel, was, now", [
+    ("source_colors.json", _colours(p1="#4fc3f7", p2="#ff8a65"),
+     _colours(p1="#e57373", p2="#ff8a65")),
+    ("source_colors.json", _colours(p1="#e57373"), _colours(p1="#4fc3f7")),
+    (MAIN, layout(ONE, TWO, dock="AAA"), layout(ONE, TWO, dock="BBB")),
+    (MAIN, layout(ONE, TWO, dock="BBB"), layout(ONE, TWO, dock="AAA")),
+])
+def test_a_change_that_nobody_would_be_asked_about_is_one(h, start, rel, was, now):
+    """A channel's colour, and where the windows stand: two versions that differ only there
+    "say the same", but one of them is the base, and the other one somebody's change of it."""
+    start = h.commit({rel: was}, start)
+    a = h.commit({"docs/notes.md": NOTES + b"by A\n"}, start)
+    b = h.commit({rel: now}, start, by="B")
+    assert h.both(a, b).files[rel] == now
+    # and not taken back by what the others have made of it since
+    c = h.commit({rel: was}, b, by="B")
+    assert h.both(a, c).files[rel] == was
+
+
+def test_a_slider_is_moved_while_a_colleague_names_it(h, start):
+    def with_slider(title, pos):
+        doc = json.loads(layout(ONE))
+        doc["layout"]["panels"].append({"id": "slider-1", "kind": "slider", "title": title, "state": {
+            "min": 0.0, "max": 10.0, "step": 1.0, "unit": "V", "pos": pos}})
+        return json.dumps(doc, indent=1).encode()
+    start = h.commit({MAIN: with_slider("Bias", 3)}, start)
+    a = h.commit({MAIN: with_slider("Bias voltage", 3)}, start)
+    b = h.commit({MAIN: with_slider("Bias", 7)}, start, by="B")
+    slider = json.loads(h.both(a, b).files[MAIN])["layout"]["panels"][1]
+    assert (slider["title"], slider["state"]["pos"]) == ("Bias voltage", 7)
 
 
 def test_a_question_is_asked_once(h, start):
@@ -145,7 +182,7 @@ def test_two_texts_of_which_none_is_the_other_one_later(h, start, one, other):
 
 @pytest.mark.parametrize("on", [False, True])
 def test_two_people_add_lines_at_the_end_of_a_log(h, start, monkeypatch, on):
-    monkeypatch.setattr(gitmerge, "KEEP_BOTH_ADDITIONS", on)
+    monkeypatch.setattr(text3, "KEEP_BOTH_ADDITIONS", on)
     a = h.commit({"docs/notes.md": NOTES + b"10:00 pump on\n"}, start)
     b = h.commit({"docs/notes.md": NOTES + b"10:05 valve open\n"}, start, by="B")
     if on:                                      # the earlier commit first, on both benches
