@@ -323,14 +323,14 @@ def test_a_reader_that_does_not_answer(monkeypatch, say, raises):
 
 def test_no_process_stays(h):
     a, b = _team(h)
-    git = h.git()
+    git, before = h.git(), _readers()
     with pytest.raises(RuntimeError), git:
         from ferrodac.core.gitmerge import GitMerge
         GitMerge(git, (), ("T", "t@x")).plan(a, b)
         left = [r.p for r in git._readers.values()]
         assert len(left) == 2 and all(p.poll() is None for p in left)
         raise RuntimeError
-    assert all(p.poll() is not None for p in left) and not _readers()
+    assert all(p.poll() is not None for p in left) and _readers() == before
 
 
 def test_a_command_that_does_not_end(git, tmp_path):
