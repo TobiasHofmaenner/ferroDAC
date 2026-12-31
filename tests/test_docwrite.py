@@ -289,6 +289,19 @@ def test_git_is_not_in_between(doc, tmp_path, monkeypatch, save):
     assert _raw(path).decode() == "by Bob\n" + BASE + "more\n"
 
 
+def test_a_long_table_with_a_few_different_values(doc, tmp_path):
+    """No row in it is rare. Still, what the two have changed is one row each, far apart."""
+    rows = [f"| {i % 50} | ok |\n" for i in range(1000)]
+    mine, now = list(rows), list(rows)
+    mine[333] = "| 33 | leak |\n"
+    now[5] = "| 5 | open |\n"
+    now.insert(667, "| | by Bob |\n")
+    path = doc("".join(now))
+    out, copy = save_text(path, "".join(rows), "".join(mine))
+    now[333] = mine[333]
+    assert out == "".join(now) and not copy and not _copies(tmp_path)
+
+
 def test_a_long_document_does_not_hold_the_user_interface(doc):
     """The save runs in the GUI thread. 5,000 lines, half of them empty; what a merge of
     many changes takes: test_text3.py."""

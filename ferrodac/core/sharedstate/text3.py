@@ -14,6 +14,7 @@ Lines end with ``\\n``: the caller takes ``\\r\\n`` out before.
 
 from __future__ import annotations
 
+from collections import Counter
 from difflib import SequenceMatcher
 
 #: Whether two that add lines at the same place of a document (the end of a log) both keep
@@ -26,6 +27,20 @@ KEEP_BOTH_ADDITIONS = False
 MOST = 20_000
 
 
+#: Pairs of equal lines, one of each text, that ``differ`` compares: a tenth of a second at worst.
+PAIRS = 100_000
+
+
+def differ(a: list, b: list) -> SequenceMatcher:
+    """What two lists of lines have in common. In a long text ``difflib`` takes lines that stand
+    there very often for no landmark. In a table of a thousand rows with a few different values
+    that is all of them, and one row that was changed looks like a new table. But without that
+    rule 4,000 lines with every second one empty take a second. So it depends on the text."""
+    often = Counter(b)
+    pairs = sum(n * often[line] for line, n in Counter(a).items())
+    return SequenceMatcher(None, a, b, autojunk=pairs > PAIRS)
+
+
 def _changes(base: list, new: list) -> list:
     """[(from, to, lines)]: these lines stand where base[from:to] was."""
     lo, hi = 0, 0                       # nearly all of it is the same: quick to tell
@@ -34,10 +49,8 @@ def _changes(base: list, new: list) -> list:
     while hi < min(len(base), len(new)) - lo and base[-1 - hi] == new[-1 - hi]:
         hi += 1
     a, b = base[lo:len(base) - hi], new[lo:len(new) - hi]
-    # (autojunk: in a long text, lines that stand there very often are no landmark. Without
-    # it 4,000 lines with every second one empty take a second)
     return [(lo + i, lo + j, b[c:d])
-            for op, i, j, c, d in SequenceMatcher(None, a, b).get_opcodes() if op != "equal"]
+            for op, i, j, c, d in differ(a, b).get_opcodes() if op != "equal"]
 
 
 def merge(base: str, ours: str, theirs: str, favour_ours: bool = False,

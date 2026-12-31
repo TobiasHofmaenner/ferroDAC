@@ -23,7 +23,6 @@ import re
 import time
 import uuid
 from collections import Counter
-from difflib import SequenceMatcher
 
 from ..core.arrangement import has_git_remote
 from ..core.gitmerge import copy_name
@@ -163,7 +162,7 @@ def _own_lines(base: str, text: str, now: str) -> "tuple[str, str]":
     old, mine, theirs = (x.split("\n") for x in (base, text, now))
     once = {x for x, n in Counter(old).items() if n == 1} & {
         x for x, n in Counter(theirs).items() if n == 1}
-    changed = {a: b for op, i, j, k, m in SequenceMatcher(None, old, mine).get_opcodes()
+    changed = {a: b for op, i, j, k, m in text3.differ(old, mine).get_opcodes()
                if op == "replace" for a, b in zip(old[i:j], mine[k:m], strict=False) if a in once}
     return ("\n".join(changed.get(x, x) for x in old),
             "\n".join(changed.get(x, x) for x in theirs))
