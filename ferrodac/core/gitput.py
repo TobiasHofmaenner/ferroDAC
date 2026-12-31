@@ -48,7 +48,7 @@ from .projectlock import project_lock
 from .recordmerge import PROJECT, VERSION
 from .recordstate import _names_on_disk
 from .sharedstate import Side, classify, merge_file, to_switch_off
-from .sharedstate.files import DOCUMENT, TYPED
+from .sharedstate.files import DOCUMENT, REGENERABLE, TYPED
 from .wirecheck import contained
 
 log = logging.getLogger("ferrodac")
@@ -666,7 +666,8 @@ class GitPut:
             if digest is None:                      # deleted here: what has changed there comes
                 new = file.new if (file.before and file.before[1]) != (file.after and file.after[1]) \
                     else None
-            elif file.new is not None and file.new != digest:
+            elif file.new is not None and file.new != digest \
+                    and classify(rel).name != REGENERABLE:      # (a plot: the newest is right)
                 got = self._merge_now(rel, file.before, out)
                 if got is not None:
                     new = _sha(got)

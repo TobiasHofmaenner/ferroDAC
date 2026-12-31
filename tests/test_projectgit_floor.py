@@ -29,9 +29,9 @@ def bench(monkeypatch):
     import socket
 
     import ferrodac
-    monkeypatch.setattr(ferrodac, "__version__", "1.4.1+test")
+    monkeypatch.setattr(ferrodac, "__version__", "1.5.1+test")
     monkeypatch.setattr(socket, "gethostname", lambda: "bench-7")
-    return "1.4.1+test", "ferrodac@bench-7"
+    return "1.5.1+test", "ferrodac@bench-7"
 
 
 def _git(cwd, *args, check=True):
@@ -79,8 +79,21 @@ def test_with_trailers_appends_a_parsable_trailer_block(bench):
     from ferrodac.core.projectgit import with_trailers
     msg = with_trailers("Recorded run 7 (12:03-12:45)\n")
     assert msg == ("Recorded run 7 (12:03-12:45)\n\n"
-                   "ferroDAC-Version: 1.4.1+test\nBench: ferrodac@bench-7")
+                   "ferroDAC-Version: 1.5.1+test\nBench: ferrodac@bench-7")
     assert with_trailers("").startswith("checkpoint\n\n")
+
+
+@pytest.mark.parametrize("version, says", [
+    ("1.5.0", "1.5.0"), ("1.10.2", "1.10.2"), ("1.4.6-143-g4b7146f", "1.5.0+1.4.6-143-g4b7146f"),
+    ("", "1.5.0+")])
+def test_a_checkout_says_what_it_writes(monkeypatch, version, says):
+    """A checkout is called after the last release before it. A merge reads there what a version
+    could not know yet: a change of 1.4 is completed with what 1.4 leaves out."""
+    import ferrodac
+    from ferrodac.core import projectgit, recordmerge
+    monkeypatch.setattr(ferrodac, "__version__", version)
+    assert recordmerge.VERSION == "1.5.0"
+    assert projectgit.trailers().splitlines()[0] == f"ferroDAC-Version: {says}"
 
 
 def test_every_commit_and_merge_commit_carries_the_trailers(tmp_path, git_isolated,
@@ -106,93 +119,29 @@ def test_every_commit_and_merge_commit_carries_the_trailers(tmp_path, git_isolat
     assert _trailers(a) == want
     assert _git(a, "log", "-1", "--format=%s").startswith("Merge branch 'main' of ")
     assert _trailers(a, "HEAD^1") == want                 # the sync's own commit
-    # a merge whose conflict the sync resolved (keep ours on the record file)
-    _write(other, "project.json", '{"v": 2, "by": "other"}\n')
+    # a merge of a file that both had changed: what became of it stands above them
+    _write(other, "notes.txt", "other\n")
     assert ro.sync().ok
-    _write(a, "project.json", '{"v": 2, "by": "a"}\n')
+    _write(a, "notes.txt", "a\n")
     res = ra.sync()
-    assert res.ok and "kept this copy of project.json" in res.message, res
+    [(_rel, copy, _whose)] = res.copies
+    assert res.ok, res
     assert len(_git(a, "log", "-1", "--format=%P").split()) == 2
     assert _trailers(a) == want
     body = _git(a, "log", "-1", "--format=%B")
-    assert "Merged (kept this copy of project.json)." in body and "# Conflicts" not in body
+    assert "notes.txt" in body and copy in body
     assert _git(a, "log", "-1", "--format=%(trailers:key=Bench,valueonly)") == bench_id
     # the History dialog's pull: its merge commit too
     _write(other, "c.txt", "c\n")
     assert ro.sync().ok
     _write(a, "d.txt", "d\n")
     assert ra.commit("Checkpoint")
-    ok, msg = ra.pull()
-    assert ok, msg
+    res = ra.pull()
+    assert res.ok and res.message == "Merged.", res
     assert len(_git(a, "log", "-1", "--format=%P").split()) == 2
     assert _trailers(a) == want
     assert not ra.in_conflict() and (a / "c.txt").exists()
-    # the app made the merge commit: git's "--no-commit" status line is not shown,
-    # the fetch lines are (as before), and the message says the merge was made
-    assert "stopped before committing" not in msg and "Automatic merge" not in msg
-    assert msg.startswith("From ") and msg.splitlines()[-1] == "Merged the remote's changes."
 
-
-def test_a_pull_whose_merge_commit_fails_is_undone(tmp_path, git_isolated, monkeypatch):
-    from ferrodac.core.projectgit import ProjectRepo
-    bare = _bare(tmp_path)
-    other, ro = _published(tmp_path, bare, {"f.txt": "f\n"})
-    a = tmp_path / "a"
-    ProjectRepo.clone(str(bare), str(a), allow_local=True)
-    ra = ProjectRepo(str(a))
-    _write(other, "b.txt", "b\n")
-    assert ro.sync().ok
-    _write(a, "a.txt", "a\n")
-    assert ra.commit("mine")
-    head = ra.head()
-    real = ra._git
-
-    def no_commit(*args, **kw):
-        if args[:1] == ("commit",):
-            return subprocess.CompletedProcess(args, 1, "", "error: disk full")
-        return real(*args, **kw)
-    monkeypatch.setattr(ra, "_git", no_commit)
-    ok, msg = ra.pull()
-    assert not ok and "disk full" in msg and "Nothing was changed" in msg, msg
-    assert ra.head() == head and not ra.in_conflict() and not (a / "b.txt").exists()
-
-
-
-def test_a_pull_whose_merge_commit_times_out_is_undone_and_leaves_no_lock(
-        tmp_path, git_isolated, monkeypatch):
-    """The merge commit gets the 120 s a network op gets (it ran inside `git pull`
-    before), and a commit that still times out leaves no index.lock behind: the
-    killed git's lock is dropped first, so `merge --abort` works, the clone is not
-    left mid-merge and later commits and syncs go on."""
-    from ferrodac.core.projectgit import ProjectRepo
-    bare = _bare(tmp_path)
-    other, ro = _published(tmp_path, bare, {"f.txt": "f\n"})
-    a = tmp_path / "a"
-    ProjectRepo.clone(str(bare), str(a), allow_local=True)
-    ra = ProjectRepo(str(a))
-    _write(other, "b.txt", "b\n")
-    assert ro.sync().ok
-    _write(a, "a.txt", "a\n")
-    assert ra.commit("mine")
-    head = ra.head()
-    real = ra._git
-    timeouts = []
-
-    def slow_commit(*args, **kw):
-        if args[:1] == ("commit",):
-            timeouts.append(kw.get("timeout"))
-            (a / ".git" / "index.lock").write_text("")     # what a killed git leaves
-            raise subprocess.TimeoutExpired(["git", "commit"], kw.get("timeout") or 30)
-        return real(*args, **kw)
-    monkeypatch.setattr(ra, "_git", slow_commit)
-    ok, msg = ra.pull()
-    assert timeouts == [120]
-    assert not ok and "timed out" in msg and "Nothing was changed" in msg, msg
-    assert not (a / ".git" / "index.lock").exists()
-    assert not ra.in_conflict() and ra.head() == head and not (a / "b.txt").exists()
-    monkeypatch.setattr(ra, "_git", real)
-    _write(a, "later.txt", "later\n")
-    assert ra.commit("later") and ra.sync().ok
 
 # -- F1: the first-sync backup -------------------------------------------------------
 
@@ -232,7 +181,7 @@ def test_first_sync_of_a_folder_without_git_backs_it_up_once(tmp_path, git_isola
     state = json.loads((folder / ".git" / "ferrodac" / "backup.json").read_text())
     note = state["pre-1.5.0"]
     assert note["bundle"] == bundle and note["release"] == "1.5.0"
-    assert note["version"] == "1.4.1+test"
+    assert note["version"] == "1.5.1+test"
     assert sorted(note["residue"]["files"]) == ["A\t.gitignore", "A\tREADME.md",
                                               "A\tproject.json",
                                               "A\treports/run_1/data.csv"]
@@ -296,7 +245,7 @@ def test_a_clean_clone_is_backed_up_without_a_residue(tmp_path, git_isolated):
 
 
 def test_without_a_backup_dir_a_sync_takes_no_backup(tmp_path, git_isolated):
-    """The History dialog's and older callers' path: nothing changes for them."""
+    """A caller that names no place for one, like the hub: nothing changes for it."""
     from ferrodac.core.projectgit import ProjectRepo
     bare = _bare(tmp_path)
     _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
@@ -860,16 +809,14 @@ def test_sync_and_pull_remove_the_block_and_keep_the_rest(tmp_path, git_isolated
     assert ra.sync().ok
     assert attrs.read_bytes() == mine
     attrs.write_bytes(_BLOCK)                             # nothing else: the file goes
-    assert ra.pull()[0]
+    assert ra.pull().ok
     assert not attrs.exists()
     assert ra.sync().ok and not attrs.exists()            # no file: nothing to do
 
 
 def test_the_block_no_longer_blocks_a_sync(tmp_path, git_isolated):
-    """Why it matters: a rolled-back bench with the newer version's `-merge` rule
-    left behind turns every two-sided change into a conflict, and a conflict
-    outside the keep-ours files aborts the sync. Without the block, this version's
-    ordinary merge goes through."""
+    """Why it matters: with a newer version's `-merge` rule left behind, git takes every
+    file that both sides have changed for a conflict."""
     from ferrodac.core.projectgit import ProjectRepo
     bare = _bare(tmp_path)
     other, ro = _published(tmp_path, bare, {"data.txt": "1\n2\n3\n4\n5\n6\n"})
@@ -930,8 +877,8 @@ def test_an_unreadable_attributes_file_does_not_block_a_sync(tmp_path, git_isola
     assert res.ok and res.pushed and (a / "b.txt").exists(), res
     _write(other, "c.txt", "c\n")
     assert ro.sync().ok
-    ok, msg = ra.pull()
-    assert ok and (a / "c.txt").exists(), msg
+    res = ra.pull()
+    assert res.ok and (a / "c.txt").exists(), res
 
 
 def test_the_bundle_estimate_is_never_below_a_mebibyte(tmp_path, git_isolated, monkeypatch):

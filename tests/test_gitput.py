@@ -261,8 +261,9 @@ def test_an_edit_after_the_power_came_back_is_not_lost(bench, tmp_path):
     assert at.read("project.json") == AFTER["project.json"]             # in
     assert at.read("data/a.csv") == BEFORE["data/a.csv"] and at.read(DOC) == TEXT     # not yet
     at.write({"project.json": b'{"v": 3}\n', DOC: b"first\n" + TEXT})
-    GitPut(at.git, str(at.path)).finish()
-    assert at.head() == plan.commit and at.read("data/a.csv") == AFTER["data/a.csv"]
+    with at.git:
+        GitPut(at.git, str(at.path)).finish()
+        assert at.head() == plan.commit and at.read("data/a.csv") == AFTER["data/a.csv"]
     assert at.read("project.json") == b'{"v": 3}\n'                     # the next commit has it
     assert at.read(DOC) == b"first\n" + TEXT + b"theirs\n"
 
@@ -356,7 +357,7 @@ def test_a_large_file_is_never_read_with_the_lock_held(bench, monkeypatch):
     plan, real = bench.plan({"data/a.csv": big + b"theirs", "data/b.bin": big + b"theirs"}), GitPut._digest
 
     def digest(path):
-        assert not lock._depth or os.path.getsize(path) <= 1000, path
+        assert not lock._lock._is_owned() or os.path.getsize(path) <= 1000, path
         return real(path)
     monkeypatch.setattr(GitPut, "_digest", staticmethod(digest))
     out = _when(bench, "file data/a.csv", lambda: bench.write({"data/a.csv": big + b"mine"})).put(plan)
@@ -632,10 +633,10 @@ def test_a_hub_record_that_is_going_in(bench):
 def test_the_look_for_the_record_and_the_journal_are_one_step(bench, monkeypatch):
     """Else both could begin."""
     lock, real, held = project_lock(str(bench.path)), gitnotes.at_work, []
-    monkeypatch.setattr(gitnotes, "at_work", lambda j: held.append(lock._depth) or real(j))
+    monkeypatch.setattr(gitnotes, "at_work", lambda j: held.append(lock._lock._is_owned()) or real(j))
     replace = os.replace
     monkeypatch.setattr(os, "replace", lambda s, d: (
-        held.append(lock._depth) if str(d).endswith("merge.json") else None) or replace(s, d))
+        held.append(lock._lock._is_owned()) if str(d).endswith("merge.json") else None) or replace(s, d))
     bench.put(bench.plan(MERGE))
     assert held[:2] == [1, 1]
 
@@ -646,7 +647,7 @@ def test_the_lock_is_free_while_git_works_and_between_the_files(bench, monkeypat
     cmd = Git.cmd
 
     def run(self, *args, **kw):
-        assert not lock._depth, args
+        assert not lock._lock._is_owned(), args
         return cmd(self, *args, **kw)
     monkeypatch.setattr(Git, "cmd", run)
     monkeypatch.setattr(lock, "hold", lambda *a, **kw: holds.append(1) or real(*a, **kw))

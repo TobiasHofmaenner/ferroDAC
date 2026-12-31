@@ -1459,7 +1459,8 @@ class ProjectRepo:
             raise _Stop(_UNRESOLVED)
         if not self.remote_url():
             raise _Stop("no remote is set, add one first")
-        if self._git("symbolic-ref", "-q", "HEAD", check=False).returncode:
+        from .gitput import _branch, _is_damaged
+        if not _branch(self.path) and not _is_damaged(os.path.join(self.path, ".git", "HEAD")):
             raise _Stop("the project's folder is not on a branch (somebody has checked out an "
                         f'older state with git). Run "git checkout main" in {self.path} first.')
         self.drop_attributes_block()            # (a newer version's merge rules)

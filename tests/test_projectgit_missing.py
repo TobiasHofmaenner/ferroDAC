@@ -15,7 +15,7 @@ import time
 import pytest
 
 from ferrodac.core import gitbase, gitmerge, gitnotes, gitput, projectgit
-from ferrodac.core.projectgit import ProjectRepo
+from ferrodac.core.projectgit import ProjectRepo, SyncResult
 from ferrodac.core.recordmerge import record_of
 from tests.harness import fleet
 
@@ -275,7 +275,8 @@ def test_a_held_file_is_not_taken_back_for_the_others(pair, held):
     assert a.repo.is_dirty() and a.repo.commit("one")
     assert a.git("show", "--name-only", "--format=").split() == ["README.md"]
     out = a.repo.sync()
-    assert out.ok and out.behind == {"docs/1.md": "docs/1.md is open in another program"}
+    assert out.ok and {rel: (n["kind"], n["why"]) for rel, n in out.behind.items()} == {
+        "docs/1.md": ("held", "docs/1.md is open in another program")}
     assert not out.missing
     held.clear()
     assert a.repo.late().pulled == ["docs/1.md"] and a.read("docs/1.md") == b"new\n"
@@ -381,7 +382,7 @@ def test_late_never_raises(pair, monkeypatch, held):
         mp.setattr(gitput.GitPut, "put", lambda *a, **kw: 1 / 0)
         assert a.repo.late().pulled == []
     assert a.repo.late().pulled == ["docs/1.md"]
-    assert ProjectRepo(str(a.path.parent / "no such project")).late() == []
+    assert ProjectRepo(str(a.path.parent / "no such project")).late() == SyncResult(True, "")
 
 
 def test_nothing_goes_in_while_a_person_resolves_a_conflict(pair, held):
