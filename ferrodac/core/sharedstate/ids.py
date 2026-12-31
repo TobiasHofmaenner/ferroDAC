@@ -47,7 +47,6 @@ from .types import (
     equal,
     essence,
     pick,
-    rows,
 )
 
 #: {space: {id: its new id}}
@@ -209,8 +208,11 @@ def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: tuple,
         docs = tuple(follow(schema, d, names) for d, names in zip(docs, out, strict=True))
     lists = [(path, node, *(_first_rows(node, _at(doc, path)) for doc in docs))
              for path, node in counted_lists(schema)]
-    both = [(path, node, i, [_added(node, path, i, side) for side in sides])
-            for path, node, b, o, n in lists for i in o if i in n and i not in b]
+    both = []
+    for path, node, b, o, n in lists:
+        ids = [i for i in o if i in n and i not in b]
+        when = [_added(node, path, side) for side in sides] if ids else ()
+        both += [(path, node, i, [w.get(i, []) for w in when]) for i in ids]
     older = {conflicts.place(path, i) for path, _, i, added in both if all(
         _is_older(i, m, conflicts.place(path, i), side, when)
         for m, side, when in zip(marks[1:], sides, added, strict=True))}
@@ -243,12 +245,16 @@ def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: tuple,
     return out, older
 
 
-def _added(node: Keyed, path: tuple, item_id: str, side: Any) -> list:
-    """When a side added an item, as something to compare: each of its changes that
-    brought the id. (Of two, it kept the first, if they were merged on that side.)"""
-    return [c.claim(None).rank for c in side.changes
-            for was, now in [[_first_rows(node, _at(doc, path)) for doc in c.docs]]
-            if item_id in now and item_id not in was]
+def _added(node: Keyed, path: tuple, side: Any) -> dict:
+    """When a side added the items of a list, ``{id: [...]}`` as something to compare:
+    each of its changes that brought the id. (Of two, it kept the first, if they were
+    merged on that side.)"""
+    out: dict = {}
+    for c in side.changes:
+        was, now = (_first_rows(node, _at(doc, path)).keys() for doc in c.docs)
+        for i in now - was:
+            out.setdefault(i, []).append(c.claim(None).rank)
+    return out
 
 
 def _is_older(item_id: str, marks: dict, place: str, side: Any, added: list) -> bool:
@@ -420,9 +426,12 @@ def _at(doc: Any, path: tuple) -> Any:
 
 def _first_rows(node: Keyed, items: Any) -> dict:
     """{id: item}, the first of each id."""
-    if not isinstance(items, list):
-        return {}
-    return {k[0]: item for k, item in rows(node, items).items() if k[0] and k[1] == 0}
+    out: dict = {}
+    for item in items if isinstance(items, list) else ():
+        i = item.get(node.key) if isinstance(item, dict) else None
+        if isinstance(i, str) and i:
+            out.setdefault(i, item)
+    return out
 
 
 def _one(node: Keyed, a: dict, b: dict, into_a: frozenset, into_b: frozenset) -> bool:

@@ -97,8 +97,14 @@ class Change(Author):
 
     @cached_property
     def docs(self) -> tuple:
-        return tuple(read(v)[0] if isinstance(v, bytes) else v
+        return tuple(_document(v) if isinstance(v, bytes) else v
                      for v in (self.before, self.after))
+
+
+@lru_cache(maxsize=4)
+def _document(raw: bytes) -> "dict | None":
+    """One change's ``after`` is the next one's ``before``: read once, and the same object."""
+    return read(raw)[0]
 
 
 @dataclass(frozen=True)

@@ -46,6 +46,11 @@ def has_a_row(relpath):
     ("reports/procedures/1/2/plot.png", REGENERABLE), ("reports/procedures/1/r.md", REGENERABLE),
     ("reports/run_2026-12-24T09-54-52/manifest.json", BYTES), ("reports/x/readme.md", BYTES),
     (".gitignore", MANAGED),
+    # what a merge could not merge, whatever it was
+    ("conflicts/docs/notes (A 2026-12-31 3dcbad9c).md", BYTES), ("conflicts/readme.txt", BYTES),
+    ("conflicts/layouts/Main (A 2026-12-31 3dcbad9c).json", BYTES),
+    ("conflicts/reports/procedures/1/r (A 2026-12-31 3dcbad9c).md", BYTES),
+    ("docs/conflicts/notes.md", DOCUMENT),
     # what was put aside is no layout and no project any more
     ("layouts/Main.json.restore-failed-20261224-101112", BYTES),
     ("working.json.restore-failed-20261224-101112-2", BYTES),
@@ -124,7 +129,7 @@ def test_every_file_the_app_leaves_in_a_project_has_a_row(qapp, control_surface,
 #: file is. A new one belongs here or in table.py.
 ELSEWHERE = {
     "*.json", "*.md", "*.txt",                              # filters of a file dialog
-    "backup.json",                                          # .git/ferrodac
+    "backup.json", "behind.json", "merge.json",             # .git/ferrodac
     "working.json", "local.json",                           # in a project, but git ignores them
     "benchmark.json", "export.csv", "export.json",          # where the user says
     "COPYING.GPLv2.txt", "LICENSE.txt", "SOURCE-OFFER.txt", "compounds.json",
