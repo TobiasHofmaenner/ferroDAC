@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 from git_history import T0, History, layout, project
 
+from test_proc import _gone
+
 from ferrodac.core import gitobjects as O
 from ferrodac.core.gitobjects import Commit, Git, GitFailed, Refused
 
@@ -23,6 +25,25 @@ NOTES = b"# Notes\n\nline one\nline two\nline three\n"
 def h(tmp_path):
     with History(tmp_path / "p.git") as history:
         yield history
+
+
+@pytest.fixture
+def odd(tmp_path, monkeypatch):
+    """The user has set all of ``ODD``. Whatever runs on the side writes the file ``ran``."""
+    hooks, attributes = tmp_path / "hooks", tmp_path / "attributes"
+    hooks.mkdir()
+    for name in ("post-index-change", "reference-transaction", "pre-commit", "post-commit"):
+        (hooks / name).write_text(f"#!/bin/sh\necho ran > '{(tmp_path / 'ran').as_posix()}'\n")
+        (hooks / name).chmod(0o755)
+    attributes.write_text("* text eol=crlf merge=union working-tree-encoding=UTF-16\n")
+    (tmp_path / "config").write_text(ODD.format(hooks=hooks.as_posix(),
+                                                attributes=attributes.as_posix()))
+
+    def on():
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "config"))
+        return str(tmp_path / "config")
+    yield on
+    assert not (tmp_path / "ran").exists()
 
 
 @pytest.fixture
@@ -52,7 +73,10 @@ def _damage(git, sha):
 
 # --- reading and writing ----------------------------------------------------------------------
 
-def test_what_is_written_is_read(git):
+@pytest.mark.parametrize("settings", [False, True], ids=["plain", "odd"])
+def test_what_is_written_is_read(git, odd, settings):
+    if settings:
+        git.env["GIT_CONFIG_GLOBAL"] = odd()
     files = {"a.md": b"a\r\nb\r\n", 'docs/Prüf "1".md': b"", "b.bin": bytes(range(256)) * 99,
              "docs/\udcff\n.txt": b"\0\n", "-x": b"100644\n"}
     a = one(git, files)
@@ -176,34 +200,32 @@ def _team(h):
     return a, b
 
 
-def test_the_users_settings_change_nothing(h, tmp_path, monkeypatch):
+def test_the_users_settings_change_nothing(h, odd):
     a, b = _team(h)
-    plain = h.merge(a, b)
-    hooks = tmp_path / "hooks"
-    hooks.mkdir()
-    for name in ("post-index-change", "reference-transaction", "pre-commit", "post-commit"):
-        (hooks / name).write_text(f"#!/bin/sh\necho ran > '{(tmp_path / 'ran').as_posix()}'\n")
-        (hooks / name).chmod(0o755)
-    (tmp_path / "attributes").write_text("* text eol=crlf merge=union working-tree-encoding=UTF-16\n")
-    (tmp_path / "config").write_text(ODD.format(
-        hooks=hooks.as_posix(), attributes=(tmp_path / "attributes").as_posix()))
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "config"))
-    odd = h.merge(a, b)
-    assert odd.entries == plain.entries and odd.plan.copies == plain.plan.copies != []
-    assert odd.message == plain.message
-    assert not (tmp_path / "ran").exists()
+    plain, before = h.merge(b, a), _beside_the_objects(h)
+    odd()
+    again = h.merge(b, a)
+    assert again.entries == plain.entries and again.plan.copies == plain.plan.copies != []
+    assert again.message == plain.message and _beside_the_objects(h) == before
+
+
+def _beside_the_objects(h):
+    h.git().close()                             # (all that ``h`` has to write is written)
+    top = Path(h.path)
+    return {p.relative_to(top).as_posix(): p.read_bytes() for p in top.rglob("*")
+            if p.is_file() and "objects" not in p.parts}
 
 
 def test_the_variables_of_a_hook_change_nothing(h, tmp_path, monkeypatch):
     """A ferroDAC that was started by a git has them: the way to that one's repository."""
     a, b = _team(h)
-    plain = h.merge(a, b)
+    plain = h.merge(b, a)
     for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_SHALLOW_FILE"):
         monkeypatch.setenv(name, str(tmp_path / "elsewhere"))
     monkeypatch.setenv("GIT_NAMESPACE", "x")
     monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
-    assert h.merge(a, b).entries == plain.entries
+    assert h.merge(b, a).entries == plain.entries
 
 
 def test_replaced_objects_are_one_pcs_view(h):
@@ -231,19 +253,12 @@ def test_objects_are_on_the_disk_before_a_branch_points_to_them(monkeypatch):
 def test_nothing_but_objects(h, tmp_path):
     """No index, no branch, no lock: whoever works in the folder does not notice a merge."""
     a, b = _team(h)
-    h.git().close()
-
-    def there():
-        top = Path(h.path)
-        return {p.relative_to(top).as_posix(): p.read_bytes() for p in top.rglob("*")
-                if p.is_file() and "objects" not in p.parts}
-    before = there()
-    temp = tmp_path / "temp"
+    before, temp = _beside_the_objects(h), tmp_path / "temp"
     temp.mkdir()
     with pytest.MonkeyPatch.context() as m:
         m.setattr("tempfile.tempdir", str(temp))
         h.merge(a, b)
-    assert there() == before and not [*temp.iterdir()]
+    assert _beside_the_objects(h) == before and not [*temp.iterdir()]
 
 
 # --- damaged, dead, or without an end ---------------------------------------------------------
@@ -318,12 +333,15 @@ def test_no_process_stays(h):
     assert all(p.poll() is not None for p in left) and not _readers()
 
 
-def test_a_command_that_does_not_end(git, monkeypatch):
-    """With the helper it has started, which holds its output open."""
-    began = time.monotonic()
+def test_a_command_that_does_not_end(git, tmp_path):
+    """It ends with the helper it has started, which holds its output open."""
+    began, where = time.monotonic(), tmp_path / "helper"
     with pytest.raises(subprocess.TimeoutExpired):
-        git.cmd("hang", config={"alias.hang": "!sleep 60"}, timeout=1.0)
+        git.cmd("hang", config={
+            "alias.hang": f"!echo $$ > '{where.as_posix()}'; sleep 60; true"}, timeout=1.0)
     assert time.monotonic() - began < 15
+    if sys.platform != "win32":                 # (there it is a number of the shell's own)
+        assert _gone(int(where.read_text()))
 
 
 def test_an_error_is_said_as_git_says_it(git):

@@ -314,11 +314,11 @@ def test_may_be_run_is_a_change_of_its_own(h):
     a = h.commit({"a.sh": ("100755", b"1\n"), "b.sh": ("100755", b"1\n"),
                   "c.bin": ("100755", b"\0A")}, o)
     b = h.commit({"a.sh": b"2\n", "c.bin": b"\0B"}, o, by="B")
-    m = h.merge(a, b)
-    assert m.entries["a.sh"][0] == m.entries["b.sh"][0] == m.entries["c.bin"][0] == "100755"
-    assert m.files["a.sh"] == b"2\n" and m.files["c.bin"] == b"\0A"
-    ((mode, _id),) = [e for r, e in m.entries.items() if r.startswith("conflicts/")]
-    assert mode == "100644"
+    for m, mine in ((h.merge(a, b), b"\0A"), (h.merge(b, a), b"\0B")):
+        assert m.entries["a.sh"][0] == m.entries["b.sh"][0] == m.entries["c.bin"][0] == "100755"
+        assert m.files["a.sh"] == b"2\n" and m.files["c.bin"] == mine
+        ((mode, _id),) = [e for r, e in m.entries.items() if r.startswith("conflicts/")]
+        assert mode == "100644"                 # (a copy is there to be read)
 
 
 def test_a_repository_in_a_folder(h, start):
@@ -341,7 +341,8 @@ def test_a_link_is_no_text(h, start):
 
 @pytest.mark.parametrize("name", [
     'docs/Prüfbericht "1".md', '"docs".md', "docs/a\tb.md", "docs/a:b.md", "docs/CON.md",
-    "docs/dot..md", "docs/git~1.md", "docs/a\\b.md", "docs/-n.md", "docs/ü" + "x" * 300 + ".md",
+    "docs/dot..md", "docs/git~1/n.md",
+    "docs/.g\u200cit/n.md", "docs/a\\b.md", "docs/-n.md", "docs/ü" + "x" * 300 + ".md",
     "docs/\udcff.md",                           # (a byte that is no UTF-8)
 ])
 def test_names_that_git_quotes_or_a_pc_cannot_have(h, name):
@@ -377,7 +378,7 @@ def test_the_name_of_a_copy(rel, name):
 
 
 @pytest.mark.parametrize("rel", [
-    "ü" * 200 + ".md", "/".join(["folder" * 9] * 9) + "/x.md", "a" * 90 + "/" + "b" * 90 + "/c",
+    "ü" * 200 + ".md", "Größe" * 9 + "/" + "x" * 200, "/".join(["folder" * 9] * 9) + "/x.md", "a" * 90 + "/" + "b" * 90 + "/c",
     "x." + "y" * 300, "." * 200, "docs/ . /  .md", "\U0001f600" * 60 + ".txt"])
 def test_the_name_of_a_copy_fits_on_every_disk(rel):
     name = copy_name(rel, "x" * 24 + " 2026-12-31 3dcbad9c")

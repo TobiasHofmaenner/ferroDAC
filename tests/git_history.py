@@ -34,8 +34,9 @@ class History:
         self.path, self.n = str(path), 0
         self.marks: dict = {}
         subprocess.run(["git", "init", "-q", "--bare", *how, self.path], check=True)
-        self.p = subprocess.Popen(["git", "-C", self.path, "fast-import", "--quiet"],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.p = subprocess.Popen(      # (it takes any name, as a hub does)
+            ["git", "-C", self.path, "-c", "core.protectNTFS=false", "-c", "core.protectHFS=false",
+             "fast-import", "--quiet"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def __enter__(self):
         return self

@@ -502,7 +502,7 @@ class _Merge:
                 return
         # Ours stays. In a first sync the other way round: the team's stays where all have it.
         stays, copied, i = (t, o, 0) if self.plan.first else (o, t, 1)
-        self.out[rel] = stays
+        self.out[rel] = (_mode(b, o, t), stays[1]) if _plain(o) and _plain(t) else stays
         self._copy(rel, copied, i)
 
     def _earlier(self, rel: str) -> str:
