@@ -10,9 +10,13 @@ import random
 import re
 import subprocess
 import sys
+import threading
+import time
+from datetime import datetime, timezone
 
 import pytest
 
+from ferrodac.core import gitnotes
 from ferrodac.core import recordmerge as R
 from ferrodac.core import recordstate as S
 from ferrodac.core.projectlock import LockTimeout, project_lock
@@ -289,6 +293,7 @@ def test_and_that_would_notice_what_is_not_safe(tmp_path, monkeypatch, what):
             None if os.path.basename(folder) == "layouts" else flush(folder)))
     elif what == "the journal":
         write = S.RecordStore.write
+        monkeypatch.setattr(S.RecordStore, "begin", lambda self, job: None)
         monkeypatch.setattr(S.RecordStore, "write", lambda self, kind, data: (
             None if kind == "taking" else write(self, kind, data)))
     elif what == "the base":
@@ -450,8 +455,8 @@ def test_only_what_the_merge_has_seen_is_replaced(pc):
     assert got == S.Put(moved={SECOND: b"edited since"})        # (gone already is as wanted)
     assert pc.files() == {**files, MAIN: b"new", SECOND: b"edited since", "layouts/N.json": b"n"}
     pc.store.put({MAIN: (b"new", None), "layouts/N.json": (b"n", None)})
-    assert MAIN not in pc.files()
-    assert os.listdir(os.path.join(pc.folder, ".git", "ferrodac")) == []
+    assert MAIN not in pc.files() and pc.store.marks() == {MAIN, "layouts/N.json"}
+    assert os.listdir(os.path.join(pc.folder, ".git", "ferrodac")) == ["deleted"]
 
 
 @pytest.mark.parametrize("rel", ["../x.json", "/etc/x.json", "layouts/../../x.json", ".git/config",
@@ -647,12 +652,16 @@ def test_layouts_that_something_else_took_away_are_no_deletion(pc, gone, then):
         assert set(pc.done[-1].changed + pc.done[-2].changed) == set(gone) and not pc.records.absent
 
 
+@pytest.mark.parametrize("noted", [False, True])
 @pytest.mark.parametrize("how", ["taken away", "by a git sync", "by some pull", "by the user"])
-def test_a_layout_that_goes_while_the_app_runs(pc, how):
+def test_a_layout_that_goes_while_the_app_runs(pc, how, noted):
     """By whoever deleted it, that goes up. If it was nobody, it does not: with a new link the
-    files are compared again, whatever is noted."""
+    files are compared again, whatever is noted. (``noted``: ferroDAC has noted deletions in
+    this folder before.)"""
     pc.start()
     pc.connect()
+    if noted:
+        pc.store.mark([SECOND] if how == "by the user" else [])
     pc.write({SECOND: None})
     if how == "by the user":
         pc.records.edited()
@@ -669,6 +678,84 @@ def test_a_layout_that_goes_while_the_app_runs(pc, how):
     pc.start()
     pc.connect()                            # and at the next start it is back
     assert (SECOND in pc.files()) == ("Second" in pc.hub["layouts"]) == (how == "taken away")
+
+
+def test_a_layout_that_was_taken_away_while_an_edit_is_unsent(pc):
+    """The edit goes up, the layout stays: ferroDAC notes what it deletes, so what is gone
+    without a note was not meant. And at the next start it is here again."""
+    pc.start()
+    pc.connect()
+    pc.store.mark([])
+    before = pc.files()
+    pc.write({SECOND: None})
+    pc.layout(lambda ps: ps[0].update(title="mine"))
+    pc.records.edited()
+    pc.settle()
+    assert titles(pc.hub)["bMain1"] == "mine" and "Second" in pc.hub["layouts"]
+    pc.hub = by_colleague(pc.hub, name="another record")
+    pc.records.heard(pc.hub)
+    pc.settle()
+    pc.start()
+    pc.connect()
+    assert "Second" in pc.hub["layouts"] and pc.files()[SECOND] == before[SECOND]
+
+
+@pytest.mark.parametrize("edit", [False, True])
+def test_a_deletion_by_git_that_the_app_did_not_get_to_tell(pc, edit):
+    """Git's merge has deleted a layout, and the app died before the lane knew. It was meant."""
+    pc.start()
+    pc.connect()
+    pc.store.mark([SECOND])
+    pc.write({SECOND: None})
+    pc.start()
+    if edit:
+        pc.records.edited()
+    pc.connect()
+    assert list(pc.hub["layouts"]) == ["Main"] and SECOND not in pc.files()
+
+
+def test_a_deletion_by_record_is_noted(pc):
+    """For git: without the note the next commit would take the layout for missing. Trying
+    whether this PC can have a name is no deletion."""
+    pc.start()
+    pc.connect()
+    assert pc.store.can_have("layouts/Other.json") and pc.store.marks() is None
+    pc.records.heard(wire({**pc.hub, "version": 6, "layouts": {"Main": pc.hub["layouts"]["Main"]}}))
+    real, there = os.remove, []
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(os, "remove", lambda path, **k: (
+            there.append(pc.store.marks()) if path.endswith("Second.json") else None,
+            real(path, **k)))
+        pc.records.work()
+    assert SECOND not in pc.files() and there == [{SECOND}]     # (noted before it went)
+
+
+def test_what_an_older_version_deleted_offline_is_noted_at_the_first_start(tmp_path):
+    """It notes only that there was an edit. From this start on it is as if this version had
+    deleted the layout, so what goes later does not count as meant because of it. Not so one
+    that this PC cannot have."""
+    rec = first_record()
+    rec["layouts"].update(main=rec["layouts"]["Second"], Third=rec["layouts"]["Second"])
+    pc = Pc(tmp_path, rec)
+    pc.write({SECOND: None, "layouts/main.json": None})
+    pc.write({MAIN: R.documents(pc.hub)[MAIN]})     # (on Windows that has just gone, too)
+    pc.store.write("offline", {"base": 5, "at": 0})
+    with Disk(tmp_path, fold=True):
+        pc.start()
+        assert pc.store.marks() == {SECOND}
+        pc.write({"layouts/Third.json": None})
+        pc.start()                                  # still offline
+        assert pc.store.marks() == {SECOND}
+        pc.connect()
+        assert sorted(pc.hub["layouts"]) == ["Main", "Third", "main"]
+        assert "layouts/Third.json" in pc.files()
+
+
+def test_without_an_edit_nothing_is_noted_at_the_first_start(pc):
+    """Then a version that notes nothing has not deleted it either."""
+    pc.write({SECOND: None})
+    pc.start()
+    assert pc.store.marks() is None
 
 
 def test_a_deletion_by_git_that_the_hub_did_not_answer(pc):
@@ -725,6 +812,145 @@ def test_it_waits_for_the_lock_and_comes_again(pc):
         t.join()
     pc.settle()
     assert json.loads(pc.files()["project.json"])["name"] == "x"
+
+
+# --- git's merge puts files in at the same time ----------------------------------------------------
+
+def git_begins(pc, ago=0.0):
+    """Git's journal: its merge is going into the folder since ``ago`` seconds."""
+    path = gitnotes.path(pc.folder, "merge.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("{}")
+    os.utime(path, (time.time() - ago,) * 2)
+    return path
+
+
+def test_a_record_does_not_begin_while_git_does(pc):
+    """Not even if git begins while the merge is worked out. It says so, and comes again."""
+    pc.start()
+    pc.connect()
+    before, took = pc.files(), []
+    with pytest.MonkeyPatch.context() as mp:
+        take_in = R.take_in
+        mp.setattr(R, "take_in", lambda *a: (took.append(git_begins(pc)), take_in(*a))[1])
+        pc.layout(lambda ps: ps[1].update(title="here, unsaid"))
+        before = pc.files()
+        pc.records.heard(by_colleague(pc.hub, lambda ps: ps[0].update(title="theirs")))
+        done = pc.records.work()
+    assert took and "git" in done.why and done.again > pc.now and not done.version
+    assert pc.files() == before and not pc.records.busy
+    assert not [n for n in os.listdir(os.path.dirname(pc.folder)) if "taking" in n]
+    os.remove(took[0])
+    pc.now = done.again
+    assert pc.records.work().version == 6 and titles(pc.files())["bMain1"] == "theirs"
+
+
+def test_looking_for_git_s_journal_and_writing_ours_is_one_hold(pc, monkeypatch):
+    """Else both look, both find nothing, and both begin."""
+    looked, lock = [], project_lock(pc.folder)
+
+    def look(path):
+        got = []                            # what another thread can do at this moment
+        other = threading.Thread(target=lambda: got.append(lock._take(0.01) and not lock._give()))
+        other.start()
+        other.join()
+        looked.append((os.path.basename(path), got, os.path.exists(f"{pc.folder}.taking")))
+        return False
+    monkeypatch.setattr(gitnotes, "at_work", look)
+    replace, held = os.replace, []
+
+    def spy(src, dst):
+        if str(dst).endswith(".taking"):
+            held.append(lock._owner == threading.get_ident())
+        replace(src, dst)
+    monkeypatch.setattr(os, "replace", spy)
+    pc.start()
+    pc.records.link(True)
+    pc.records.heard(by_colleague(pc.hub, name="x"))
+    assert pc.records.work().version == 6
+    assert looked == [("merge.json", [False], False)] and held == [True]
+
+
+def test_an_old_journal_of_git_stops_nobody(pc):
+    """It waits for a file that another program holds, or for a git that is gone. Nor does a
+    new one stop what a record has begun."""
+    pc.start()
+    pc.connect()
+    git_begins(pc, ago=61)
+    with Disk(os.path.dirname(os.path.dirname(pc.folder))) as disk:
+        disk.held = {os.path.join(pc.folder, "project.json")}
+        pc.records.heard(by_colleague(pc.hub, name="six"))
+        assert pc.records.work().why and pc.records.busy
+        git_begins(pc)
+        disk.held = set()
+        assert pc.records.work().version == 6 and not pc.records.busy
+
+
+# --- the records git's merge asks for ----------------------------------------------------------------
+
+def versions(known):
+    return [k[0] for k in known]
+
+
+def test_git_can_ask_for_the_records_this_pc_has_heard_of(pc):
+    """Also for those that were overtaken before they went in. After a restart: the last one."""
+    pc.start()
+    assert versions(pc.records.known) == [5]
+    pc.records.link(True)
+    rec = pc.hub
+    for n in range(3):
+        rec = by_colleague(rec, lambda ps, n=n: ps[0].update(title=f"t{n}"))
+        first = pc.records.known
+        pc.records.heard(rec)
+        assert versions(first) == [*range(5, 6 + n)]        # (another thread may be reading it)
+    assert pc.records.work().version == 8
+    known = pc.records.known
+    assert versions(known) == [5, 6, 7, 8]
+    assert [titles(docs)["bMain1"] for *_x, docs in known[1:]] == ["t0", "t1", "t2"]
+    assert known[-1] == (8, datetime(2026, 12, 25, 10, tzinfo=timezone.utc).timestamp(),
+                         R.documents(rec))
+    assert known[-1][2][SECOND] is known[0][2][SECOND]      # (in memory once)
+    pc.records.heard(rec)                   # sent again with a new link
+    assert versions(pc.records.known) == [5, 6, 7, 8]
+    pc.start()
+    assert versions(pc.records.known) == [8]
+
+
+def test_it_remembers_the_last_ones(pc):
+    pc.start()
+    rec = pc.hub
+    for _ in range(30):
+        pc.records.heard(rec := by_colleague(rec, name="x"))
+    assert versions(pc.records.known) == [*range(16, 36)]
+
+
+def test_a_hub_that_starts_again_with_smaller_numbers(pc):
+    """What it counted before is not what it means by those numbers now."""
+    pc.start()
+    pc.records.heard(six := by_colleague(pc.hub, name="six"))
+    pc.records.heard(by_colleague(six, name="seven"))
+    pc.records.heard({**six, "name": "another six", "modified": "2026-12-26T10:00:00+00:00"})
+    assert versions(pc.records.known) == [5, 6]
+    assert b"another six" in pc.records.known[-1][2]["project.json"]
+
+
+@pytest.mark.parametrize("stamp", ["", "yesterday"])
+def test_a_record_without_a_time_does_not_stop_anything(pc, stamp):
+    pc.start()
+    pc.connect()
+    pc.records.heard({**by_colleague(pc.hub, name="six"), "modified": stamp})
+    assert pc.records.known[-1][:2] == (6, 0.0) and pc.records.work().version == 6
+
+
+def test_the_record_a_crash_has_interrupted_is_known(pc):
+    pc.start()
+    pc.records.heard(by_colleague(pc.hub, name="six"))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(S.RecordStore, "put", lambda self, changes: (_ for _ in ()).throw(OSError(5, "x")))
+        assert pc.records.work().why
+    pc.start()
+    assert pc.records.busy and versions(pc.records.known) == [5, 6]
 
 
 def test_it_works_on_a_real_clone(tmp_path):

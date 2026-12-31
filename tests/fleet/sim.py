@@ -183,7 +183,7 @@ class MemStore:
     store: the same fleet gives the same result on both."""
 
     def __init__(self, sim, files, notes):
-        self.sim, self.files, self.notes = sim, files, notes
+        self.sim, self.files, self.notes, self.marked = sim, files, notes, None
         self.fuse, self.held, self.before_put = None, {}, None
         self.backup, self.moved, self.folder = False, 0, "a simulated folder"
 
@@ -222,16 +222,26 @@ class MemStore:
             else:
                 self._step()
                 if new is None:
+                    self.mark([rel])
                     del self.files[rel]
                 else:
                     self.files[rel] = new
         return got
+
+    def marks(self):
+        return self.marked
+
+    def mark(self, files):
+        self.marked = (self.marked or set()).union(files)
 
     def keep(self, rel, data):
         return f"aside/{rel}"
 
     def note(self, kind):
         return self.notes.get(kind)
+
+    def begin(self, job):
+        self.write("taking", job)
 
     def write(self, kind, data):
         self._step()
@@ -391,6 +401,8 @@ class Bench15:
     def put(self, files):
         if self.o["crlf"] and int(self.name[1:]) % 2 == 0:
             files = {r: v.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n") for r, v in files.items()}
+        if gone := self.store.files.keys() - files.keys():
+            self.store.mark(gone)           # (as the app does, and git's merge)
         self.store.files = dict(files)
 
     def edited(self):

@@ -20,6 +20,7 @@ pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
 from hanging_hub import StallProbe
 from projects_hub import ProjectsHub, pump
 
+from ferrodac.core import gitnotes
 from ferrodac.core.gitbin import GitProbe
 from ferrodac.core.projectgit import BACKUP_DIR, ProjectRepo
 from ferrodac.core.projectlock import project_lock
@@ -529,6 +530,24 @@ def test_the_first_edit_after_the_update_deletes_a_layout(qapp, pc, hub, monkeyp
     assert it.settled() and not os.path.exists(it.mgr.active.layout_path("Second"))
 
 
+@pytest.mark.parametrize("does", ["rename_layout", "delete_layout"])
+def test_a_layout_deleted_or_renamed_here_is_so_for_everybody(qapp, pc, hub, monkeypatch, does):
+    """In a folder where ferroDAC has noted a deletion before: one that is gone without being
+    noted would count as missing, stay in the record, and be back at the next start."""
+    from qtpy.QtWidgets import QInputDialog
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("Third", True))
+    it = connected(qapp, hub, pc())
+    gitnotes.deleted(it.folder, "layouts/of long ago.json")
+    it.w._switch_project(PID)
+    it.w._navigator_edit(does, {"path": it.mgr.active.layout_path("Second")})
+    left = ["Main", "Third"] if does == "rename_layout" else ["Main"]
+    assert pump(qapp, lambda: sorted(hub.record(PID)["layouts"]) == left)
+    assert it.settled()
+    it.w.close()
+    it = connected(qapp, hub, pc())
+    assert sorted(hub.record(PID)["layouts"]) == it.mgr.hub_copy(PID).layouts() == left
+
+
 def test_an_edit_while_the_project_is_looked_at(qapp, pc, hub, monkeypatch):
     """The look may have read the files before it: they are looked at again."""
     gate = Gate(monkeypatch, ProjectRecords, "work")
@@ -873,6 +892,47 @@ def test_no_git_sync_while_a_merge_is_half_in_the_folder(qapp, pc, hub, monkeypa
 
 
 # --- what the user is told -------------------------------------------------------------------------------------
+
+def test_git_can_ask_which_records_this_pc_has_heard_of(qapp, pc, hub, tmp_path):
+    """On its own thread, and while more of them come."""
+    it = pc()
+    assert it.settled()
+    first = it.r.known(it.folder)
+    assert [n for n, _at, _docs in first] == [5] and not it.r.known(str(tmp_path))
+    connected(qapp, hub, it)
+    asked, stop = [], threading.Event()
+
+    def git() -> None:
+        while not stop.is_set():
+            asked.append([n for n, _at, _docs in it.r.known(os.path.join(it.folder, ""))])
+            time.sleep(0.001)
+    t = threading.Thread(target=git)
+    t.start()
+    for n in range(3):
+        hub.colleague(PID, retitle(0, f"t{n}"))
+        assert pump(qapp, lambda n=n: titles(read(it, MAIN))[0] == f"t{n}")
+    stop.set()
+    t.join()
+    known = it.r.known(it.folder)
+    assert [n for n, _at, _docs in known] == [5, 6, 7, 8] and [5] in asked
+    assert titles(json.loads(known[-1][2][MAIN]))[0] == "t2" and len(first) == 1
+
+
+def test_a_record_that_comes_while_git_puts_files_in(qapp, pc, hub, monkeypatch):
+    """It goes in after that, and a wait of a moment is nothing to tell the user."""
+    it = connected(qapp, hub, pc())
+    monkeypatch.setattr(ProjectRecords, "RETRY", (0.05,))
+    journal = gitnotes.path(it.folder, "merge.json")
+    with open(journal, "w", encoding="utf-8") as fh:
+        fh.write("{}")
+    hub.colleague(PID, retitle(0, "by a colleague"))
+    assert pump(qapp, lambda: it.r._projects[PID].why)
+    assert "what git brought" in it.r._projects[PID].why and it.r.problem(PID) == ("", "")
+    assert titles(read(it, MAIN))[0] != "by a colleague" and not it.r.busy(PID)
+    os.remove(journal)
+    assert it.settled() and titles(read(it, MAIN))[0] == "by a colleague"
+    assert not [m for m in it.said if "waiting" in m]
+
 
 def test_a_question_is_said_once(qapp, pc, hub):
     """Both gave the same chart another title."""

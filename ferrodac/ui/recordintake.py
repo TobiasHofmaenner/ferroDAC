@@ -151,7 +151,9 @@ def _records(store: RecordStore, me: Side) -> ProjectRecords:
 def finish_open_merges(cache: str, me: Side) -> None:
     """At the start of the app, before anything reads the project folders in ``cache``: what a
     crash or a power cut has left half done there is carried on. Nobody else is at work yet,
-    and there is hardly ever anything to do, so it is done here and now. Never raises."""
+    and there is hardly ever anything to do, so it is done here and now. (A merge of git that
+    was interrupted, too, is carried on after this, by the first job of the git queue: it
+    finds what a record has changed, and merges.) Never raises."""
     try:
         names = [n for n in os.listdir(cache) if n.endswith(".taking")]
     except OSError:                             # no hub project here yet
@@ -314,6 +316,18 @@ class RecordIntake(QObject):
         git sync now."""
         p = self._projects.get(pid)
         return p is not None and p.busy
+
+    def known(self, folder: str) -> list:
+        """The last hub records of the project in ``folder`` that this PC has heard of, for
+        git's merge (``ProjectRecords.known``). Empty for one that is not merged, or not
+        looked at yet: then the note of the last record is all there is. (Any thread: a list
+        that was handed out never changes.)"""
+        folder = os.path.abspath(folder)
+        for p in list(self._projects.values()):
+            if p.store.folder == folder:
+                r = p.records
+                return r.known if r is not None else []
+        return []
 
     def problem(self, pid: str = "") -> "tuple[str, str]":
         """What keeps the records of ``pid`` from being taken in, for longer than a moment:

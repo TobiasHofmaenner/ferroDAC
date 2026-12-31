@@ -22,6 +22,7 @@ import shutil
 from dataclasses import dataclass
 
 from ..core.connectors import default_config_dir
+from ..core.projects import deleting
 from ._files import atomic_write, bundle_shas, companion_files, sha256_file
 from .contract import LIBRARY_DIR, ProcedureMeta, load_metadata
 
@@ -142,7 +143,9 @@ def library_differs(instance_path: str) -> bool:
 def remove_copy(path: str) -> None:
     """Delete a project copy and its companions (used when the last instance of a
     template is removed and the user asks to drop the file too)."""
-    for src, _rel in [(path, ""), *companion_files(path)]:
+    files = [path, *(src for src, _rel in companion_files(path))]
+    deleting(os.path.dirname(os.path.dirname(os.path.abspath(path))), *files)
+    for src in files:
         try:
             os.remove(src)
         except FileNotFoundError:

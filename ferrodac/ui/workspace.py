@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import itertools
 import logging
 import socket
 import threading
@@ -38,6 +39,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
@@ -52,6 +54,7 @@ from ..core.device import Sink, SinkKind
 from ..core.errors import report
 from ..core.markers import MarkerModel, SessionClock
 from ..core.reading import Reading, status_text
+from ..core.sharedstate.ids import is_unique, unique_id
 from ..core.sinkvalue import SinkValueError, coerce_sink_value, is_control_value
 from ..core.sourceid import compose_label, label_tail
 from ..analysis import PROCESSOR_TYPES
@@ -74,6 +77,14 @@ _SINK_DTYPE = {
 _KIND_FOR_DTYPE = {dt: kind for kind, dt in _SINK_DTYPE.items()}
 
 log = logging.getLogger("ferrodac.workspace")
+
+
+def _new_id(prefix: str) -> str:
+    """The id of a panel, detector or processor somebody makes here: like no other, on
+    any computer. (Up to 1.4.6 each computer counted: two that worked on one layout both
+    made a "chart-3", and a merge had to guess whether that was one chart or two. Such
+    ids stay as they are for ever.) What a user reads is counted: ``_next_title``."""
+    return unique_id(prefix, uuid4().hex)
 
 
 @dataclass(frozen=True)
@@ -595,20 +606,17 @@ class Dashboard(QObject):
         self._sources: dict[str, SourcePort] = {}
         self._sinks: dict[str, SinkPort] = {}
         self._routes: dict[str, set] = {}        # source_key -> set(sink_key)
-        self._counter = 0
         self.default_sink_id = None              # default chart panel id
         self.export_default = None               # project-wide plot-export spec; None=built-in
 
         # CV detectors (virtual sources reading a ROI of an image sink)
         self._detectors: dict[str, Detector] = {}
         self._det_lock = threading.Lock()
-        self._det_counter = 0
         self._cv: CVRunner | None = None
 
         # processors: data-plane transforms (trend cursors today; gas-composition
         # analyzer next) that consume a source and publish derived sources.
         self._processors: dict = {}
-        self._proc_counters: dict = {}
         # procedure instances (DESIGN §18.4) are owned by the app's ProcedureHost, not
         # the layout: the dashboard only PROJECTS their sink ports (kind "procedure",
         # key "proc/<pid>#<sink>") and hands a route on one to the host.
@@ -811,12 +819,9 @@ class Dashboard(QObject):
         if group and (not isinstance(host, GroupPanel) or cls is GroupPanel):
             raise ValueError(f"cannot place {kind!r} in group {group!r}")
         if pid is None:
-            self._counter += 1
-            pid = f"{kind}-{self._counter}"
-            title = title or f"{label} {self._counter}"
-        else:
-            title = title or pid
-            self._bump_counter(pid)
+            pid = _new_id(f"{kind}-")
+            title = title or self._next_title(label)
+        title = str(title or pid)            # (a file can say 12)
         panel = cls()
         panel.panel_id = pid
         panel.set_display_name(title)        # let panels show their name (slider…)
@@ -940,11 +945,19 @@ class Dashboard(QObject):
         """The id of the group box a panel is in, or None."""
         return self._group_of.get(pid)
 
-    def _bump_counter(self, pid: str) -> None:
-        """Keep the auto-id counter ahead of any restored panel id."""
-        tail = pid.rsplit("-", 1)[-1]
-        if tail.isdigit():
-            self._counter = max(self._counter, int(tail))
+    def _next_title(self, label: str) -> str:
+        """The title of a new panel until somebody names it: "Chart 3" is the third
+        panel, or one more than the highest number a title has here."""
+        numbers = [int(n) for p in self._panels.values()
+                   for word, _, n in [p.title.rpartition(" ")]
+                   if word == PANEL_TYPES[p.kind][0] and n.isdecimal()]
+        return f"{label} {max([len(self._panels), *numbers]) + 1}"
+
+    def add_first_chart(self) -> str:
+        """The chart of a dashboard in which nobody has made anything yet. The app adds
+        it by itself, on every computer, so it has the same id on all of them: two that
+        open a new project at the same time make one empty chart, not two."""
+        return self.add_panel("chart", pid="chart-1", title="Chart 1")
 
     def _configure_panel(self, panel: Panel) -> None:
         """Open the panel's settings dialog (the ⚙ on its title bar) and apply
@@ -1111,13 +1124,7 @@ class Dashboard(QObject):
     def add_detector(self, sink_key: str, name: str, roi: tuple,
                      parse_as: str = "float", on_fail: str = "nan",
                      did: str = None, **ocr) -> str:
-        if did is None:
-            self._det_counter += 1
-            did = f"det{self._det_counter}"
-        else:
-            tail = did[3:] if did.startswith("det") else ""
-            if tail.isdigit():
-                self._det_counter = max(self._det_counter, int(tail))
+        did = did or _new_id("det")
         sink = self._sinks.get(sink_key)
         panel = sink.panel if sink is not None else None
         det = Detector(id=did, name=name, sink_key=sink_key, roi=roi,
@@ -1238,19 +1245,10 @@ class Dashboard(QObject):
         route a source into (None = created blank), and its output ports as virtual
         sources you route onward."""
         cls = PROCESSOR_TYPES[kind]
-        if pid is None:
-            n = self._proc_counters.get(kind, 0) + 1
-            self._proc_counters[kind] = n
-            pid = f"{cls.id_prefix}{n}"
-        else:
-            tail = pid[len(cls.id_prefix):] if pid.startswith(cls.id_prefix) else ""
-            if tail.isdigit():
-                self._proc_counters[kind] = max(self._proc_counters.get(kind, 0),
-                                                int(tail))
+        pid = pid or _new_id(cls.id_prefix)
         proc = cls(pid, input_key, **params)
+        name = self._processor_name(cls, pid)
         self._processors[pid] = proc
-        suffix = pid[len(cls.id_prefix):] or pid
-        name = f"{cls.label} {suffix}".strip()
         # the input PORT — a sink that accepts the processor's input dtype (one source)
         in_key = self.processor_input_key(pid)
         self._sinks[in_key] = SinkPort(
@@ -1266,6 +1264,15 @@ class Dashboard(QObject):
         if input_key:                       # bound at creation → record it as a route too
             self.set_route(input_key, in_key, True)
         return pid
+
+    def _processor_name(self, cls, pid: str) -> str:
+        """What a processor's ports are listed under: "Gas composition 2". One with a
+        counted id (up to 1.4.6) shows its own number, any other the first free one.
+        Counted anew each time a layout opens, so nothing may refer to it."""
+        taken = {s.origin for s in self._sinks.values() if s.kind == "processor"}
+        own = [] if is_unique(pid) else [pid[len(cls.id_prefix):] or pid]
+        return next(name for n in itertools.chain(own, itertools.count(1))
+                    if (name := f"{cls.label} {n}".strip()) not in taken)
 
     def remove_processor(self, pid: str) -> None:
         proc = self._processors.pop(pid, None)
@@ -2615,7 +2622,11 @@ class Dashboard(QObject):
         def spawn(source_key=source_key):
             if source_key not in self._sources:
                 return
-            pid = self.add_panel("chart")
+            # Every computer that opens the layout gets here. So the id is made of what
+            # led here: they all make the same chart, not one each.
+            pid = unique_id("chart-", f"{sink_key} {source_key}")
+            if pid not in self._panels:
+                self.add_panel("chart", pid=pid, title=self._next_title("Chart"))
             self.set_route(source_key, pid, True)
             log.info("routing gate: %s didn't fit %s (different dimension) → new chart %s",
                      source_key, sink_key, pid)

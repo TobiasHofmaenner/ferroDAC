@@ -14,6 +14,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import time
 from typing import Any
 
@@ -412,7 +413,7 @@ class MainWindow(QMainWindow):
         self.chart_feed.attach(engine,
                                self.replay.bus if self.replay is not None else None,
                                is_derived=lambda k: self.dashboard.is_derived_key(k))
-        self.dashboard.add_panel("chart")
+        self.dashboard.add_first_chart()
         # Uncertainty bands (DESIGN §19.0): charts get a σ provider — reconstruct over the
         # window, with the per-source model timeline CACHED so a live redraw is pure numpy
         # and never reads the store lock on the hot path. The cache follows the store's
@@ -3968,6 +3969,9 @@ class MainWindow(QMainWindow):
             old = os.path.basename(pay["path"])
             name, ok = QInputDialog.getText(self, "Rename doc", "New name:", text=old)
             if ok and p.rename_doc(old, name):
+                for view in self._doc_views():        # (it follows, where it is open)
+                    view.moved(pay["path"], os.path.join(p.docs_dir, name.strip()))
+                self._refresh_doc_collab()
                 self._refresh_explorer()
         elif verb == "delete_doc":
             name = os.path.basename(pay["path"])
@@ -5204,6 +5208,7 @@ class MainWindow(QMainWindow):
         if not project_path or not rels:
             return []
         from ..core.media import MediaService
+        from ..core.projects import deleting
         referenced = set()
         for m in self.dashboard.markers.snapshot():
             pl = m.payload if isinstance(m.payload, dict) else {}
@@ -5220,6 +5225,7 @@ class MainWindow(QMainWindow):
             p = MediaService._contained(rel, project_path)
             if p is None or not os.path.abspath(p).startswith(media_root):
                 continue
+            deleting(project_path, p)
             try:
                 os.remove(p)
                 removed.append(rel)
@@ -6701,7 +6707,7 @@ class MainWindow(QMainWindow):
             problems = self._open_session_data({**session, "layout": {}}, wpath,
                                                geometry=geometry, devices=devices)
         if not self.dashboard.panels():
-            self.dashboard.add_panel("chart")      # a default chart to start from
+            self.dashboard.add_first_chart()
         if session is None:
             problems += self._arrange_fresh(None)
         path = p.layout_path("Default")
@@ -8222,6 +8228,11 @@ class MainWindow(QMainWindow):
                     fn()
             return step
 
+        def open_documents() -> None:
+            docs = sys.modules.get(f"{__package__}.docs")   # (none was ever shown: not there)
+            if docs is not None:
+                docs.save_open_documents()
+
         def session_autosave() -> None:
             self._arrangement_timer.stop()  # (this bench's arrangement: saved here)
             self._do_autosave()
@@ -8248,6 +8259,7 @@ class MainWindow(QMainWindow):
         return [
             # (set by main() only) a start from here on waits longer, and says why
             ("data folder lock", optional("folder_lock", "say_closing")),
+            ("open documents", open_documents),
             # cancel runs (bounded join) before the render FIFO, the tags save and
             # git stop
             ("procedures", optional("procedures", "shutdown")),

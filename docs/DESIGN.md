@@ -4315,7 +4315,9 @@ keep (8.6.7).
   like any new value. And what a merge fills in is no edit: it does not close a question.
 - **Ids counted per bench** (`chart-3`, up to 1.4.6): `ids.py` decides whether two are
   one chart, and gives the later one a new id of the form `chart-u` + 10 hex digits. The
-  `u` is there because the old counters read a tail of digits as a number.
+  `u` is there because the old counters read a tail of digits as a number. Since
+  2026-12-31 the app gives every new panel, detector and processor such an id
+  (`workspace._new_id`; 8.6.7), and what has a counted one keeps it for ever.
 - **An item with a new id is found again.** Whoever made it goes on calling it `chart-3`
   until the bench has the merge, and `chart-3` is somebody else's in the file it gets then.
   So the next merge first looks what became of the items of the base (`renumbered`); else
@@ -4347,7 +4349,7 @@ questions, given `changes`. Not promised:
   parts the other two changed may have been put together before or not;
 - when all three made the same counted id: "the same chart" is not transitive (A looks
   like B and B like C, but A not like C). Nothing is lost, but there may be one chart
-  more. Unique ids for new panels end that;
+  more. It takes three benches with 1.4.x: a new panel has an id of its own since;
 - when benches pull from each other without one shared branch: a chart that two merges give
   a new id at the same time, after different edits, can end up there twice;
 - a channel that one bench took out of a chart, or a chart out of a box, while another
@@ -4520,9 +4522,9 @@ changes that. But a merge could start a trusted script in a way nobody asked for
 - **A chart with two quantities.** Anna routes a pressure into an empty chart, Bob a
   voltage. Nobody's edit is lost, so nobody is asked. But a chart shows one quantity, so
   every bench that opens the layout makes a new chart for the other one by itself
-  (`_migrate_refused_route`), and the next merge finds two or three of them. The merge does
-  not know quantities. When new panels get unique ids, this one should get
-  `unique_id("chart-", chart + source)`: then all benches make the same.
+  (`_migrate_refused_route`). The merge does not know quantities. So the id of that chart
+  is made of the two it is about, `unique_id("chart-", chart + source)`: all benches make
+  the same. (Up to 1.4.6 each makes its own.)
 - **The dialog.** An alternative can name an item that is gone by now: a gauge asked
   whether it shows `cur/cur1` or a channel, and a third bench has deleted that cursor. The
   question stays, as nobody has answered it, but that alternative has to be shown as one
@@ -4545,8 +4547,14 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   same.
 - **An edit by 1.4.0 to 1.4.2 that meets no other** comes through byte for byte, and so
   without the arrangement. The app deals with that as before (8.5).
-- **Unique ids for new panels** make the rules for counted ids unnecessary, but they have
-  to stay while 1.4.x is in use.
+- **Unique ids for new panels** (built 2026-12-31) make the rules for counted ids
+  unnecessary, but they have to stay while 1.4.x is in use. A merge takes two items with
+  one unique id for one item. So what somebody makes gets a random id, and what the app
+  makes by itself on every bench gets one that they all arrive at: the chart for a second
+  quantity, the analysis of a gas composition panel, and the first chart of a new project,
+  which is still `chart-1`. Titles are counted as before ("Chart 3"), so two benches can
+  make two charts of that title; the merge keeps both. A processor has no title of its
+  own: "Gas composition 2" is counted each time a layout opens, and nothing refers to it.
 
 #### 8.6.8 Tests
 
@@ -4703,6 +4711,44 @@ in the future web client**.
 - **Phasing:** (1) `ProjectStore` + local backend (§8.1); (2) embedded editor,
   **solo** (edit/render, LaTeX, highlighting), reusable in the web client;
   (3) Yjs + Hocuspocus **collaboration** as a server-backend phase-2.
+
+**A save leaves in the file what came while somebody typed (decided 2026-12-31, 1.5.0).**
+The editor writes its whole text, 0.6 s after the last key. Up to 1.4.6 that took out what
+git, a colleague or another program had brought into the file since the editor last read
+it, and the next sync took it out for everybody.
+
+- **The page says from which text its own was made, and Python puts the three together**
+  (`docwrite.save_text`, with `sharedstate/text3.py`: lines, no git process, as it runs in
+  the GUI thread). The answer is what the file holds then, and the page takes it in if
+  nobody has typed on. If somebody has, the next save does the same again, so the page
+  needs no merge of its own. It holds the project's lock for that moment (§8.2), or git
+  could put a file in between the reading and the writing.
+- **The same line on both sides: the editor's stays,** as whoever types sees what is on the
+  screen. The file's version goes to `conflicts/` beside the project's other copies, and
+  the header says so. Only if a line of it is neither in the text nor in what the text was
+  made from: a copy with nothing new in it would be noise. Lines that both added at one
+  place, as at the end of a log, count as the same line until it is decided whether both
+  stay (`KEEP_BOTH_ADDITIONS`).
+- **What came in is no step of the undo history.** Ctrl+Z took a colleague's lines off the
+  page, and the next save out of the file. And it comes in as many small changes, not as
+  one large one: the cursor and an open selection stay where they are.
+- **A deleted file does not empty the page.** The page shows all there is of the document;
+  the header says "deleted", and with the next change the file is whole again.
+- **A save that failed is not forgotten:** the page goes on from a text that is not in the
+  file. So Python keeps the base of the first one that failed, and the page tries again
+  after 5 s, and when it closes.
+- **Closing waits for the page.** Closing a window, removing the panel or quitting within
+  0.6 s of the last key lost that text. Now the view goes when the page has saved, after a
+  second at most.
+- **In a live session** the file gets both, and the session does not take in by itself what
+  git brought: every member would do that, and the lines would be there once for each.
+  The *Reload from disk* button offers them. **Joining a session** is no edit: the hub keeps
+  the text of the last session, which can be older than the file. So the first save after
+  joining is made from the room's text. Without a git remote nothing else brings what the
+  others wrote, and the room's text replaces the file as before.
+
+`test_docwrite.py` has the save, `test_docs_save.py` the real page: a slow one, a file that
+changes at every letter, a full disk, a session that knows less than the file.
 
 ### 10.2 Plans — the experiment as an object (decided 2026-06-20)
 
