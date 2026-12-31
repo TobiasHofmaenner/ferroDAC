@@ -26,8 +26,7 @@ TEXT = b"".join(b"line %d\n" % i for i in range(12))
 @pytest.fixture(autouse=True)
 def git_isolated(tmp_path, monkeypatch):
     cfg = tmp_path / "gitconfig"
-    cfg.write_text("[user]\n\tname = t\n\temail = t@example.com\n[core]\n\tautocrlf = false\n"
-                   "[init]\n\tdefaultBranch = main\n")
+    cfg.write_text("[user]\n\tname = t\n\temail = t@example.com\n[core]\n\tautocrlf = false\n")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setattr(gitput, "HELD", (0.01, 0.01))
@@ -52,6 +51,7 @@ class Bench:
             self.path.mkdir()
             self.write(files)
             self.git.cmd("init", "-q")
+            self.git.cmd("symbolic-ref", "HEAD", "refs/heads/main")
             self.commit()
 
     def write(self, files):
