@@ -106,6 +106,14 @@ def _whole(folder):
             if p.is_file() and p.relative_to(folder).parts[0] not in (".git", "conflicts")}
 
 
+def _same(a, b):
+    """Two benches have the same. (On Windows a file that somebody has written with ``\\n`` comes
+    to the others with ``\\r\\n``, if git is set up as its installer does it.)"""
+    a, b = ({rel: raw.replace(b"\r\n", b"\n") for rel, raw in _whole(x).items()} for x in (a, b))
+    assert a == b
+    return True
+
+
 # -- the write joins the sync ---------------------------------------------------------
 #: (file, the colleague's version, the one written here, what becomes of the two)
 WRITES = {
@@ -147,7 +155,7 @@ def test_a_file_written_during_a_sync_joins_it(pair, monkeypatch, what, kind, wh
     for word in ("theirs", "mine", '"x"', '"y"') if both is None else ():
         assert (word in theirs + mine) == (word in _read(a, rel)), word
     monkeypatch.undo()
-    assert rb.sync().ok and _whole(b) == _whole(a)
+    assert rb.sync().ok and _same(a, b)
 
 
 def test_a_write_the_merge_does_not_touch_goes_along(pair, monkeypatch):
@@ -429,7 +437,7 @@ def test_the_first_sync_of_an_empty_folder(pair, tmp_path):
     res = rc.sync()
     assert res.ok and LAYOUT in res.pulled and not res.copies, res
     assert rc.head() == ra.head() and rc.current_branch() == "main" and not rc.is_dirty()
-    assert _whole(c) == _whole(a)
+    assert _same(a, c)
 
 
 @pytest.mark.parametrize("how", ["sync", "pull"])
@@ -559,7 +567,7 @@ def test_a_write_as_a_merge_with_a_conflict_goes_in(pair, monkeypatch, what, how
             assert sum(rel == r for r, *_ in res.copies) >= 1, res.copies
     else:                       # deleted, as a colleague's new version came: it is there again
         assert now in ("theirs\n", None)
-    assert ra.sync().ok and rb.sync().ok and _whole(a) == _whole(b)
+    assert ra.sync().ok and rb.sync().ok and _same(a, b)
 
 
 # -- a merge that fails ------------------------------------------------------------------

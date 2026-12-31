@@ -567,7 +567,8 @@ def test_no_file_is_deleted_in_git(bench):
     bench.put(bench.plan({rel: b"same\n"}))
     os.remove(bench.path / ".git" / "ferrodac" / "behind.json")
     bench.write({rel: b"same\n"})
-    assert not bench.put(bench.plan({rel: None})).behind and bench.read(rel) == b"same\n"
+    out = bench.put(bench.plan({rel: None}))
+    assert not out.behind and not out.merged_again and bench.read(rel) == b"same\n"
 
 
 def test_two_names_that_are_one_file_here(bench, tmp_path):

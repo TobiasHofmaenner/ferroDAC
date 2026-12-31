@@ -863,8 +863,9 @@ class Names:
 
     def has(self, rel: str) -> bool:
         """Whether the file is there by its own name. Where "main" and "Main" are the same file,
-        both can be opened, but only one is there."""
-        return bool(self._called(rel))
+        both can be opened, but only one is there. And what Windows would find by a name that
+        this PC cannot have is another file, with ".git /config" one of git's own."""
+        return can_have(rel) and bool(self._called(rel))
 
     def _called(self, rel: str) -> str:
         """The name by which the file is there, "" when it is not."""
