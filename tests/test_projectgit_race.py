@@ -16,6 +16,8 @@ import time
 
 import pytest
 
+from ferrodac.core import gitnotes
+
 LAYOUT = "layouts/Main.json"
 
 
@@ -764,6 +766,7 @@ def _put(folder, rel, text):
     if text is not None:
         _write(folder, rel, text)
     elif (folder / rel).exists():
+        gitnotes.deleted(str(folder), rel)              # as the app does
         (folder / rel).unlink()
 
 
