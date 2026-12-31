@@ -25,6 +25,7 @@ from ferrodac.core.projectgit import ProjectRepo
 from ferrodac.core.projectlock import ProjectLock
 from ferrodac.core.projects import ProjectManager
 from ferrodac.core.recordstate import ProjectRecords
+from ferrodac.store import retention
 from ferrodac.ui.projectsync import ProjectSyncService
 from tests.fleet.contents import PID, first_record
 from tests.harness.fleet_bench import records_idle
@@ -38,7 +39,9 @@ class Dies(BaseException):
 
 @pytest.fixture(autouse=True)
 def _quick(monkeypatch, tmp_path):
-    """Every wait of a real day is short, and there is no git configuration of this PC."""
+    """Every wait of a real day is short, the backup before the first sync does not ask for the
+    2 GB of free space that the data store needs, and no git configuration of this PC counts."""
+    monkeypatch.setattr(retention, "FLOOR_BYTES", 0)
     monkeypatch.setattr(ProjectRecords, "ANSWER", (0.05, 0.1))
     for name, value in {"SPREAD_S": 0.0, "TOUCH_COOLDOWN_S": 0.0, "RECORD_WAIT_S": 0.05,
                         "COMMIT_DEBOUNCE_MS": 50, "LATE_S": (0.3,)}.items():
