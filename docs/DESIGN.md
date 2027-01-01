@@ -1689,11 +1689,13 @@ merges"; `tests/test_screens_fleet.py` simulates that with real windows. The lim
   too.
 - *Questions have no dialog yet.* Who has opened the layout with a question in it and then
   sets the value answers it. Setting the value that counts already is no edit, so that does
-  not close it.
+  not close it. Whether a layout that somebody has deleted is to stay has no value: whoever has
+  opened it since and changes anything in it has answered that. (Its entry has `field` "" and no
+  `in_force`.) A question that a save raises while the app is closing is in the Log, and is told
+  again with the next record of the project.
 - *The screen does not follow* what colleagues change while a layout is open. It is shown when
   the layout is opened again. In a project without colleagues whose folder a sync program shares,
-  a start shows this machine's session, as before: there it takes opening the layout from the
-  navigator.
+  a start shows this machine's session, as before: there it takes *Open again* in the navigator.
 - *Taking back one's own edit is an edit.* Somebody changes a title that a colleague has changed
   too, without having seen that, and types the old one again: now the old one counts, the
   colleague's is kept beside it, and it is asked.
@@ -1709,6 +1711,10 @@ merges"; `tests/test_screens_fleet.py` simulates that with real windows. The lim
 - *A project without a repository on this PC* (no git, or a hub without it): a record replaces
   the files, as in 1.4.6. A save here merges all the same. What a record has replaced is kept
   beside the project when the layout is opened again.
+- *A layout that was renamed elsewhere* is found by its content. When a bench was offline while
+  a colleague changed the layout and then renamed it, its file never held that content: an edit
+  there brings the old name back beside the new one. The user is told that it had been deleted
+  or renamed, and it is asked.
 - *The order of a panel's channels* (`panel_order`) is not merged and not asked: this bench's
   counts where it has changed it, else the file's (§8.5.9).
 
@@ -2675,7 +2681,11 @@ rest (`core/layoutsave.py`, without Qt; the merge is §8.6's).
   is answered by whoever sets that value having seen it: on a screen that was opened with it,
   and only as long as it is open in the file as well. The base therefore has the questions, too,
   from the very bytes that were shown. Somebody who types on without having opened the layout
-  again answers nothing.
+  again answers nothing. *Open again*, or a double-click, on the open layout's row in the
+  navigator does that; window and devices stay (Q-A3 is about other layouts).
+- *The line that says so* in the status bar is often followed by others: the save belongs to a
+  Share, to Add layout or to a switch of the project, and a commit comes after it. It comes back
+  when those are gone, until it was on for 15 s (`LastingLine`).
 - *Beside `layout`* everything stays the file's: the arrangement and its restore (above),
   devices, unknown keys. `cursors`, from before 0.39, goes into `processors`, where the import
   puts it: it is read last, so a renamed cursor got its old name back at every opening.
@@ -2690,8 +2700,9 @@ rest (`core/layoutsave.py`, without Qt; the merge is §8.6's).
   what was merged just before it is replaced, and if it is another one by then, it is merged
   again: three times, then the save has failed, and the next one comes 1.5 s later. Only the
   second failure in a row is told.
-- *The file is gone.* If another layout of the project holds what it held, somebody has renamed
-  it: the dashboard goes on with that one and says so. Else it was deleted: without an edit here
+- *The file is gone.* If another layout of the project holds what it held last, also a
+  colleague's change that the screen does not show (`_layout_filed`), somebody has renamed it:
+  the dashboard goes on with that one and says so. Else it was deleted: without an edit here
   it stays deleted, with one it is written again, and asked about. In a solo project nobody can
   have said that it was deleted, so it is written again without a question, as before.
 
@@ -2712,7 +2723,8 @@ as this machine wrote it shows its session, and its next edit would take the col
 back. So the note says then that this machine last saw its own screen in the file (`shared`), and
 1.4.6 finds the file changed elsewhere and shows it. What was really written is in `file`, beside
 `merges`: whether records are merged into this project, and `missing`: a record has replaced or
-put back something that was written here. Then, and when the project's records are not merged,
+put back something that was written here (also when that happens while another project is open).
+Then, and when the project's records are not merged,
 the session is kept beside the project before the file is shown, as since 1.4.2.
 
 *Without a base* the whole screen is written, as up to 1.4.6: a new layout, one that the user
@@ -2723,7 +2735,10 @@ question says that.
 
 *An edit that is in no file* and would leave the screen with the next layout that is opened is
 kept beside the project (`hub_cache`, or `kept` in the data folder for a project that is not a
-hub's), and the notice names it. When that fails, the other layout is not opened.
+hub's), and the notice names it. When that fails, the other layout is not opened. Whether an edit
+is in the file is what the save says: a comparison with the screen would never find a plugin's
+live value there. A layout that the user has deleted himself is not kept. Such a copy is opened
+as a layout of the project, in any project, and is never written to.
 
 *What it costs* the window's thread, the whole autosave with its record handed on and
 `working.json` (the dev box, 2027-01-01, median of 15; 1.4.6's way in brackets):
@@ -2950,6 +2965,7 @@ project shows its file's arrangement and keeps 1.4.2's window and devices.
 | `working.json` unreadable (`_open_unreadable_session`) | the file | shared | kept | none requested |
 | The 1.4.2 catch-up within 120 s of an open (`_catch_up_open`, `_finish_open_on_delivery`) | as 1.4.2 | as at the open, with the file that arrived (a rename moves the record as above). Two more guards: an arrived key is adopted only when its `shared_at` is not later than the open, and only when no arrangement gesture was made since the open (the gesture is this bench's own then, and the content is still shown inside it); a later Share waits for the next open | kept | not requested |
 | File ▸ Open Layout and the navigator's Open, for a file in `layouts/` (`_open_layout`) | the file | local, else shared | **kept** (1.4.2 took the file's; Q-A3) | **not requested** (1.4.2 requested the file's; Q-A3) |
+| *Open again* on the open layout's row (`_open_from_navigator`, 1.5.0) | the file | as above | kept, in solo projects too | not requested, in solo projects too |
 | File ▸ Open of a file outside `layouts/` (a kept-aside copy), then bound by content | that file | that file's own blob; it becomes `local` of the layout it binds to | that file's, as 1.4.2 | that file's, as 1.4.2 |
 | File ▸ Add Layout… (the app's only "save as"; `save_session` has no callers), Save arrangement as new layout (§8.5.6) | live | the arrangement on screen becomes the new layout's shared arrangement | kept | – |
 | Delete the open layout (`_navigator_edit`) | as 1.4.2 | the next layout: local, else shared | kept | already active |

@@ -1046,16 +1046,19 @@ def test_a_kept_copy_is_opened_as_a_layout_of_the_project(make_window, tmp_path,
 
 def test_opening_the_open_layout_again_leaves_window_and_instruments(make_window, tmp_path, qapp,
                                                                     monkeypatch):
-    """Another layout of a project without colleagues brings its own. What the file says of this
-    one's can be older than what the user has switched off since."""
+    """In the navigator. Another layout of a project without colleagues brings its own, and so
+    does a file that somebody picks. What the file says of the open one's can be older than what
+    the user has switched off since."""
     s = Solo(make_window, tmp_path / "solo", qapp, "One", "Two")
     asked = []
     monkeypatch.setattr(s.w.manager, "request_devices", asked.append)
     monkeypatch.setattr(s.w, "restoreGeometry", asked.append)
-    s.w._open_layout(s.path("Two"))
+    s.w.navigator._open_item({"t": "layout", "path": s.path("Two"), "active": True})
     assert not asked
-    s.w._open_layout(s.path("One"))
+    s.w._open_layout(s.path("Two"))
     assert len(asked) == 2
+    s.w.navigator._open_item({"t": "layout", "path": s.path("One"), "active": False})
+    assert len(asked) == 4
 
 
 # -- a folder that another program syncs --------------------------------------------------------

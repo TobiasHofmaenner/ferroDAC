@@ -548,16 +548,19 @@ but what you change in that project waits as well, until the cause is gone. ferr
 on its own.
 
 **A layout that is open** does not show a colleague's change until you open it again, so nothing
-moves on your screen while you work. You can go on changing things: what they changed in the
-meantime stays, and everybody gets both. If you change the very thing that they have changed,
+moves on your screen while you work. To see it, double-click the layout in the Workspace tree, or
+choose **Open again** there. You can go on changing things before you do: what they changed in
+the meantime stays, and everybody gets both. If you change the very thing that they have changed,
 yours counts for now, and the status bar says so; the **Log** has theirs. To decide it for
 everybody, open the layout again and set that title, route or setting. What you deleted and they
-changed stays; open the layout again, and delete it once more if you still want to.
+changed stays; open the layout again, and delete it once more if you still want to. If they
+deleted the whole layout and you change it, it is back for everybody, and stays when one of you
+opens it again and goes on with it.
 
 If a layout cannot be saved, for example because another program holds its file open, the status
 bar says **Layout NOT autosaved**. ferroDAC tries again with your next change, and when you open
 the project again. If you open another layout before that, your screen is kept in a file first,
-and the status bar names it.
+and the status bar names it. **File ▸ Open Layout…** opens that file as a layout of the project.
 
 This needs git on your computer and ferroDAC 1.5 on **every** computer of the project. A
 colleague's 1.4 still loses some of their own changes, and now and then puts an old title or panel
@@ -585,12 +588,11 @@ whose dashboard was kept only on this computer gets it back as a new shared
 layout named after your computer, for example `Working_layout_LABOR_1`; open it
 on the other benches to see its chart names there. Deleting the layout you have
 open switches to the project's next layout. A layout a colleague renamed opens
-under its new name with your arrangement of it. If you change a layout that a colleague has
-deleted while you had it open, it is there again for everybody, and the status bar says so.
-A layout you add while the project is being synced with its shared repository is saved
-when the sync has finished; if the sync brought a layout of the same name, yours
-gets the next free name (for example "Bake 2"), and if you open another project
-before the sync ends, the status bar says the layout was not added.
+under its new name with your arrangement of it. A layout you add while the project is being
+synced with its shared repository is saved when the sync has finished; if the sync
+brought a layout of the same name, yours gets the next free name (for example
+"Bake 2"), and if you open another project before the sync ends, the status bar
+says the layout was not added.
 
 ## If something is off
 

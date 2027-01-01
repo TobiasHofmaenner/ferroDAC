@@ -772,7 +772,7 @@ class MainWindow(QMainWindow):
             activate=self._switch_project, create_local=self._add_project,
             create_hub=self._add_project_hub, reveal=self._reveal_project,
             share=self._share_project, clone=self._clone_hub_project,
-            open_layout=self._open_layout, reveal_path=self._reveal_path,
+            open_layout=self._open_from_navigator, reveal_path=self._reveal_path,
             curate=self._curate_sources, add_layout=self._on_add_layout,
             add_doc=self._add_doc, add_bookmark=self._add_bookmark,
             jump_window=self._jump_to_window, remove_bookmark=self._remove_bookmark,
@@ -7924,7 +7924,14 @@ class MainWindow(QMainWindow):
         logging.getLogger("ferrodac").warning("kept the saved session as %s", dest)
         return f"the saved file was kept as {os.path.basename(dest)}"
 
-    def _open_layout(self, path: str) -> None:
+    def _open_from_navigator(self, path: str) -> None:
+        """As File ▸ Open Layout. But the row of the open layout can be opened as well, for
+        what colleagues have changed in its file since; then the window and the devices stay
+        in any project. (In a solo project the file's list of them can be older than what the
+        user has switched off.)"""
+        self._open_layout(path, again=layoutsave.same_file(path, self._active_layout_path))
+
+    def _open_layout(self, path: str, *, again: bool = False) -> None:
         """Make `path` the active named layout: load it AND autosave edits back to
         it from now on (a layout behaves like a live document, not a snapshot). An
         edit or a gesture made within the autosave debounce is saved first, into
@@ -7936,8 +7943,7 @@ class MainWindow(QMainWindow):
         shared one; a solo project's layout restores the file's window and devices,
         as 1.4.2 did (a layout there can be a device set).
 
-        The layout that is open can be opened again: with what colleagues have changed
-        in its file since. This bench's window and devices stay, in any project.
+        ``again``: it is the open one, from the navigator (_open_from_navigator).
 
         In a HUB project a file from outside its layouts/ folder (another project's
         layout), and in any project a copy of this bench's dashboard that was kept aside
@@ -7975,7 +7981,6 @@ class MainWindow(QMainWindow):
             self._show_open_notice(" ".join(filter(None, (unsaved, notice))), problems)
             self._refresh_explorer()
             return
-        again = layoutsave.same_file(path, self._active_layout_path)
         self._active_layout_path = path
         left = 0
         if inside and (again or arr.has_colleagues(p)):   # this bench's window and devices
