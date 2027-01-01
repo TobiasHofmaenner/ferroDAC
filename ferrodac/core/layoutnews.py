@@ -30,7 +30,7 @@ from .layoutsave import SCHEMA, Seen
 from .sharedstate import answer, conflicts
 from .sharedstate.types import MISSING, Keyed, equal
 
-REL = "layouts/open.json"                   # (any name: only its kind counts)
+REL = "layouts/*.json"                      # (any name: only its kind counts)
 #: what an item is called when it is counted, by its kind; the other panels are "panel"
 _NOUNS = {"chart": "chart", "gauge": "gauge", "waterfall": "waterfall", "slider": "slider",
           "button": "button", "toggle": "toggle", "cursor": "trend cursor"}

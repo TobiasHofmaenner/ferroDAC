@@ -567,7 +567,7 @@ class _Merge:
             return m if all(v.value is MISSING or isinstance(v.value, needs)
                             for v in m.claims.values()) else None       # damaged
         base = None if b.value is MISSING else Claim(b.value)
-        base_mark = mark_of(b)
+        base_mark = conflicts.asks(mark_of(b))
         stands = [Stand(self.claim(i, c.value, at), not equal(c.value, b.value), mark_of(c),
                         self.sides[i].knows(conflicts.SINCE)) for i, c in enumerate((o, n))]
         claims = conflicts.weigh(base, base_mark, *stands)

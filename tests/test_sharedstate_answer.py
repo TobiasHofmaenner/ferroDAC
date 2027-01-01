@@ -190,6 +190,29 @@ def test_two_people_who_choose_differently_are_asked_about_it(anna, ben):
     assert not questions(LAYOUT, merge3(kind.schema, before, a, same, sides).value)
 
 
+def test_an_answered_question_is_none_for_whoever_goes_on_from_there():
+    """A record with the answer in it is the base of a PC, and the next record does not have
+    the answer any more. Nobody has decided anything with that: what is typed now is an edit
+    of the value that counts, and no second answer."""
+    kind, before = classify(LAYOUT), two_titles()
+    answered = decide(LAYOUT, before, TITLE, "Chamber")
+    plain = {k: v for k, v in answered.items() if k != CONFLICTS}
+    typed = changed(plain, sets("chart-1", title="Mine"))
+    sides = side("Anna", T0 + 900), side("Ben", T0 + 1000)
+    for docs in ((typed, plain), (plain, typed), (typed, answered)):
+        got = merge3(kind.schema, answered, *docs, sides).value
+        assert panel(got, "chart-1")["title"] == "Mine" and not questions(LAYOUT, got)
+    # the same with a deletion that was decided
+    kept = decide(LAYOUT, asked(LAYOUT, layout(), changed(layout(), without("chart-1")),
+                                changed(layout(), sets("chart-1", title="P main"))),
+                  "layout/panels[chart-1]", KEPT)
+    plain = {k: v for k, v in kept.items() if k != CONFLICTS}
+    gone = changed(plain, without("chart-1"))
+    got = merge3(kind.schema, kept, plain, gone, sides).value
+    assert not questions(LAYOUT, got) and "chart-1" not in {
+        p["id"] for p in got["layout"]["panels"]}
+
+
 def test_only_the_question_that_was_seen_is_answered():
     before = two_titles()
     entry, n = nth(LAYOUT, before, TITLE, "Chamber")

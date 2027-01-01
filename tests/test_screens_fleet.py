@@ -2,6 +2,9 @@
 what, having seen what (tests/fleet/ledger.py). Nothing may be lost, doubled or asked for
 nothing, and a question that was answered by somebody who had it on the screen is closed.
 
+In the second half people also answer in "Changes to decide" (``Answers``): then no value may
+count that nobody has chosen, and nobody is asked again about what was decided.
+
 The same hunt with a fault planted in the code must find it. Opt-in: ``-m fleet``, under a
 minute."""
 
@@ -17,12 +20,13 @@ from itertools import combinations
 
 import pytest
 
-from ferrodac.core import layoutsave
+from ferrodac.core import decisions, layoutsave
 from ferrodac.core import recordmerge as R
 from ferrodac.core.recordstate import ProjectRecords
-from tests.fleet.contents import layout_doc, open_marks, panel, tokens_of
+from ferrodac.ui.deciding import Deciding
+from tests.fleet.contents import charts, layout_doc, open_marks, panel, tokens_of
 from tests.fleet.ledger import Ledger
-from tests.harness.two_windows import Bench, Hub, meet
+from tests.harness.two_windows import Bench, Hub, meet, pump
 
 pytestmark = [pytest.mark.ui, pytest.mark.fleet]
 MAIN = "layouts/Main.json"
@@ -138,7 +142,8 @@ class Hunt:
             b.restart(killed=True)
             self.opened(b)
 
-    def end(self) -> Counter:
+    def settle(self) -> None:
+        """All are there, and nobody has anything new for anybody."""
         for b in self.benches:
             if not b.online:
                 b.connect()
@@ -146,6 +151,17 @@ class Hunt:
             for b in self.benches:
                 self.save(b)
             meet(*self.benches)
+
+    def end(self) -> Counter:
+        self.settle()
+        self.judge()
+        for b in self.benches:
+            b.reopen()
+            self.count["shown wrong"] += b.shown() != b.filed()
+            b.stop()
+        return self.count
+
+    def judge(self) -> None:
         all_files = [self.files(b) for b in self.benches]
         record = R.documents(self.hub.record)
         more = [m for f in [*all_files, record] for m in open_marks(f)]
@@ -161,20 +177,210 @@ class Hunt:
         self.count["asked for nothing"] = sum(len(q) > 1 and all(
             map(self.book.false_question, combinations(q, 2))) for q in asked)
         self.count["differ"] = sum(bool(R.news(f, self.hub.record)) for f in all_files)
+
+
+class Answers(Hunt):
+    """Somebody answers, too: one question or all of them, from a window that can be a moment
+    behind, chooses again, and sees it on his screen at once or a good while later. Nobody
+    has to have heard of what the others have chosen. ``hears`` False: what the hub answers
+    only arrives when a link comes back."""
+
+    def __init__(self, *args, hears: bool = True):
+        super().__init__(*args)
+        self.hears = hears
+        #: (place, its alternatives, the one that was chosen, by whom, the question), the last
+        #: of each PC
+        self.chosen: list = []
+        self.rows: dict = {}
+
+    def step(self) -> None:
         for b in self.benches:
-            b.reopen()
-            self.count["shown wrong"] += b.shown() != b.filed()
-            b.stop()
-        return self.count
+            self.follow(b)
+        if self.rng.random() < .25:
+            b = self.rng.choice(self.benches)
+            if self.decide(b, self.rng.random() < .25):
+                self.count["decided"] += 1
+        else:
+            super().step()
+
+    def follow(self, b) -> None:
+        """What the window ``b`` has now: a new start is a new one."""
+        d = b.w._deciding
+        if hasattr(d, "busy"):
+            return
+        d.busy, real = False, b.w._open_layout
+        d._at_work = lambda: "recording" if d.busy else ""
+
+        def opened(path, **how):
+            real(path, **how)
+            self.opened(b)
+        b.w._open_layout = opened
+        if not self.hears:
+            b.deliver = lambda n=None: Bench.deliver(b) if n is None else 0
+
+    def decide(self, b, all_of_them: bool, rest: bool = False) -> int:
+        """How many questions were answered. ``rest``: all that are left, and no mistakes."""
+        rng, d = self.rng, b.w._deciding
+        if rest or rng.random() < .5:
+            self.save(b)
+        had = self.rows.get(b.name)
+        lists = self.rows[b.name] = decisions.look(d.here(b.project), decisions.Cache())
+        if had is not None and not rest and rng.random() < .15:
+            lists = had                                 # (the window has not looked again yet)
+        questions = [*lists.mine, *lists.others]
+        if not questions:
+            return 0
+        d.busy = not rest and rng.random() < .3
+        places = {q.id: self.place(b, q) for q in questions}
+        if all_of_them:
+            did = d.keep_all(questions)
+            picks = [(q, did[q.id].chosen) for q in questions if did[q.id].ok]
+        else:
+            q = rng.choice(questions)
+            n = rng.choice([c.n for c in q.choices if c.possible])
+            before = self.files(b)
+            got = d.choose(q, n)
+            if got.ok and got.again and rng.random() < .3:
+                n = rng.choice([c.n for c in q.choices if c.possible and c.n != n])
+                got = d.choose_again(q, n)
+                assert got.ok, got.text                 # (nothing has happened in between)
+                self.count["chose again"] += 1
+            picks = [(q, n)] if got.ok else []
+            if got.ok and any(c.n == n and c.does == decisions.DELETE for c in q.choices):
+                self.deleted(b, places[q.id], before)
+        self.answered[b.name].clear()                   # (they were saved with it)
+        self.count["refused"] += not picks
+        for q, n in picks:
+            self.chose(b, q, n, places[q.id])
+        b.idle()
+        if not d.busy:
+            assert pump(b.qapp, cond=lambda: not d._unshown)
+        return len(picks)
+
+    def place(self, b, q) -> tuple:
+        """Which chart's what. (Two PCs can have given one name to two charts.)"""
+        pid = q.entry["field"].split("[")[1].split("]")[0]
+        birth = next(p["state"]["ylabel"] for p in charts(json.loads(b.raw())) if p["id"] == pid)
+        return ("title" if q.entry["field"].endswith("/title") else "panel", "Main", birth)
+
+    def chose(self, b, q, n: int, slot: tuple) -> None:
+        names = {c.n: {decisions.DELETE: "DEL", decisions.KEEP: "KEPT"}.get(
+            c.does, c.text.strip("“”")) for c in q.choices}
+        pick = names[n]
+        self.chosen = [c for c in self.chosen if (c[0], c[3]) != (slot, b.name)] + [
+            (slot, {*names.values()}, pick, b.name, self.claims(q.entry))]
+        for t in names.values():
+            tokens = {o[1] for o in self.book.ops if o[0] == slot and o[1].startswith("DEL")} \
+                if t == "DEL" else {t}
+            for token in tokens if t != "KEPT" else ():
+                (self.book.decided.discard if t == pick else self.book.decided.add)((slot, token))
+        self.saw[b.name] = [m for m in self.saw[b.name] if m["field"] != q.entry["field"]]
+
+    @staticmethod
+    def claims(entry: dict) -> set:
+        """The alternatives of a question: (what, when, which PC)."""
+        return {(t if t in ("DEL", "KEPT") else json.loads(t), v.get("at"), v.get("bench"))
+                for t, v in zip(tokens_of(entry), entry["values"], strict=True)}
+
+    def deleted(self, b, slot: tuple, before: dict) -> None:
+        """He has deleted the chart, and with it what was written there."""
+        token, title = f"DELT{next(self.tokens)}", ("title", *slot[1:])
+        self.book.answer(before, slot)
+        self.book.edit(slot, [slot[2]], token, b.name, time.time())
+        there = next(p["title"] for p in charts(json.loads(before[MAIN]))
+                     if p["state"]["ylabel"] == slot[2])
+        self.book.at[title, token] = self.book.known(title, [there])
+
+    def settle(self) -> None:
+        for b in self.benches:
+            self.follow(b)
+            b.w._deciding.busy = False
+        super().settle()
+        for b in self.benches:
+            self.follow(b)                              # (a link that came back)
+            assert pump(b.qapp, cond=lambda b=b: not b.w._deciding._unshown)
+        super().settle()
+
+    def end(self) -> Counter:
+        """Each answers something before he has heard of the others, then one the rest."""
+        self.settle()
+        self.judge()
+        self.check()
+        for b in self.benches:
+            self.decide(b, self.rng.random() < .5)
+        self.settle()
+        self.judge()
+        self.check()
+        b = self.rng.choice(self.benches)
+        while self.decide(b, self.rng.random() < .5, rest=True):
+            pass
+        self.settle()
+        self.check()
+        self.count["still open"] += sum(len(self.marks(x)) for x in self.benches)
+        self.signs()
+        return super().end()
+
+    def judge(self) -> None:
+        was = self.count.copy()
+        super().judge()
+        for k in ("lost", "twice", "asked for nothing", "differ"):
+            self.count[k] = max(self.count[k], was[k])
+
+    def check(self) -> None:
+        """What was decided counts, everywhere, and nobody is asked about it again."""
+        files = [b.raw() for b in self.benches]
+        self.count["not the same bytes"] += len({*files}) - 1
+        doc = json.loads(files[0])
+        now = {("title", "Main", p["state"]["ylabel"]): p["title"] for p in charts(doc)}
+        births = {p["id"]: p["state"]["ylabel"] for p in charts(doc)}
+        for slot, names, pick, _by, _claims in self.chosen:
+            others = {c[2] for c in self.chosen if c[0] == slot}
+            if slot[0] == "title" and now.get(slot) in names - others:
+                self.count["a value that nobody has chosen"] += 1
+                self.say(slot, names, pick, now.get(slot))
+        for m in self.marks(self.benches[0]):
+            path = m["field"].split("[")[1]
+            slot = ("title" if path.endswith("/title") else "panel", "Main",
+                    births.get(path.split("]")[0]))
+            asked = self.claims(m)
+            for where, names, pick, _by, claims in self.chosen:
+                # Two who chose differently are asked. So is who hears of an answer only after
+                # he has found the same two values himself: that is another question then, of
+                # another PC and another moment, and an answer does not know of it.
+                if where != slot or len({c[2] for c in self.chosen if c[0] == slot}) > 1 \
+                        or {v[0] for v in asked} - names:
+                    continue
+                again = any(v in claims for v in asked if v[0] != pick)
+                self.count["asked again" if again else "asked by two"] += 1
+                if again:
+                    self.say(slot, names, pick, asked)
+                break
+
+    def say(self, *what) -> None:
+        print("  !", *what, [c for c in self.chosen if c[0] == what[0]],
+              [o[:3] for o in self.book.ops if o[0][1:] == what[0][1:]])
+
+    def signs(self) -> None:
+        """Nothing is to decide any more: the sign is there when the screen shows something
+        else than the file, and only then."""
+        for b in self.benches:
+            d = b.w._deciding
+            d.look()
+            assert pump(b.qapp, cond=lambda d=d: not (
+                d._look_timer.isActive() or d._looking or d._again))
+            self.count["sign wrong"] += bool(d.news) != (b.shown() != b.filed())
+            self.count["signs"] += bool(d.news)
 
 
-WRONG = ("lost", "twice", "asked for nothing", "differ", "shown wrong", "answered and still open")
+WRONG = ("lost", "twice", "asked for nothing", "differ", "shown wrong", "answered and still open",
+         "a value that nobody has chosen", "asked again", "still open", "not the same bytes",
+         "sign wrong")
 
 
-def hunt(world, seeds, steps=40, benches=2) -> Counter:
+def hunt(world, seeds, steps=40, benches=2, kind=Hunt, **how) -> Counter:
     total, (qapp, make_window, tmp_path) = Counter(), world
     for seed in seeds:
-        h = Hunt(seed, qapp, make_window, tmp_path / f"{seed}-{benches}", benches)
+        h = kind(seed, qapp, make_window, tmp_path / f"{seed}-{benches}", benches, **how)
         for _ in range(steps):
             h.step()
         total += h.end()
@@ -185,6 +391,8 @@ def hunt(world, seeds, steps=40, benches=2) -> Counter:
 @pytest.fixture
 def world(qapp, make_window, tmp_path, monkeypatch):
     monkeypatch.setattr(ProjectRecords, "ANSWER", (0.02, 0.05))
+    for name in ("LOOK_MS", "SHOW_MS", "WAIT_MS"):
+        monkeypatch.setattr(Deciding, name, 1)
     return qapp, make_window, tmp_path
 
 
@@ -192,6 +400,12 @@ def test_edits_on_screens_that_are_behind(world):
     got = hunt(world, [11], 60, benches=3) + hunt(world, [21])
     assert not {k: got[k] for k in WRONG if got[k]}, got
     assert got["edits"] > 55 and got["asked"]
+
+
+def test_people_who_answer(world):
+    got = hunt(world, [1], 60, 3, Answers) + hunt(world, [2], 60, 3, Answers, hears=False)
+    assert not {k: got[k] for k in WRONG if got[k]}, got
+    assert got["decided"] > 5 and got["chose again"]
 
 
 def the_base_is_the_file(monkeypatch):
