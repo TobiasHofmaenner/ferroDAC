@@ -214,11 +214,12 @@ def _bytes(path: str) -> "bytes | None":
 # --- the base on the disk -------------------------------------------------------------------------
 
 def note(stem: str, seen: Seen, session: "str | None", held: "str | None",
-         wrote: bool, merges: bool) -> "dict | None":
+         wrote: bool, merges: bool, missing: bool = False) -> "dict | None":
     """What this machine's working session notes of the layout file ``stem`` (``BASE_KEY``), so
     that the next start has a base. ``session``: the canonical layout the session holds,
     ``held``: what the file held when it was last read or written here; ``wrote`` and
-    ``merges`` as in ``base_note``. The base is only written out when it is not the session's
+    ``merges`` as in ``base_note``, ``missing``: it is known already that not all of it is in
+    the file any more (``may_be_missing``). The base is only written out when it is not the session's
     own layout: when a save has failed."""
     out = base_note(stem, held, seen.key, wrote=wrote, merges=merges)
     if out is not None:
@@ -226,6 +227,8 @@ def note(stem: str, seen: Seen, session: "str | None", held: "str | None",
             out["screen"] = seen.layout
         if seen.marks:
             out["marks"] = [*seen.marks]
+        if missing:
+            out["missing"] = True
     return out
 
 
@@ -253,11 +256,11 @@ def seen_of(session: dict, stem: str, path: str, doc: "dict | None") -> "Seen | 
 
 
 def may_be_missing(session: dict, stem: str, doc: "dict | None") -> bool:
-    """Whether what this machine last wrote into the layout file may not be in ``doc``, what it
-    holds now, because a colleague's version has replaced it. Then the session is kept beside
-    the project before the file is shown in its place."""
+    """Whether something that was written into the layout file here may not be in ``doc``, what
+    it holds now, because a colleague's version has replaced it or put it back. Then the
+    session is kept beside the project before the file is shown in its place."""
     base = read_base(session, stem)
-    if base is None or base[2]:
+    if base is None or base[2] or session[BASE_KEY].get("missing"):
         return True
     kept = session[BASE_KEY]
     return "file" in kept and not kept.get("merges") and \

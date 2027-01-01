@@ -175,6 +175,8 @@ class RecordIntake(QObject):
     notice = Signal(str)                # … that must not be missed
     changed = Signal(str)               # what ``problem`` or ``busy`` say of a project
     files_changed = Signal(str, list)   # (project id, files): what a record has changed
+    put_back = Signal()                 # a record has put back a change made here in the layout
+    #                                     that is on screen (Done.undone)
 
     TOGETHER_MS = 100                   # the lists follow at most this often
     QUIET_S = 5.0                       # what holds a project up is no news before that, and
@@ -640,6 +642,9 @@ class RecordIntake(QObject):
         for rel, entry in done.gone:
             log.info("%s: the question about %s in %s is closed: %s", head,
                      entry.get("field"), rel, entry)
+        shown = self._open_layout(p.pid)
+        if any(rel == shown and path and path[0] == "layout" for rel, path, *_ in done.undone):
+            self.put_back.emit()
         if done.undone:
             self._tell_user(p, _UNDONE, "a colleague's version has put back "
                             f"{_n(len(done.undone), 'change', 'changes')} made here (see the "
