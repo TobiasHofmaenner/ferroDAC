@@ -20,7 +20,7 @@ import pytest
 from ferrodac.core import layoutsave
 from ferrodac.core import recordmerge as R
 from ferrodac.core.recordstate import ProjectRecords
-from tests.fleet.contents import layout_doc, open_marks, panel, slots, tokens_of
+from tests.fleet.contents import layout_doc, open_marks, panel, tokens_of
 from tests.fleet.ledger import Ledger
 from tests.harness.two_windows import Bench, Hub, meet
 
