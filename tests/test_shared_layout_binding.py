@@ -892,25 +892,26 @@ def _shared_rec(pid, layouts, version=1):
 def test_a_change_made_here_that_a_stale_publish_replaced_is_kept_aside(
         qapp, make_window, tmp_path, how):
     """Both benches have the project open (a normal lab day). A renames a chart and
-    it goes out; B still shows its older copy and makes an unrelated edit, so B's
-    autosave publishes its whole stale layout. A's next reopen (or restart) shows
-    the shared version — and keeps A's own rename aside first (A wrote it), named
-    in the status bar; before, A's rename was gone from A's screen and files."""
+    it goes out; B, a 1.4.x, still shows its older copy and makes an unrelated edit, so
+    B's autosave publishes its whole stale layout. The project has no repository on A, so
+    the record replaces A's file. A's next reopen (or restart) shows the shared version —
+    and keeps A's own rename aside first (A wrote it), named in the status bar; before,
+    A's rename was gone from A's screen and files."""
     hub = _ProjectsHub()
     hub.record = _shared_rec(PID, {"Main": _layout("Pressure")})
     a = _start(qapp, make_window, tmp_path / "A", hub)
-    b = _start(qapp, make_window, tmp_path / "B", hub)
     hub._outbox.append(hub.record)
     hub.deliver()
-    for w in (a, b):
-        w._shared_id = PID
-        w._switch_project(PID)
-        _autosave(w)
+    a._shared_id = PID
+    a._switch_project(PID)
+    _autosave(a)
     _rename_chart(a, "Pressure A")
     _autosave(a)
     hub.deliver()                                   # reaches B's disk, not B's screen
-    b.dashboard.add_panel("chart")                  # B: an unrelated edit
-    _autosave(b)
+    stale = _layout("Pressure")                     # B: an unrelated edit
+    stale["panels"].append({"id": "chart-2", "kind": "chart", "title": "Chart 2"})
+    hub.record = _shared_rec(PID, {"Main": stale}, hub.record["version"] + 1)
+    hub._outbox.append(hub.record)
     hub.deliver()
     assert hub.titles("Main") == ["Pressure", "Chart 2"]
     if how == "reopen":
@@ -924,6 +925,34 @@ def test_a_change_made_here_that_a_stale_publish_replaced_is_kept_aside(
     _autosave(a)
     assert _grep_kept(tmp_path / "A", "Pressure A") == [
         os.path.relpath(kept[0], str(tmp_path / "A"))]
+
+
+@pytest.mark.ui
+def test_a_bench_that_is_behind_publishes_only_its_own_change(qapp, make_window, tmp_path):
+    """The same day with two benches of this version, also without a repository: B's
+    unrelated edit leaves A's rename in the file, and nothing has to be kept aside."""
+    hub = _ProjectsHub()
+    hub.record = _shared_rec(PID, {"Main": _layout("Pressure")})
+    a = _start(qapp, make_window, tmp_path / "A", hub)
+    b = _start(qapp, make_window, tmp_path / "B", hub)
+    hub._outbox.append(hub.record)
+    hub.deliver()
+    for w in (a, b):
+        w._shared_id = PID
+        w._switch_project(PID)
+        _autosave(w)
+    _rename_chart(a, "Pressure A")
+    _autosave(a)
+    hub.deliver()                                   # reaches B's disk, not B's screen
+    b.dashboard.add_panel("chart")
+    _autosave(b)
+    hub.deliver()
+    assert hub.titles("Main") == ["Pressure A", "Chart 2"]
+    assert _shown(b) == ["Pressure", "Chart 2"], "nothing moves on B's screen"
+    for w in (a, b):
+        _reopen(w)
+        assert _shown(w) == ["Pressure A", "Chart 2"]
+    assert not _kept_aside(b._project_mgr.get(PID)), "the file is what B wrote there"
 
 
 @pytest.mark.ui

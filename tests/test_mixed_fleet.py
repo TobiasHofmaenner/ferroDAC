@@ -845,7 +845,7 @@ def _bookmarks(world):
     return [w["name"] for w in world.hub.record().get("windows") or []]
 
 
-TOLD = "need a decision", "needs a decision"
+TOLD = "meets a colleague's", "meet a colleague's"
 
 
 @pytest.mark.parametrize("old", ["1.4.0", "1.4.6"])
@@ -922,13 +922,10 @@ def test_a_1_4_x_bench_is_no_worse_off_beside_this_version(world, fleet_cache, t
     assert v == world.hub.record()["version"]
 
 
-@pytest.mark.xfail(raises=AssertionError, strict=True, reason=(
-    "an autosave writes the whole screen over the file, also what a colleague has changed "
-    "since the layout was opened: until saves are merged (DESIGN §8.2, What stays open)"))
 @pytest.mark.parametrize("what", ["a title", "a new chart"])
 def test_an_open_layout_leaves_a_colleague_s_changes(world, fleet_cache, what):
     """A and B, both of this version, have the same layout open, and nobody opens it again. B
-    edits another chart than A did."""
+    edits another chart than A did. (Up to 1.4.6 an autosave wrote the whole screen.)"""
     world.seed({"Main": SEED})
     a, b = (_start(world, name, fleet.CURRENT)[0] for name in "AB")
     _meet(a, b, sync=False)
@@ -952,8 +949,8 @@ def test_an_open_layout_leaves_a_colleague_s_changes(world, fleet_cache, what):
 
 def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache):
     """Two benches of this version give the same chart another title at the same time. The
-    newer one is in force everywhere, a 1.4.6 included, both of them say once that it needs
-    a decision, and the 1.4.6 hands the question on with what it writes itself. Who edits
+    newer one is in force everywhere, a 1.4.6 included, both of them say once that the
+    other one is kept, and the 1.4.6 hands the question on with what it writes itself. Who edits
     the title answers it, for everybody.
 
     A 1.4.0 drops the questions of a layout it opens. That counts as an answer, but both
@@ -977,8 +974,9 @@ def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache)
             assert fleet.titles({"session": doc})["chart-1"] == second
         for x in (a, b):
             said = [m for m in x.state()["messages"] if any(t in m for t in TOLD)]
-            assert said == ["Project “Shared bench”: 1 change meets a colleague's and needs "
-                            "a decision (see the Log)"], (x.name, said)
+            assert len(said) == 1 and said[0].startswith(
+                "Project “Shared bench”: 1 change meets a colleague's. One of the two counts "
+                "now, the other one is kept (see the Log)."), (x.name, said)
         sent = len(world.hub.published())
         _meet(a, b, *others, sync=False)    # and that was that
         assert len(world.hub.published()) == sent

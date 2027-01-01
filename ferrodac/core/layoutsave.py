@@ -92,11 +92,20 @@ class Saved:
     asked: list
 
 
-def merged(doc: "dict | None", seen: Seen, layout: dict, sides: "tuple[Side, Side]",
-           title: str) -> Saved:
-    """What was changed on the screen since ``seen``, put into the file ``doc`` (None: it was
-    deleted). ``layout``: the screen now. ``title``: what the user calls the layout."""
-    now = Seen.of(seen.path, layout)
+def merged(path: str, doc: "dict | None", seen: "Seen | None", layout: dict,
+           sides: "tuple[Side, Side]", title: str) -> Saved:
+    """What was changed on the screen since ``seen``, put into the layout file ``path``, which
+    holds ``doc`` (None: it was deleted). ``layout``: the screen now. ``title``: what the user
+    calls the layout.
+
+    Without a base (``seen`` None, or of another file) the file gets the whole screen, as up to
+    1.4.6: a new layout, one that the user replaces, one whose file could not be read and was
+    kept aside, and the first save of a project without colleagues after a 1.4.x has run here.
+    In a project with colleagues that cannot be: a layout that is opened without a base is
+    shown as the file has it (``ui/app.py``, ``_reopen_bound``)."""
+    now = Seen.of(path, layout)
+    if seen is None or not same_file(seen.path, path):
+        return Saved(now.layout, [*marks_of(doc)], replace(now, marks=marks_of(doc)), [])
     doc = without_legacy_keys(doc)
     # Everything beside the layout is the file's. In all three documents alike, so it cannot
     # differ; what a save changes there is not this function's (core/arrangement.py).
@@ -205,12 +214,13 @@ def _bytes(path: str) -> "bytes | None":
 # --- the base on the disk -------------------------------------------------------------------------
 
 def note(stem: str, seen: Seen, session: "str | None", held: "str | None",
-         wrote: bool) -> "dict | None":
+         wrote: bool, merges: bool) -> "dict | None":
     """What this machine's working session notes of the layout file ``stem`` (``BASE_KEY``), so
     that the next start has a base. ``session``: the canonical layout the session holds,
-    ``held``: what the file held when it was last read or written here. The base is only
-    written out when it is not the session's own layout: when a save has failed."""
-    out = base_note(stem, held, seen.key, wrote=wrote)
+    ``held``: what the file held when it was last read or written here; ``wrote`` and
+    ``merges`` as in ``base_note``. The base is only written out when it is not the session's
+    own layout: when a save has failed."""
+    out = base_note(stem, held, seen.key, wrote=wrote, merges=merges)
     if out is not None:
         if seen.key != session:
             out["screen"] = seen.layout
@@ -242,16 +252,13 @@ def seen_of(session: dict, stem: str, path: str, doc: "dict | None") -> "Seen | 
     return Seen.of(path, filed, marks) if there is not None and signature(there) == held else None
 
 
-def copy_first(session: dict, stem: str, doc: "dict | None", merges: bool) -> bool:
-    """Whether what this machine last wrote into the layout file may be missing from it, so
-    that the session is kept beside the project before the file is shown in its place. Not when
-    it has only read the file. ``merges``: a colleague's version is merged into the project's
-    files; where it replaces them (a project without a repository, any project up to 1.4.6), it
-    may have been made without knowing this machine's."""
+def may_be_missing(session: dict, stem: str, doc: "dict | None") -> bool:
+    """Whether what this machine last wrote into the layout file may not be in ``doc``, what it
+    holds now, because a colleague's version has replaced it. Then the session is kept beside
+    the project before the file is shown in its place."""
     base = read_base(session, stem)
-    if base is None:
+    if base is None or base[2]:
         return True
-    wrote = session[BASE_KEY].get("file")
-    if not isinstance(wrote, str):
-        return base[2]                              # an older version's note, or only read
-    return not merges and wrote != signature(safe_canonical((doc or {}).get("layout")))
+    kept = session[BASE_KEY]
+    return "file" in kept and not kept.get("merges") and \
+        kept["file"] != signature(safe_canonical((doc or {}).get("layout")))

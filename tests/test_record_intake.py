@@ -25,8 +25,9 @@ from ferrodac.core.gitbin import GitProbe
 from ferrodac.core.projectgit import BACKUP_DIR, ProjectRepo
 from ferrodac.core.projectlock import project_lock
 from ferrodac.core.projects import ProjectManager
-from ferrodac.core.recordstate import ProjectRecords, Put, RecordStore
+from ferrodac.core.recordstate import Done, ProjectRecords, Put, RecordStore
 from ferrodac.core.reserved import LAB_PROJECT_ID
+from ferrodac.ui import recordintake
 from ferrodac.ui.recordintake import WAITING, RecordIntake
 from tests.fleet.contents import PID, first_record
 from tests.harness.fleet_bench import records_idle
@@ -964,12 +965,42 @@ def test_a_question_is_said_once(qapp, pc, hub):
     it.w.hub.disconnect()
     retitle_here(it, 0, "mine")
     hub.colleague(PID, retitle(0, "by a colleague"))
-    text = "Project “n0”: 1 change meets a colleague's and needs a decision (see the Log)"
+    text = ("Project “n0”: 1 change meets a colleague's. One of the two counts now, the other "
+            "one is kept (see the Log). Whoever wants that one sets it; in a layout, after "
+            "opening it again")
     connected(qapp, hub, it)
     assert pump(qapp, lambda: text in it.said)
     hub.colleague(PID, retitle(1, "something else"))
     assert pump(qapp, lambda: titles(read(it, MAIN))[1] == "something else")
     assert it.settled() and it.said.count(text) == 1
+
+
+def test_a_question_that_a_save_has_raised_is_not_told_again(qapp, pc, hub):
+    """The save has said so itself (test_layout_merging_save.py)."""
+    it = connected(qapp, hub, pc())
+    it.w.hub.disconnect()
+    retitle_here(it, 0, "mine")
+    entry = {"field": "layout/panels[chart-0]/title", "values": [{"value": "a"}]}
+    it.r.told(PID, MAIN, [entry])
+    it.r.told("another", MAIN, [entry])
+    p = it.r._projects[PID]
+    it.r._say(p, Done(asked=[(MAIN, dict(entry))]))
+    assert p not in it.r._news.get(recordintake._ASKED, {})
+    it.r._say(p, Done(asked=[(MAIN, {**entry, "values": []})]))
+    assert p in it.r._news[recordintake._ASKED]
+
+
+def test_a_channel_of_the_open_layout_with_another_id_is_said(qapp, pc, hub):
+    """Two 1.4.x have counted to the same number."""
+    it = connected(qapp, hub, pc())
+    p = it.r._projects[PID]
+    done = Done(renamed={MAIN: {"panel": {"slider-5": "slider-u1", "chart-5": "chart-u2"}}})
+    it.r._say(p, done)
+    assert not it.r._news, "nobody has that layout open"
+    it.r._open_layout = lambda pid: MAIN if pid == PID else ""
+    it.r._say(p, done)
+    (line,) = it.r._news[recordintake._RENAMED][p]
+    assert "slider-5 is slider-u1." in line and "chart" not in line
 
 
 def test_what_there_is_to_say_of_many_projects_is_one_line(qapp, pc, hub):
@@ -986,11 +1017,11 @@ def test_what_there_is_to_say_of_many_projects_is_one_line(qapp, pc, hub):
     with open(os.path.join(it.folder, "layouts/Second.json"), "w") as fh:
         fh.write("{ half")
     connected(qapp, hub, it)
-    assert pump(qapp, lambda: any("decision" in m for m in it.said))
+    assert pump(qapp, lambda: any("colleague's" in m for m in it.said))
     pump(qapp, lambda: False, timeout=0.5)
-    (line,) = [m for m in it.said if "decision" in m or "set aside" in m]
-    assert line.startswith("7 projects: changes meet a colleague's and need a decision (see the "
-                           "Log): ")
+    (line,) = [m for m in it.said if "colleague's" in m or "set aside" in m]
+    assert line.startswith("7 projects: changes meet a colleague's, and both versions are kept "
+                           "(see the Log): ")
     assert " and 2 more. Project “n0”: a damaged version of layouts/Second.json" in line
 
 

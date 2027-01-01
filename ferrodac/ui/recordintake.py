@@ -44,6 +44,7 @@ from ..core.recordmerge import FOLLOWERS, PROJECT, SOURCES, is_layout
 from ..core.recordstate import Closed, Done, ProjectRecords, RecordStore, reason
 from ..core.reserved import is_reserved_project_id
 from ..core.sharedstate import Side
+from .syncnews import renumbered
 
 log = logging.getLogger("ferrodac.recordintake")
 
@@ -181,14 +182,17 @@ class RecordIntake(QObject):
 
     def __init__(self, tasks, git_ops, manager, hub, *, me: "Callable[[], Side]",
                  on_listed: Callable[..., None], identity: "Callable[[], Any]" = lambda: None,
-                 backup_args: "Callable[[str], dict]" = lambda _pid: {}, parent=None):
+                 backup_args: "Callable[[str], dict]" = lambda _pid: {},
+                 open_layout: "Callable[[str], str]" = lambda _pid: "", parent=None):
         """``me``: who works here, on which bench. ``on_listed(*pids)``: records of these
         projects are in (none: something else about the list). ``identity``: the author of
-        commits. ``backup_args(pid)``: where a backup goes (ProjectSyncService)."""
+        commits. ``backup_args(pid)``: where a backup goes (ProjectSyncService).
+        ``open_layout(pid)``: the project's layout file on screen, "layouts/Main.json"."""
         super().__init__(parent)
         self._tasks, self._git, self._mgr, self._hub = tasks, git_ops, manager, hub
         self._me, self._on_listed = me, on_listed
         self._identity, self._backup_args = identity, backup_args
+        self._open_layout = open_layout
         self._projects: dict = {}               # id -> _Project
         self._line: list = []                   # those that want a turn, in order
         self._running: "_Turn | None" = None
@@ -301,6 +305,12 @@ class RecordIntake(QObject):
             p.inbox.append(("closed", questions))
             self._queue(p)
             self._say(p, Done(gone=questions))
+
+    def told(self, pid: str, rel: str, questions: list) -> None:
+        """The user knows of these questions in a file: a save of his has raised them."""
+        p = self._projects.get(pid)
+        if p is not None:
+            p.said.update(_key((rel, entry)) for entry in questions)
 
     def removed(self, pid: str) -> None:
         """The project left the list here, or is made anew: a turn that runs changes nothing
@@ -611,17 +621,19 @@ class RecordIntake(QObject):
 
         def new(rows) -> list:
             """Of ``rows``, those the user has not been told of yet."""
-            keys = {json.dumps(row, sort_keys=True, default=str): row for row in rows}
+            keys = {_key(row): row for row in rows}
             out = [row for key, row in keys.items() if key not in p.said]
             p.said.update(keys)
             return out
         asked = new(done.asked)
         if asked:
             for rel, entry in asked:
-                log.info("%s: open question in %s: %s", head, rel, entry.get("field"))
+                log.info("%s: open question in %s: %s: %s", head, rel, entry.get("label")
+                         or entry.get("field"), entry.get("values"))
             self._tell_user(p, _ASKED, f"{_n(len(asked), 'change meets', 'changes meet')} a "
-                            f"colleague's and {'needs' if len(asked) == 1 else 'need'} a "
-                            "decision (see the Log)")
+                            f"colleague's. {_KEPT}")
+        for line in renumbered(done.renamed, self._open_layout(p.pid)):
+            self._tell_user(p, _RENAMED, line)
         for rel, path, ours, now in done.undone:
             log.info("%s: a record has put back %s in %s: %s, was %s here", head,
                      "/".join(map(str, path)), rel, now, ours)
@@ -713,13 +725,21 @@ class RecordIntake(QObject):
 
 
 #: what is said of several projects at once; the last three must not be missed
-_ASKED = "changes meet a colleague's and need a decision (see the Log)"
+_KEPT = ("One of the two counts now, the other one is kept (see the Log). Whoever wants that one "
+         "sets it; in a layout, after opening it again")
+_ASKED = "changes meet a colleague's, and both versions are kept (see the Log)"
+_RENAMED = "channels have new names (see the Log)"
 _UNDONE = "a colleague's version has put back changes made here (see the Log)"
 _GONE = "a colleague's version has closed open questions (see the Log)"
 _BACK = "the hub is back at an older state. What it lacks goes up again from here"
 _ABSENT = "this PC cannot store some layouts, colleagues keep them (see the Log)"
 _ASIDE = "damaged files were set aside (see the Log)"
-_KINDS = (_ASKED, _UNDONE, _GONE, _BACK, _ABSENT, _ASIDE)
+_KINDS = (_ASKED, _RENAMED, _UNDONE, _GONE, _BACK, _ABSENT, _ASIDE)
+
+
+def _key(row: Any) -> str:
+    """What was said, for ``_Project.said``."""
+    return json.dumps(row, sort_keys=True, default=str)
 
 
 def _some(names: list, most: int = 5) -> str:

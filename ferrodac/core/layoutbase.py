@@ -61,27 +61,29 @@ def signature(canonical: "str | None") -> "str | None":
 
 
 def base_note(stem: str, shared: "str | None", here: "str | None", *,
-              wrote: bool) -> "dict | None":
+              wrote: bool, merges: bool = False) -> "dict | None":
     """The note for the working session: the bound layout's file stem, the
     signature of the shared layout this machine last loaded or wrote there
     (``shared``, a canonical string) and of the dashboard's layout at that moment
     (``here``; None when unknown), and whether this machine wrote it there
     (``wrote``; False: it loaded it). None when ``shared`` is unknown.
 
+    ``merges``: colleagues' versions are merged into the file (since 1.5.0, in a project
+    with a repository). Then what was written here is in whatever the file holds later,
+    and no copy of it has to be kept: "wrote" is False.
+
     Since 1.5.0 a save leaves what colleagues have changed in the file, so what it wrote
     can hold more than the dashboard shows. Then "shared" is the dashboard's own signature
     and "wrote" is False: the next open, of any version since 1.4.2, finds the file
     changed elsewhere and shows it. (A 1.4.x that found it unchanged would show the
-    session, and its next edit would take the colleagues' changes back.) "file" is the
-    signature of what was really written; only this version reads it."""
+    session, and its next edit would take the colleagues' changes back.) "file", what was
+    written, and "merges" are for 1.5.0 then (``last_held``, core.layoutsave.may_be_missing)."""
     sig, mine = signature(shared), signature(here)
     if not stem or sig is None:
         return None
-    note = {"layout": stem, "shared": sig, "here": mine, "wrote": bool(wrote)}
-    if wrote:
-        note["file"] = sig
-        if mine not in (None, sig):
-            note.update(shared=mine, wrote=False)
+    note = {"layout": stem, "shared": sig, "here": mine, "wrote": bool(wrote and not merges)}
+    if wrote and mine not in (None, sig):
+        note.update(shared=mine, wrote=False, file=sig, merges=merges)
     return note
 
 
@@ -100,6 +102,14 @@ def read_base(data, stem: str):
     if not (isinstance(here, str) and _SIG.fullmatch(here)):
         here = None
     return shared, here, wrote if isinstance(wrote, bool) else True
+
+
+def last_held(data, stem: str) -> set:
+    """The signatures of what the bound layout's file held when this machine last loaded or
+    wrote it, as the note of the working session ``data`` has them: whoever finds a layout
+    of that content under another name has found the same one."""
+    base = read_base(data, stem)
+    return set() if base is None else {base[0], data[BASE_KEY].get("file")} - {None}
 
 
 @dataclass(frozen=True)

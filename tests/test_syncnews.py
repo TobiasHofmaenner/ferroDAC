@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 
 from ferrodac.core.projectgit import SyncResult
-from ferrodac.ui.syncnews import news
+from ferrodac.ui.syncnews import asked_at_save, news, renumbered
 
 BAR = 268                       # characters that fit in, in a window of 1600 pixels
 
@@ -38,14 +38,16 @@ def test_several_copies_and_questions_are_one_line():
         "Both sides had changed docs/note 0.md, docs/note 1.md, docs/note 2.md and 1 more. This "
         "PC's versions stay; the others are in conflicts/.",
         "In layout Main both sides had changed: title of the chart Pressure, unit. One value is "
-        "in force, the other is kept."]
-    assert len(" ".join(lines)) < BAR
+        "in force, the other is kept. Whoever wants that one opens the layout again and sets "
+        "it."]
+    assert all(len(line) < BAR for line in lines)       # (the end of both is in the log)
     assert say(copies=[(n, f"conflicts/{n}", None) for n in names[:2]]) == [
         "There were other versions of docs/note 0.md, docs/note 1.md already. They stay; this "
         "PC's are in conflicts/."]
     [line] = say(asked=[(f"layouts/{n}.json", "unit") for n in "ABCDE"])
     assert line == ("In layout A, layout B, layout C and 2 more both sides had changed the same "
-                    "values. One of each is in force, the others are kept.")
+                    "values. One of each is in force, the others are kept. Whoever wants one "
+                    "of those sets it; in a layout, after opening it again.")
     # of the two kinds there is one line each
     assert len(say(copies=copies + [(n, f"conflicts/{n}", None) for n in names[4:]])) == 2
 
@@ -76,3 +78,45 @@ def test_files_that_wait_for_different_reasons():
     assert [line.partition(". ")[0] for line in say(behind=held)] == [
         "a.csv, c.csv could not be replaced: Input/output error",
         "b.csv is open in another program, or write-protected"]
+
+
+def test_what_a_save_says_of_the_questions_it_has_raised():
+    """What counts now, that the other one is kept, and how somebody gets it."""
+    me, file = {"bench": "here", "by": "B"}, {"at": "2026-12-31T10:00:00Z", "commit": "v7"}
+    title = {"label": 'Chart "P" > title', "values": [{"value": "A1", **file},
+                                                      {"value": "B1", **me}]}
+    unit = {"label": 'Chart "P" > unit', "values": [{"deleted": True, **file},
+                                                    {"value": "Pa", **me}]}
+    there = {"label": 'Chart "Q"', "values": [{"deleted": True, **file}, {"kept": True, **me}]}
+    here = {"label": 'Chart "R"', "values": [{"kept": True, **file}, {"deleted": True, **me}]}
+    gone = {"label": 'Layout "Main"', "values": there["values"]}
+    assert asked_at_save("Main", []) == []
+    assert asked_at_save("Main", [title, unit]) == [
+        'In layout “Main” others had changed the same: Chart "P" > title, Chart "P" > unit. What '
+        "you set counts now, the other value is kept. Whoever wants that one opens the layout "
+        "again and sets it."]
+    assert asked_at_save("Main", [there]) == [
+        'Others had deleted this in layout “Main”: Chart "Q". You have changed it, so it is in '
+        "the layout again."]
+    assert asked_at_save("Main", [here]) == [
+        'Others had changed what you deleted in layout “Main”: Chart "R". So it stays. Whoever '
+        "does not want it opens the layout again and deletes it."]
+    assert asked_at_save("Main", [gone]) == [
+        "Others had deleted layout “Main”. You have changed it, so it is there again."]
+    assert len(asked_at_save("Main", [title, there, here])) == 3
+    assert asked_at_save(None, [{"field": "x", "values": 5}]), "never raises"
+
+
+def test_a_channel_with_another_name_is_said_of_the_layout_on_screen():
+    """It goes on recording under the old name, which is a colleague's now."""
+    main = {"panel": {"slider-5": "slider-u1", "chart-5": "chart-u2"}, "cursor": {"cur-3": "cur-u3"}}
+    renamed = {"layouts/Main.json": main, "layouts/Other.json": {"panel": {"button-1": "button-u"}}}
+    [line] = renumbered(renamed, "layouts/Main.json")
+    assert line == (
+        "In layout Main others had made channels of the same name. This PC's have a new one: "
+        "slider-5 is slider-u1, cur-3 is cur-u3. Until the layout is opened again, this PC goes "
+        "on recording under the old names.")
+    assert renumbered(renamed, "") == [] == renumbered({}, "layouts/Main.json")
+    assert renumbered({"layouts/Main.json": {"panel": {"chart-5": "x"}}}, "layouts/Main.json") == []
+    [line] = news(SyncResult(True, "Merged.", renamed=renamed), "", None, "layouts/Other.json")
+    assert "button-1 is button-u" in line and "a channel" in line

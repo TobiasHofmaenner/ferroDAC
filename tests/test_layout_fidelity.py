@@ -497,15 +497,11 @@ def test_dragging_a_splitter_schedules_an_autosave(qapp, make_window, tmp_path, 
     assert not w._autosave_timer.isActive()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Stays xfail by decision 5 (DESIGN §8.5.1): content that arrives while a layout is "
-    "open is shown at the next reopen, never re-applied to the dashboard on screen. A "
-    "newer version of the OPEN named layout arriving by git (_on_project_synced) or as "
-    "a hub record (Project.apply_record) is written to layouts/ but not loaded, and the "
-    "next autosave rewrites that file from the dashboard (1.4.2's reopen_choice keeps "
-    "a copy aside where it must)."))
 def test_an_arriving_version_of_the_open_layout_is_not_overwritten(
         qapp, make_window, tmp_path):
+    """Content that arrives while a layout is open is shown when it is opened again, never
+    on the dashboard somebody works on (DESIGN §8.5.1). The next autosave leaves it in the
+    file (an expected failure up to 1.4.6: it wrote the whole dashboard over it)."""
     w = make_window(app_dir=tmp_path / "app")
     w.show()
     _pump(qapp, 200)
@@ -750,16 +746,11 @@ def test_a_save_while_clamped_does_not_lose_the_ratios(qapp, make_window, tmp_pa
     assert max(abs(x - y) for x, y in zip(got, want, strict=True)) <= 1.0, (got, want)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Stays xfail by decision 5 and §8.2: in a LOCAL project this bench's session wins "
-    "at a restart. It restores working.json and re-binds the named layout that was "
-    "open at quit (_relink_active_layout) without reading that file, so a newer "
-    "version of it that arrived by git while the app was closed is not shown, and the "
-    "next edit here rewrites it from the working copy (hub projects compare with "
-    "core.layoutbase.reopen_choice instead). Since 1.4.3 a bare autosave no longer "
-    "rewrites a solo layout (Q-A6); an edit still does."))
 def test_a_layout_that_arrived_while_closed_is_not_overwritten_at_restart(
         qapp, make_window, tmp_path):
+    """In a local project this bench's session is shown at a restart, whatever has come
+    into the folder meanwhile (a git pull, a sync tool). Its next edit goes into what the
+    file holds (an expected failure up to 1.4.6: it rewrote the file)."""
     app_dir = tmp_path / "app"
     w = make_window(app_dir=app_dir)
     w.show()

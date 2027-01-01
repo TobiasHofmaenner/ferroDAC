@@ -14,14 +14,14 @@ from ..core.projectgit import SyncResult
 NAMED = 3                       # so many files or procedures are named, the others counted
 
 
-def news(res: SyncResult, folder: str, told: "set | None" = None) -> list:
+def news(res: SyncResult, folder: str, told: "set | None" = None, open_layout: str = "") -> list:
     """The sentences about ``res``, of the project in ``folder``. ``told``: what of it lasts and
     was said already, for example that a file is held open. It is said once, and ``told`` is
-    brought up to date."""
+    brought up to date. ``open_layout``: the layout file of the project that is on screen."""
     told = set() if told is None else told
     return [*res.notes, *_copies(res.copies), *_asked(res.asked), *_aside(res.aside),
             *_switched_off(res.switch_off, folder), *_missing(res.missing),
-            *_renumbered(res.renamed), *_behind(res, told)]
+            *renumbered(res.renamed, open_layout), *_behind(res, told)]
 
 
 def _copies(copies: list) -> list:
@@ -56,9 +56,45 @@ def _asked(asked: list) -> list:
         files.setdefault(rel, []).append(what)
     if len(files) > 1:                              # (one line, as above)
         return [f"In {some([_called(rel) for rel in files])} both sides had changed the same "
-                "values. One of each is in force, the others are kept."]
+                "values. One of each is in force, the others are kept. Whoever wants one "
+                "of those sets it; in a layout, after opening it again."]
     return [f"In {_called(rel)} both sides had changed: {some(what)}. One value is in force, the "
-            "other is kept." for rel, what in files.items()]
+            f"other is kept. {_SET_IT[rel.startswith('layouts/')]}" for rel, what in files.items()]
+
+
+#: how the other value comes into force, by whether it is one of a layout: that is on screen as
+#: it was when it was opened, and only who has seen a question can answer it
+_SET_IT = {True: "Whoever wants that one opens the layout again and sets it.",
+           False: "Whoever wants that one sets it."}
+
+
+def asked_at_save(name: "str | None", asked: list) -> list:
+    """The sentences about the questions a save has raised in the layout ``name``: ``asked``,
+    its new entries under ``_conflicts``. What was typed here counts; and an item that one side
+    deleted and the other changed stays, whoever did which."""
+    here, there, both = [], [], []
+    for entry in asked:
+        values = entry.get("values")
+        values = [v for v in values if isinstance(v, dict)] if isinstance(values, list) else []
+        gone = [v for v in values if v.get("deleted")]
+        what = entry.get("label") or entry.get("field")
+        if not gone or not any(v.get("kept") for v in values):
+            both.append(what)
+        elif any(v.get("bench") or v.get("by") for v in gone):
+            here.append(what)                       # (nobody knows who wrote the file)
+        else:
+            there.append(what)
+    layout = f"layout “{name}”"
+    return [line for rows, line in (
+        (both, f"In {layout} others had changed the same: {some(both)}. What you set counts now, "
+               f"the other value is kept. {_SET_IT[True]}"),
+        (there, f"Others had deleted {layout}. You have changed it, so it is there again."
+         if there == [f'Layout "{name}"'] else
+         f"Others had deleted this in {layout}: {some(there)}. You have changed it, so it is in "
+         "the layout again."),
+        (here, f"Others had changed what you deleted in {layout}: {some(here)}. So it stays. "
+               "Whoever does not want it opens the layout again and deletes it."))
+        if rows]
 
 
 def _aside(aside: list) -> list:
@@ -94,13 +130,25 @@ def _missing(files: list) -> list:
             f"{'It is' if one else 'They are'} put back."]
 
 
-def _renumbered(renamed: dict) -> list:
-    """Both sides had made something of the same name in a layout, and ours has another one now.
-    Said where values are recorded under the name: nobody can tell afterwards whose they are."""
-    return [f"In {_called(rel)} others had made {was}, too. This PC's is {now} now; what it has "
-            f"recorded so far stays under {was}."
-            for rel, spaces in renamed.items() for space, new in spaces.items()
-            for was, now in new.items() if space != "panel"]
+def renumbered(renamed: dict, open_layout: str) -> list:
+    """Others had made something of the same name in a layout, and ours has another one now
+    (``renamed``: {file: {what: {was: is}}}; only versions up to 1.4.6 count their items). Said of
+    the layout that is on screen, where values are recorded under the name: the screen goes on
+    under the old one, which means theirs now, and nobody could tell afterwards whose they are."""
+    names = [(was, now) for space, new in (renamed.get(open_layout) or {}).items()
+             for was, now in new.items() if space != "panel" or was.startswith(_CONTROLS)]
+    if not names:
+        return []
+    many = len(names) > 1
+    pairs = some([f"{was} is {now}" for was, now in names])
+    return [f"In {_called(open_layout)} others had made {'channels' if many else 'a channel'} of "
+            f"the same name. This PC's {'have' if many else 'has'} a new one: {pairs}. Until the "
+            "layout is opened again, this PC goes on recording under the old "
+            f"{'names' if many else 'name'}."]
+
+
+#: the panels that are a channel as well: a slider, a toggle, a button
+_CONTROLS = ("slider-", "toggle-", "button-")
 
 
 #: what lasts, by the kind of the note

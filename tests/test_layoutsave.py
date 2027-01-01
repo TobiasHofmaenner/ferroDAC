@@ -50,7 +50,7 @@ class Screen:
 
     def save(self, at=NOW, written=NOW - 60):
         was = self.file["doc"]
-        got = ls.merged(was, self.seen, self.layout, ls.sides(ME, was, written, at, 7), "Main")
+        got = ls.merged(PATH, was, self.seen, self.layout, ls.sides(ME, was, written, at, 7), "Main")
         self.seen = got.seen
         if got.layout is None:
             self.file["doc"] = None
@@ -177,6 +177,17 @@ def test_a_deleted_layout_comes_back_only_with_an_edit(file):
     assert titles(file)["1"] == "B1" and len(got.asked) == 1
     b.panel(1)["title"] = "B2"
     assert not b.save(at=NOW + 2, written=NOW).asked
+
+
+def test_without_a_base_the_file_gets_the_whole_screen(file):
+    """As up to 1.4.6. Another file's base is none."""
+    marks = [{"field": "f"}]
+    old = {**file["doc"], CONFLICTS: marks}
+    new = doc(chart(9))["layout"]
+    for seen in (None, ls.Seen.of(os.path.join("project", "layouts", "Other.json"), new)):
+        got = ls.merged(PATH, old, seen, new, ls.sides(ME, old, None, NOW, 1), "Main")
+        assert (got.layout, got.marks, got.asked) == (new, marks, [])
+        assert got.seen == ls.Seen.of(PATH, new, marks)
 
 
 def test_every_other_key_of_the_file_is_the_file_s(file):
@@ -316,11 +327,11 @@ def test_the_lock_is_waited_for_once(tmp_path):
 
 # --- the note in the working session --------------------------------------------------------------
 
-def session(layout, seen=None, held=None, wrote=True, stem="Main"):
+def session(layout, seen=None, held=None, wrote=True, merges=True, stem="Main"):
     out = {"active_layout": stem, "layout": layout}
     if seen is not None:
         out[BASE_KEY] = ls.note(stem, seen, safe_canonical(layout),
-                                held if held is not None else seen.key, wrote)
+                                held if held is not None else seen.key, wrote, merges)
     return json.loads(json.dumps(out))
 
 
@@ -408,26 +419,28 @@ def test_a_damaged_note_is_no_base_and_never_raises(file, damage):
     s[BASE_KEY].update(damage)
     got = ls.seen_of(s, "Main", PATH, None)
     assert got is None or got.layout == b.seen.layout
-    ls.copy_first(s, "Main", None, True)
+    ls.may_be_missing(s, "Main", None)
 
 
 def test_when_the_session_is_kept_beside_the_file(file):
-    base = file["doc"]["layout"]
-    seen = ls.Seen.of(PATH, base)
-    other = doc(chart(1, "theirs"))
-    wrote, read = session(base, seen), session(base, seen, wrote=False)
-    # where records are merged, what was written here is in the file, or was changed by
-    # somebody who had it
-    assert not ls.copy_first(wrote, "Main", other, True)
-    # where they replace the files, nobody knows
-    assert ls.copy_first(wrote, "Main", other, False)
-    assert not ls.copy_first(wrote, "Main", file["doc"], False), "it is what was written here"
-    assert not ls.copy_first(read, "Main", other, False)
-    # a 1.4.6 has written it: its records replaced files too
-    old = copy.deepcopy(wrote)
-    del old[BASE_KEY]["file"]
-    assert ls.copy_first(old, "Main", other, True)
-    assert ls.copy_first({"layout": base}, "Main", other, True)
+    """Where a colleague's record replaces the files (no repository; any project up to 1.4.6),
+    it may have been made without what was written here."""
+    b, a = Screen(file), Screen(file)
+    before = file["doc"]
+    theirs = doc(chart(1, "theirs"))
+    b.panel(1)["title"] = "B1"
+    b.save()
+    held = safe_canonical(file["doc"]["layout"])
+    assert ls.may_be_missing(session(b.layout, b.seen, held, merges=False), "Main", theirs)
+    assert not ls.may_be_missing(session(b.layout, b.seen, held), "Main", theirs)
+    a.panel(2)["title"] = "A2"
+    a.save()                                    # the file holds more than a's screen
+    s = session(a.layout, a.seen, safe_canonical(file["doc"]["layout"]), merges=False)
+    assert not ls.may_be_missing(s, "Main", file["doc"]), "it is what was written here"
+    assert ls.may_be_missing(s, "Main", theirs)
+    c = Screen({"doc": before})                 # has only read it
+    assert not ls.may_be_missing(session(c.layout, c.seen, wrote=False, merges=False), "Main", theirs)
+    assert ls.may_be_missing({"layout": before["layout"]}, "Main", theirs), "nobody knows"
 
 
 def test_the_base_belongs_to_one_file():

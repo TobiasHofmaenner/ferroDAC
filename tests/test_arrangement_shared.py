@@ -314,24 +314,18 @@ def test_a_missing_layout_file_comes_back_with_a_content_change_only(
     assert on_disk["arrangement"] == _key(K0)
 
 
-def test_a_layout_write_waits_for_a_running_sync(qapp, make_window, tmp_path):
-    """A sync merging on the git worker may be between its write and its commit: a
-    content write then would revert the merge. It waits for the sync's end and
-    runs then; working.json is written at once."""
+def test_a_layout_write_does_not_wait_for_a_running_sync(qapp, make_window, tmp_path):
+    """Up to 1.4.6 a sync wrote its merge over whatever stood in the folder, so a content
+    write waited for its end, and an edit just before the app was closed was in
+    working.json only. Since 1.5.0 the sync looks at each file again before it replaces
+    it, and the save merges (test_layout_merging_save.py has a real one)."""
     w, hub, p = _hub_bench(qapp, make_window, tmp_path, {"Main": _file(key=_key(K0))})
     path = p.layout_path("Main")
-    raw = open(path, "rb").read()
-    sync = w._project_sync
-    running = {PID}
-    sync.running = lambda pid: pid in running
+    w._project_sync.running = lambda pid: pid == PID
     _rename(w, "Renamed")
     _autosave(w)
-    _autosave(w)                                   # (waits once, not twice)
-    assert open(path, "rb").read() == raw and hub.published[w] == []
-    assert _read(p.working_path)["layout"]["panels"][0]["title"] == "Renamed"
-    running.clear()
-    sync.changed.emit(PID)                         # the sync's _done
     assert _read(path)["layout"]["panels"][0]["title"] == "Renamed"
+    assert _read(p.working_path)["layout"]["panels"][0]["title"] == "Renamed"
     assert len(hub.published[w]) == 1
 
 
