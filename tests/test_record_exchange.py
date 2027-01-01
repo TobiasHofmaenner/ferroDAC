@@ -10,6 +10,7 @@ import pytest
 
 from ferrodac.core import recordmerge as R
 from ferrodac.core import recordstate as S
+from ferrodac.core.sharedstate import conflicts
 from tests.fleet.contents import (
     charts,
     first_record,
@@ -143,18 +144,72 @@ def test_whoever_deletes_it_too(asked):
     assert not questions(w) and "bMain1" not in titles(w) and same(w)
 
 
-def test_a_question_that_is_taken_out_is_answered_and_the_others_say_so(fleet):
-    """As a dialog does that keeps the value in force, and as a 1.4.0 does without knowing."""
+@pytest.mark.parametrize("by", ["a person", "a 1.4.0"])
+def test_a_question_that_is_closed_for_the_value_in_force(fleet, by):
+    """Somebody keeps it as it is. Or a 1.4.0 that knows no questions writes the layout: then
+    nobody has chosen, and the others say so."""
     w, a, b = fleet(2)
+    change(a, lambda _ps, doc: doc.update(arrangement={"node": "panel"}))
+    w.sim.wait(60)
     title(a, 0, "A")
     title(b, 0, "B")
     w.sim.wait(60)
     (question,) = questions(w)
-    change(a, lambda _ps, doc: doc.pop("_conflicts"))
+
+    def close(_panels, doc):
+        del doc["_conflicts"]
+        if by == "a 1.4.0":
+            del doc["arrangement"]
+    change(a, close)
+    if by == "a person":                    # (the merge with an edit here is what looks alike)
+        title(b, 1, "beside it")
     w.sim.wait(60)
     assert not questions(w) and same(w) and not a.gone
-    (rel, entry), = b.gone                  # with both values, for the user to look up
-    assert (rel, entry["field"], *sorted(tokens_of(entry))) == question
+    if by == "a person":
+        assert not b.gone and "beside it" in titles(w).values()
+    else:                                   # with both values, for the user to look up
+        (rel, entry), = b.gone
+        assert (rel, entry["field"], *sorted(tokens_of(entry))) == question
+
+
+# --- whose question it is -----------------------------------------------------------------------------
+
+def with_a_value_of_mine(w):
+    """The benches that have the chip for the question in the file they all have. ("You" is the
+    PC's name in an entry; or the entry has no name, and the bench has noted it.)"""
+    out = []
+    for b in w.benches:
+        noted = b.store.note("asked") or []
+        for rel, m in open_marks(b.get()):
+            for c in conflicts.read({"_conflicts": [m]})[m["field"]].claims.values():
+                if c.bench == b.name or [rel, m["field"], c.key] in noted:
+                    assert c.bench in ("", b.name)
+                    out.append(b.name)
+    return sorted(out)
+
+
+@pytest.mark.parametrize("disturbed", [False, True])
+@pytest.mark.parametrize("seed", range(4))
+def test_with_three_pcs_the_two_that_disagree_have_the_question(fleet, seed, disturbed):
+    """A hub record does not say who made it. So of the two values one is nameless, and only
+    its own bench can tell."""
+    w, a, b, c = fleet(seed=seed)
+    title(a, 0, "A")
+    title(b, 0, "B")
+    if disturbed:                           # the third one publishes as well, at the same time
+        title(c, 1, "C")
+    w.sim.wait(60)
+    assert len(questions(w)) == 1 and same(w)
+    assert with_a_value_of_mine(w) == sorted((a.name, b.name))
+    title(c, 2, "beside it")                # … and it stays like that with the next records
+    w.sim.wait(60)
+    w.restart(a)                            # … and after a start
+    title(c, 3, "and after a start")
+    w.sim.wait(60)
+    assert len(questions(w)) == 1 and with_a_value_of_mine(w) == sorted((a.name, b.name))
+    title(a, 0, "decided")
+    w.sim.wait(60)
+    assert not questions(w) and not any(x.store.note("asked") for x in w.benches)
 
 
 # --- a file changes while a record is put in ---------------------------------------------------------

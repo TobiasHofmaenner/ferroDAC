@@ -770,6 +770,12 @@ class HubController(QObject):
                and time.monotonic() < end):
             time.sleep(0.01)
 
+    def project_taken(self, pid: str) -> int:
+        """The version of our last publish of a project, if the hub has answered that it has
+        taken it; else 0. (Any thread.)"""
+        sync = self._projsync
+        return sync.took(pid) if sync is not None else 0
+
     def _release_held(self, pid: str, token, kept: bool) -> None:
         held = self._held.get(pid)
         if held is None or held[0] is not token:

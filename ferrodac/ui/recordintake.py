@@ -385,11 +385,19 @@ class RecordIntake(QObject):
         for t in (self._timer, self._tell_timer, self._why_timer, self._news_timer):
             t.stop()
         cut_off = self._running
+        late = [p for p in self._projects.values() if _EDITED in p.inbox
+                or cut_off and cut_off.p is p and _EDITED in cut_off.events]
+        for p in late:
+            self._note_unsent(p)
+        if not self._up:
+            return
+        self._hub.await_projects_sent(end - time.monotonic())
         for p in self._projects.values():
-            if _EDITED in p.inbox or cut_off and cut_off.p is p and _EDITED in cut_off.events:
-                self._note_unsent(p)
-        if self._up:
-            self._hub.await_projects_sent(end - time.monotonic())
+            # (a turn that was cut off may still be at work in its project)
+            if p.records is not None and not (cut_off and cut_off.p is p):
+                p.records.closing(self._hub.project_taken(p.pid))
+                if p in late:               # (that was about the edit before this one)
+                    self._note_unsent(p)
 
     def _note_unsent(self, p: _Project) -> None:
         """An edit no turn gets to any more: the next start goes by this note."""

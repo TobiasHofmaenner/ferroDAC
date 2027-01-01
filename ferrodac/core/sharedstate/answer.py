@@ -109,7 +109,7 @@ def answer_again(schema: Node, doc: dict, entry: dict, n: int, who: Claim,
         if said is not KEPT:
             return equal(now, _with_defaults(at.node, at.key, said))
         return now is not MISSING and any(
-            m.in_force is MISSING or not edited(_leaf(at), m.in_force, now)
+            m.in_force is MISSING or not edited(node_at(at), m.in_force, now)
             for m in (mark, trace) if m)
     alternatives = [c for c, _ in possible(schema, doc, entry)]
     if not any(holds(c.value) for i, c in enumerate(alternatives) if i != n and was in (None, i)) \
@@ -124,7 +124,7 @@ def possible(schema: Node, doc: dict, entry: dict) -> "list[tuple[Claim, bool]]"
     the name of an item which is gone, and none in a place this version does not know."""
     mark = mark_of(entry)
     try:
-        node = _leaf(place(schema, doc, mark.path))
+        node = node_at(place(schema, doc, mark.path))
     except NotHere:
         node = None
     gone: Names = {space: _ButFor(ids) for space, ids in gone_items(schema, doc, {}).items()}
@@ -246,7 +246,7 @@ def _still(schema: Node, before: dict, now: dict, mark: Mark, gone: Names) -> tu
                 or isinstance(up.node, Map) and mentions(up.node, up.key, gone):
             return now, None
         up = up.up
-    leaf, value = _leaf(was), at.values[0]
+    leaf, value = node_at(was), at.values[0]
     left = {k: c for k, c in mark.claims.items() if not mentions(leaf, c.value, gone)}
     if len(left) < len(mark.claims):
         if not left:
@@ -270,8 +270,8 @@ def _after(at: str) -> str:
         return ""
 
 
-def _leaf(at: _Place) -> Node:
-    """The node of what stands in a place; of a ``single`` member it is a key of the map."""
+def node_at(at: _Place) -> Node:
+    """The node of what stands in a ``place``; of a ``single`` member it is a key of the map."""
     if at.up is None:
         return Value()
     return Value(follow=at.node.follow) if _is_single(at.node, at.key) \

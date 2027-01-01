@@ -49,7 +49,7 @@ from .projectgit import ProjectRepo, _atomic_write, _on_disk
 from .projectlock import LockTimeout, project_lock
 from .projects import _safe
 from .recordmerge import FOLLOWERS, PROJECT, SOURCES, VERSION, documents, is_layout
-from .sharedstate import Side, classify, dump, merge_file
+from .sharedstate import Side, classify, conflicts, dump, merge_file
 from .sharedstate.text import read
 from .wirecheck import contained
 
@@ -94,7 +94,10 @@ class RecordStore:
         sent      the record of our last publish, until it is answered
         taking    the journal of a merge that is being put into the folder
         mine      changes of ours that are watched, and
-        gone      what went away: both only for the user to look up
+        gone      what went away, and
+        asked     which values without a name, in the open questions of the files, were typed
+                  on this PC: (file, field, ``Claim.key``). All three are only there for the
+                  user to look up
     """
 
     PATIENCE = 0.5                          # s to wait for the lock of the folder
@@ -426,6 +429,7 @@ _SHAPES: dict[str, Callable[[Any], Any]] = {
     "taking": _journal,
     "mine": lambda n: [[rel, tuple(path), new, was, at] for rel, path, new, was, at in n],
     "gone": lambda n: [[rel, dict(entry), at] for rel, entry, at in n],
+    "asked": lambda n: [[str(rel), str(where), str(key)] for rel, where, key in n],
 }
 
 
@@ -512,6 +516,7 @@ class ProjectRecords:
         #: layouts that are left out of our publish on its way
         self.deleted = self._layouts().difference(documents(self.sent)) if self.sent else set()
         self.put_back = False               # to be tried with the next work: the absent ones
+        self.look = True                    # whether the questions in the files are others now
         if self.taking is None:             # (else half of a merge is in the folder)
             self._look_for_layouts(first)
 
@@ -573,10 +578,12 @@ class ProjectRecords:
         """The user changed something a record carries."""
         self.own, self.own_sent, self.own_at = True, False, self.wall()
         self.answers, self.due = 0, self.now()
+        self.look = True                    # (it may have been the answer to a question)
         self._try(self.store.write, "offline", {"base": self.note["version"], "at": self.own_at})
 
     def synced(self) -> None:
         """A git sync changed something that a record carries. (What it deleted is marked.)"""
+        self.look = True
         if self.due is None:
             self.due = self._soon()
 
@@ -605,6 +612,14 @@ class ProjectRecords:
         elif sent and rec["version"] >= sent["version"]:
             self.waiting = None             # somebody was faster
         self.new = rec
+
+    def closing(self, taken: int) -> None:
+        """The app closes. The hub has answered that it has our publish of version ``taken``,
+        and its record has not come back. Without this the next start could not tell whether
+        the hub has had it, and would ask about a value that somebody changed knowing ours."""
+        if self.taking is None and self.sent and \
+                self.note["version"] < self.sent["version"] == taken:
+            self._try(self._accepted, self.sent)
 
     def _know(self, rec: dict) -> None:
         """(A hub that was restored starts again with smaller numbers: what was above goes.)"""
@@ -636,6 +651,9 @@ class ProjectRecords:
                 self._put_in(done)
             if self.own:
                 self._count_ahead()
+            if self.look:
+                self._note_asked(self._read())
+                self.look = False
             if self.new is not None:
                 self._take_in(done)
             if self.put_back and self.absent:
@@ -703,8 +721,9 @@ class ProjectRecords:
         got.files[PROJECT] = dump(classify(PROJECT), {
             **meta, "version": rec["version"] + int(self.own)})
         done.aside = self._keep_aside(got.aside)
-        done.asked, done.gone = got.asked, merging.unanswered(files, got.files)
+        done.asked, done.gone = got.asked, merging.unanswered(files, got.files, docs)
         self._note_gone(done.gone)
+        self._note_asked(got.files, self._maybe(rec))   # (before ``_undone`` forgets them)
         if not done.went_back:
             done.undone = self._undone(docs, got.files)
         job = {"was": _name(self.note), "record": rec, "renamed": got.renamed,
@@ -905,6 +924,28 @@ class ProjectRecords:
         if len(left) != len(mine):
             self._try(self.store.write, "mine", left)
         return undone
+
+    def _note_asked(self, files: dict, maybe: "dict | None" = None) -> None:
+        """Which values of the open questions in ``files`` are ours, though they carry no name:
+        a hub record does not say who made it. It has to be looked up while it is known what
+        was typed here, and kept until the question is closed. ``maybe``: a publish of ours
+        that the hub may have taken without our hearing of it."""
+        had = self.store.note("asked") or []
+        typed = [*([rel, tuple(e["field"]), e.get("here")] for rel, e, _ in
+                   self.store.note("gone") or () if isinstance(e.get("field"), list)),
+                 *(self.store.note("mine") or ()),          # (of two, the later counts)
+                 *([rel, path, new] for (rel, path), (_, new) in (
+                     merging.changes(documents(self.note), documents(maybe)) if maybe else {}).items())]
+        now = []
+        for rel, entry in merging.open_questions(files):
+            mark = next(iter(conflicts.read({conflicts.KEY: [entry]}).values()))
+            nameless = {c.key for c in mark.claims.values() if not (c.by or c.bench)}
+            ours = nameless & {key for r, where, key in had if (r, where) == (rel, mark.path)}
+            if nameless - ours:
+                ours.update(merging.typed_here(rel, files[rel], entry, typed))
+            now += [[rel, mark.path, key] for key in sorted(ours)]
+        if now != had:
+            self._try(self.store.write, "asked", now)
 
     def _note_gone(self, entries: Iterable) -> None:
         kept = self.store.note("gone") or []

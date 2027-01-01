@@ -1157,3 +1157,66 @@ def test_a_hub_that_is_back_at_a_state_we_know(pc, ours):
     pc.connect()
     panels = json.loads(pc.hub["layouts"]["Main"])["layout"]["panels"]
     assert [p["title"] for p in panels[4:]] == ["its new title"] and not open_marks(pc.files())
+
+
+# --- the app is closed before the hub's record comes back ------------------------------------------
+
+def closed_with(pc, *changes, taken=None):
+    """The edits are made one after the other, the first one goes up, and the hub has it. Then
+    the app is closed. ``taken``: what the hub has answered by then."""
+    pc.start()
+    pc.connect()
+    pc.layout(changes[0])
+    pc.records.edited()
+    done = pc.records.work()
+    pc.hub = wire(done.send)
+    for change in changes[1:]:
+        pc.layout(change)
+        pc.records.edited()
+    pc.records.closing(done.send["version"] if taken is None else taken)
+
+
+def retitled(i, title):
+    return lambda panels: panels[i].update(title=title)
+
+
+@pytest.mark.parametrize("taken", [None, 0])
+def test_closed_before_the_record_came_back(pc, taken):
+    """A colleague has seen our title, and given another one. With the hub's answer there is
+    nothing to ask; without one nobody can tell, and it is asked."""
+    closed_with(pc, retitled(0, "ours"), taken=taken)
+    assert ("sent" in pc.notes()) is (taken == 0)
+    pc.hub = by_colleague(pc.hub, retitled(0, "theirs, knowing ours"))
+    pc.start()
+    pc.connect()
+    assert titles(pc.files())["bMain1"] == "theirs, knowing ours" == titles(pc.hub)["bMain1"]
+    assert len(open_marks(pc.files())) == (1 if taken == 0 else 0)
+    assert not pc.notes() & {"sent", "offline"}
+
+
+def test_closed_with_another_edit_after_the_one_the_hub_has(pc):
+    """That one is unsent, and stays noted as that."""
+    closed_with(pc, retitled(0, "ours"), retitled(1, "the last moment"))
+    assert "offline" in pc.notes() and "sent" not in pc.notes()
+    assert pc.store.note("applied")["version"] == 6
+    pc.hub = by_colleague(pc.hub, retitled(0, "theirs, knowing ours"))
+    pc.start()
+    pc.connect()
+    got = titles(pc.hub)
+    assert (got["bMain1"], got["bMain2"]) == ("theirs, knowing ours", "the last moment")
+    assert titles(pc.files()) == got and not open_marks(pc.files())
+
+
+def test_closed_with_nothing_on_its_way(pc):
+    """The hub has answered a publish that the record came back of long ago; or the folder is
+    half in a merge, which the next start goes on with."""
+    pc.start()
+    pc.connect()
+    before = pc.store.note("applied")
+    for taken in (0, 4, 5, 6):
+        pc.records.closing(taken)
+    assert pc.store.note("applied") == before
+    pc.records.sent = {**before["record"], "version": 6}
+    pc.records.taking = {"half": "of a merge"}
+    pc.records.closing(6)
+    assert pc.store.note("applied") == before and pc.records.sent

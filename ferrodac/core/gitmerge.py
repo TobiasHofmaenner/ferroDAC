@@ -136,8 +136,11 @@ class GitMerge:
     def _compared(self, plan: Plan, before: Files, after: Files) -> Plan:
         plan.changed = {r: (before.get(r), after.get(r)) for r in sorted(before.keys() | after)
                         if before.get(r) != after.get(r)}
-        plan.gone = R.unanswered(*(self._typed(self.git, files, plan.changed)
-                                   for files in (before, after)))
+        ours = {r: raw for r, raw in self._typed(self.git, before, plan.changed).items()
+                if b"_conflicts" in raw}
+        if ours:                            # (theirs as it came, without the repairs)
+            plan.gone = R.unanswered(ours, *(self._typed(self.git, files, ours) for files in (
+                after, self.git.tree(plan.theirs))))
         return plan
 
     def _repaired(self, past: "_Past") -> tuple:
