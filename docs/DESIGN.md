@@ -5007,10 +5007,14 @@ open any more.
   (`git/name`, `git/email`, `collab/name`), so a 1.4.6 on this PC goes on with it.
 - *Older versions at work* are also known from the hub: each device that a PC announces there
   carries the version of its ferroDAC.
-- *What it costs the window's thread*: @@COSTS@@
+- *What it costs the window's thread*, measured with 50 layouts of 30 charts, 120 channels, git and
+  a hub: one choice 10 ms (18 at most), "Keep all" with 40 questions in one file 70 ms (98), in ten
+  files 31 ms (38). To build the screen anew takes 0.6 s, as *Open again* does. The look after a
+  save is 1 ms on its worker and nothing on the window's thread, and the first look, with 33
+  questions, 23 ms on the worker.
 
 **What answers taught the merge (2027-01-01).** The simulation in which people also answer
-(8.6.9) has found four mistakes:
+(8.6.9) has found five mistakes:
 - *An answered question in the base asks nothing.* A title was decided, and then typed anew. The
   merge took the trace in the base for an open question that the new title did not know of, and
   asked. An entry with one value is none (`conflicts.asks`).
@@ -5029,6 +5033,10 @@ open any more.
   changes it: it is there again, with a question. The bench took the record also for one that
   had put a change of it back, said so, and had a second row for it in the window.
   (`Done.in_question`)
+- *An item that somebody has kept is an old one.* A chart was deleted, one bench had answered that
+  it stays, and another typed into it offline. The record did not have it, so the merge took the
+  two for new charts that had got one number by accident, and made two of them. The question "kept
+  or deleted" had been the sign that the item is older; its answer is one too (`ids._is_older`).
 
 #### 8.6.9 Tests
 
