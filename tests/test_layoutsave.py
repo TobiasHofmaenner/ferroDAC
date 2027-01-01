@@ -202,6 +202,33 @@ def test_every_other_key_of_the_file_is_the_file_s(file):
     assert keys[-1] == "arrangement", "a Share and an edit stay apart for git"
 
 
+def test_the_file_gets_the_order_of_the_screen(file):
+    """An import puts the panels of a group last, so a screen can have another order than its
+    file without an edit. A file that kept its own would look like a colleague's version."""
+    def import_():
+        b = Screen(file)
+        b.layout["panels"] = [b.panel(n) for n in (1, 3, 2)]
+        b.seen = ls.Seen.of(PATH, b.layout)
+        return b
+    b = import_()
+    b.panel(1)["title"] = "B1"
+    b.layout["panels"].append(chart(4))
+    b.save()
+    assert file["doc"]["layout"] == b.layout
+    file["doc"]["layout"]["panels"].insert(1, chart(5, "A's"))
+    b.panel(1)["title"] = "B1 again"
+    b.save()
+    assert list(titles(file)) == ["1", "5", "3", "2", "4"] and not asked(file)
+
+
+@pytest.mark.parametrize("panels", [None, 5, ["x"], [{"id": ["x"]}]])
+def test_an_order_that_nobody_can_read_is_left_alone(file, panels):
+    broken = {**file["doc"]["layout"], "panels": panels}
+    assert ls._ordered_as({"layout": broken}, file["doc"]["layout"]) == file["doc"]["layout"]
+    assert ls._ordered_as(file["doc"], broken) == broken
+    assert ls._ordered_as({"layout": 5}, file["doc"]["layout"]) == file["doc"]["layout"]
+
+
 def test_a_chart_with_a_new_id_is_found_again():
     """Two old versions both add "chart-5". The merge of the records gives one of them another
     id while this screen shows it under the old one."""

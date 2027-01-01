@@ -2680,6 +2680,10 @@ rest (`core/layoutsave.py`, without Qt; the merge is §8.6's).
   devices, unknown keys. `cursors`, from before 0.39, goes into `processors`, where the import
   puts it: it is read last, so a renamed cursor got its old name back at every opening.
   `markers` stays, because the import does not read it.
+- *The order of the entries* under `panels`, `detectors` and `processors` is the screen's. Nobody
+  sees it, but an import changes it (the panels of a group go last), and a file that kept its own
+  would be another one than the screen for somebody who works alone: the next start would call
+  it a colleague's version.
 - *The order of a panel's channels* is the file's when a colleague has changed it and this bench
   has not (`panelorder.changed_elsewhere`; the store's `order_seen` is the base).
 - *The lock is not waited for* longer than `brief()` does (50 ms). So the file is compared with

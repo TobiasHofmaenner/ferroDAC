@@ -114,7 +114,7 @@ def merged(path: str, doc: "dict | None", seen: "Seen | None", layout: dict,
     if seen.marks:
         rest[CONFLICTS] = [*seen.marks]
     screen = {**rest, "layout": now.layout}
-    got = merge3(SCHEMA, {**rest, "layout": seen.layout}, screen, doc, sides,
+    got = merge3(SCHEMA, {**rest, "layout": _ordered_as(doc, seen.layout)}, screen, doc, sides,
                  title=KIND.label.replace("{}", title))
     if any(got.renamed[2].values()):    # (takes two that count their panels: up to 1.4.6)
         log.info("layout %s: a save gave something in the file a new id: %s", title,
@@ -129,6 +129,24 @@ def merged(path: str, doc: "dict | None", seen: "Seen | None", layout: dict,
     return Saved(got.value and got.value.get("layout"), got.conflicts,
                  replace(now, marks=mine),
                  [m for m in got.conflicts if m.get("field") not in known])
+
+
+def _ordered_as(doc: "dict | None", layout: dict) -> dict:
+    """``layout`` (a base) with its panels, detectors and processors in the order of the file
+    ``doc``, so that the file gets the order of the screen. Nobody sees that order and nobody
+    changes it, but each import does, where a layout has groups: their panels go last. The
+    file would keep the one it has, and so hold something else than the screen although
+    nobody else has changed it: the next start would show it as a colleague's version."""
+    filed = doc.get("layout") if doc is not None else None
+
+    def ordered(what: str) -> Any:
+        mine, theirs = layout[what], _entries(filed.get(what)) if isinstance(filed, dict) else ()
+        if not isinstance(mine, list) or len(_entries(mine)) < len(mine):
+            return mine                             # (somebody has edited a file by hand)
+        place = {str(e.get("id")): i for i, e in enumerate(theirs)}
+        return sorted(mine, key=lambda e: place.get(str(e.get("id")), len(place)))
+    return {**layout, **{what: ordered(what) for what in ("panels", "detectors", "processors")
+                         if what in layout}}
 
 
 def without_legacy_keys(doc: "dict | None") -> "dict | None":

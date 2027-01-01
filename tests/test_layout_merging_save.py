@@ -18,7 +18,7 @@ import pytest
 
 import ferrodac.ui.app as app
 from ferrodac.core import layoutsave
-from ferrodac.core.layoutbase import BASE_KEY
+from ferrodac.core.layoutbase import BASE_KEY, safe_canonical
 from ferrodac.core.projects import json_bytes, layout_lock, put_file, put_layout
 from ferrodac.core.recordstate import ProjectRecords
 from ferrodac.core.sharedstate import CONFLICTS
@@ -120,6 +120,23 @@ def test_a_layout_of_another_version_is_only_looked_at(benches, qapp, instrument
     b.restart()
     b.save()
     assert same()
+
+
+def test_who_works_alone_is_not_told_of_others(benches):
+    """A layout with groups, whose panels the import puts last in its list."""
+    hub, b = benches(1, {"Main": json.loads(next(
+        f for f in FIXTURES if f.stem == "1.4.6-base").read_text(encoding="utf-8"))})
+    assert list(b.shown()) != list(b.filed())
+    b.title("chart-1", "B1", save=False)
+    b.d.add_panel("numeric", title="new")
+    b.save()
+    assert safe_canonical(b.doc()["layout"]) == safe_canonical(b.d.export_layout())
+    b.stop()
+    told = len(b.told)
+    b.start()
+    b.save()
+    assert b.shown()["chart-1"] == "B1"
+    assert not [m for m in b.told[told:] if "another bench" in m]
 
 
 # -- one edits, the other is behind ----------------------------------------------------------
