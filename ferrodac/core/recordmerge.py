@@ -471,8 +471,8 @@ def unanswered(before: Files, after: Files, theirs: Files) -> list:
         still = [m["field"] for m in entries(after[rel])]
         rest = {k: v for k, v in now.items() if k != "_conflicts"}
         touched = facts(rel, raw) != facts(rel, after[rel])
-        for m in open_conflicts(_schema(rel), was):
-            f = m.get("field", "")
+        for m in open_in(rel, was):
+            f = m["field"]
             if _keeps_an_item(m) and touched:
                 continue                    # an edit of that item is the answer
             asked_above = any(f == s or f.startswith(s + "/") or s == "" for s in still)
@@ -495,10 +495,18 @@ def _dropped(rel: str, was: dict, arrived: "dict | None") -> bool:
         "panel_order" not in arrived and isinstance(order, dict) and not there.isdisjoint(order)
 
 
+def open_in(rel: str, doc: Any) -> list:
+    """The questions in a document that somebody can answer with one of their values. Not what
+    a rule has found in several files (sharedstate/tree.py), which ends when one of the files
+    is changed: no version writes such an entry yet, but a later one may, beside this one."""
+    return [e for e in open_conflicts(_schema(rel), doc)
+            if isinstance(e.get("field"), str) and not conflicts.is_rule(e)]
+
+
 def open_questions(files: Files) -> list:
     """(file, entry) of every question that is open in ``files``."""
     return [(rel, e) for rel, raw in files.items() if entries(raw)
-            for e in open_conflicts(_schema(rel), _doc(raw)) if isinstance(e.get("field"), str)]
+            for e in open_in(rel, _doc(raw))]
 
 
 def typed_here(rel: str, raw: bytes, entry: dict, typed: list) -> list:

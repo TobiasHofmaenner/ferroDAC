@@ -313,6 +313,11 @@ def test_nothing_is_built_anew_during_a_measurement(benches, monkeypatch, what):
     assert text in says(card(a, "theirs 1"))
     still(a)
     assert text in says(card(a, "theirs 1")) and not a.built and a.shown()["chart-1"] == "t1"
+    with monkeypatch.context() as m:                            # (nor is the file read all the time)
+        read = []
+        m.setattr(a.w._deciding, "_on_screen", lambda path: read.append(path))
+        still(a, 0.6)
+        assert not read and a.w._deciding._show_timer.isActive()
     assert a.w._deciding.changed.isHidden()                     # (that was the user himself)
     a.title("chart-3", "typed meanwhile")
     assert a.filed()["chart-1"] == "mine 1" and not a.asked()

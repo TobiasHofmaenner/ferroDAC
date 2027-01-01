@@ -1313,3 +1313,18 @@ def test_our_name_for_the_project_when_only_git_brings_the_question(pc):
     pc.settle()
     names, ours = ours_in_question(pc)
     assert sorted(names.values()) == ["", "CLEO-PC"] and [names[key] for key in ours] == [""]
+
+
+def test_what_a_rule_has_found_in_several_files_holds_nothing_up(pc):
+    """A later version on another PC may write such an entry (sharedstate/tree.py), and git
+    brings it. It has no values to choose from, and the records go on."""
+    meta = json.loads(pc.files()["project.json"])
+    pc.write({"project.json": json.dumps({**meta, "_conflicts": [{
+        "field": "name", "label": "Project > name", "rule": "names are unique",
+        "in_force": meta["name"], "files": ["campaigns/1/campaign.json"]}]}).encode()})
+    pc.start()
+    pc.connect()
+    pc.hub = by_colleague(pc.hub, lambda panels: panels[0].update(title="Theirs"))
+    pc.records.heard(pc.hub)
+    pc.settle()
+    assert "Theirs" in titles(pc.files()).values() and not pc.store.note("asked")

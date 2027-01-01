@@ -393,10 +393,10 @@ class Deciding(QObject):
         path = self._open_path()
         if self._closed or not path or not (self._unshown or self._anew):
             return
-        if not self._anew and self._on_screen(path):
+        why = self._at_work()                   # (for days, maybe: then the file is not read)
+        if not (why or self._anew) and self._on_screen(path):
             self._shown()
             return
-        why = self._at_work()
         self._say_waiting(why)
         if why or not mouse_is_up() or QApplication.activeModalWidget() is not None \
                 or QApplication.activePopupWidget() is not None:

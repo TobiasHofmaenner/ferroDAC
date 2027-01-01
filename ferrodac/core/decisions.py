@@ -44,7 +44,7 @@ from .projectlock import project_lock
 from .projects import deleting, put_file
 from .recordmerge import PROJECT, SOURCES, VERSION, is_layout
 from .recordstate import RecordStore
-from .sharedstate import Side, answer, classify, conflicts, dump, open_conflicts, to_switch_off
+from .sharedstate import Side, answer, classify, conflicts, dump, to_switch_off
 from .sharedstate.text import loose, read
 from .sharedstate.types import MISSING, Keyed, Map, Record, equal, pick, rows
 
@@ -248,8 +248,7 @@ def document(here: Here, cache: Cache, rel: str) -> "dict | None":
 
 def _questions(rel: str, raw: "bytes | None") -> tuple:
     doc = read(raw)[0] if raw is not None and b"_conflicts" in raw else None
-    return doc, [e for e in open_conflicts(_schema(rel), doc) if isinstance(e.get("field"), str)] \
-        if doc is not None else []
+    return doc, merging.open_in(rel, doc) if doc is not None else []
 
 
 def _schema(rel: str) -> Any:

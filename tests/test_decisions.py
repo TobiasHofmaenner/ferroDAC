@@ -408,6 +408,15 @@ def test_a_question_that_only_a_later_version_understands(folder):
     assert [(c.text, c.possible, c.in_use) for c in q.choices] == [("a: 1", False, True), ("a: 0", False, False)]
 
 
+def test_what_a_rule_has_found_in_several_files_is_passed_over(folder):
+    """A later version may write such entries (sharedstate/tree.py): they have no values."""
+    put(folder, "project.json", {"name": "P", CONFLICTS: [{
+        "field": "name", "label": "Project > name", "rule": "names are unique", "in_force": "P",
+        "files": ["campaigns/1/campaign.json"]}]})
+    in_layout(folder, sets("chart-1", title="A"), sets("chart-1", title="B"))
+    assert [q.title for q in questions(folder)] == ["Chart “B” › title"]
+
+
 def test_a_damaged_file_stops_nothing(folder):
     put(folder, "layouts/Broken.json", b'{"_conflicts": [{"field": ')
     put(folder, "layouts/Odd.json", {"layout": 5, CONFLICTS: [
@@ -750,7 +759,7 @@ def test_a_second_look_reads_nothing(folder, monkeypatch):
     look(here(folder), cache, NOW)
     monkeypatch.setattr(D, "open", lambda path, *a, **k: pytest.fail(f"{path} was read again")
                         if ".git" not in str(path) else open(path, *a, **k), raising=False)
-    monkeypatch.setattr(D, "open_conflicts", lambda *_: pytest.fail("parsed again"))
+    monkeypatch.setattr(D.merging, "open_in", lambda *_: pytest.fail("parsed again"))
     t = time.perf_counter()
     for _ in range(20):
         assert look(here(folder), cache, NOW + 5) is first

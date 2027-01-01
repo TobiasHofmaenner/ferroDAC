@@ -70,8 +70,8 @@ LATER = "New since you opened this window"
 ALL_DECIDED = "All decided"
 MINE, OTHERS = "mine", "others"                 # the kinds of a part, beside those of a ``Row``
 HEADS = {
-    GONE: ("Changes of yours that are gone again", "Somebody has set the earlier value, or a "
-           "PC with an older ferroDAC has replaced yours."),
+    GONE: ("Changes of yours that are gone again", "Somebody has chosen or set the earlier "
+           "value, or a PC with an older ferroDAC has replaced yours."),
     COPY: ("Kept copies", "Changed on two PCs. The project uses one version, the other one is "
            "kept here."),
     BACK: ("Files that were missing and are there again",
