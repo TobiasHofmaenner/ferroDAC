@@ -103,12 +103,15 @@ class Silent(Node):
 
     ``goes_with``: other fields of the same object this one only makes sense with (the
     position of a slider, counted in steps of its range). If only one side has what
-    those fields end up as, its value is taken, whatever the rule says."""
+    those fields end up as, its value is taken, whatever the rule says.
+    ``moved(was, now)``: what becomes of it when a person chooses other ones (answer.py),
+    from the object before and after; without it, it stays."""
     rule: Callable[[Any, Any, Any], Any]
     _: KW_ONLY
     why: str
     order: tuple = ()
     goes_with: tuple = ()
+    moved: "Callable[[dict, dict], Any] | None" = None
 
 
 @dataclass(frozen=True, eq=False)

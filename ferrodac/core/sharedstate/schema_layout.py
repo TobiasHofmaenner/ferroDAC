@@ -284,6 +284,20 @@ def _panel(state: Node) -> Record:
     })
 
 
+def _same_output(was: dict, now: dict) -> Any:
+    """Where a slider stands under another range: at the output it had, as far as the range
+    goes. As ``SliderPanel`` does it when a person sets the range there (ui/panels.py)."""
+    def scale(state: dict) -> "tuple[float, float, float]":
+        lo, hi, step = (float(state.get(k, d)) for k, d in (("min", 0), ("max", 1), ("step", .001)))
+        return lo, hi, step or .001
+    try:
+        (lo, _, step), (new_lo, new_hi, new_step) = scale(was), scale(now)
+        share = (lo + was["pos"] * step - new_lo) / (new_hi - new_lo or 1)
+        return round(min(1.0, max(0.0, share)) * max(1, round(abs(new_hi - new_lo) / abs(new_step))))
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return was.get("pos", 0)
+
+
 _ROWS = Value("resolution (rows)", default=400)
 _HOLD = Value("fill gaps", default=True)
 #: kinds without settings, and those of plugins: 1.4.x writes back what it does not know
@@ -315,7 +329,8 @@ PANELS = Keyed("id", ByKind("kind", {
         order=("mc", "sparsity", "gases", "peak_fwhm"))),
     "slider": _panel(_state(
         # pos counts steps from min: under another range it is another output value
-        pos=Silent(newer_wins, why=_BY_HAND, goes_with=("min", "max", "step", "unit")),
+        pos=Silent(newer_wins, why=_BY_HAND, goes_with=("min", "max", "step", "unit"),
+                   moved=_same_output),
         min=Value(default=0.0),
         max=Value(default=1.0),
         step=Value(default=0.001),

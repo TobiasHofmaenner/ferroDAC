@@ -8,6 +8,7 @@ every bench, which is what lets every bench merge for itself without asking the 
     merge3(schema, base, ours, theirs, sides)      the same on parsed documents
     Side(at, ref, by, bench, version, changes=)    who changed the file on each side
     open_conflicts(schema, document)               what is still to be decided in it
+    answer.py                                      a person decides one of these
     follow_ids(files, renamed)                     what names an item with a new id
     check(tree, rules)                             rules that span several files
     to_switch_off(before, after)                   procedures a sync must not start
