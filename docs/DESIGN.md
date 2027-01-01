@@ -1705,11 +1705,14 @@ merges"; `tests/test_screens_fleet.py` simulates that with real windows. The lim
 - *Who has found the same question himself asks once more.* Two PCs can find the same two values
   before one hears of the other, each in a merge of its own. If one has been answered by then,
   the other PC's is another question: another moment, another PC in it, and the trace of an
-  answer (§8.6.8) does not say which question it was. One click more, and nothing is lost: @@TWICE@@
-  in the simulation (§8.6.9).
+  answer (§8.6.8) does not say which question it was. One click more, and nothing is lost: 46
+  times in the 210 runs of the simulation (§8.6.9). A PC that has an unsent edit of the very item
+  or title can ask again as well, when the answer and its trace have passed meanwhile: twice.
 - *Two who choose differently* are asked about that as long as the first answer can be seen. Its
   trace goes with the next edit of the layout. If the second one has not heard of the first and
-  answers after that, his counts, and nobody is asked: both had both values before their eyes.
+  answers after that, his counts, and nobody is asked. Nor is anybody when somebody without a link
+  deletes or chooses what the hub has anyway: that is no change, so nobody hears of it, and what
+  another one has chosen counts. Seen in about 1 of 80 runs.
 - *The screen does not follow* what colleagues change while a layout is open. The sign "Changed
   since you opened it" says so (§8.5.4), and it is shown when the layout is opened again. In a
   project without colleagues whose folder a sync program shares, a start shows this machine's
@@ -5031,8 +5034,8 @@ open any more.
   not heard yet: 34 times in 160 runs. It is there for an edit of the very item, which may be
   news to whoever has deleted it, and now it is only used for that. Nor is such an edit news to
   who has answered that the item stays: it goes in, and nobody is asked (`_kept_by_others`). In
-  1,600 random fleets with every trouble at once as many edits are lost as before (@@FLEETS@@,
-  nearly all of them beside damaged files, restored hubs and the git merges of 1.4.x).
+  1,600 random fleets with every trouble at once as many edits are lost as before (3.9 and 3.8 %
+  of 50,700, nearly all of them beside damaged files, restored hubs and the git merges of 1.4.x).
 - *A change that has become a question is not gone.* Somebody deletes a gauge and a colleague
   changes it: it is there again, with a question. The bench took the record also for one that
   had put a change of it back, said so, and had a second row for it in the window.
@@ -5074,8 +5077,13 @@ PCs at one hub, a repository without a hub, and a folder that is shared with nei
 `test_layoutnews.py` is the sign, `test_decide_verbs.py` the API.
 `test_screens_fleet.py` (opt-in, `-m fleet`) lets three real windows work on one layout at
 random, with links that break and apps that are killed, and people who answer, answer again
-and answer from a list that is a moment old. In the end all files are the same to the byte, and
-no value counts that nobody has chosen. @@HUNTS@@
+and answer from a list that is a moment old. In the end all files are the same to the byte, no
+value counts that nobody has chosen, nobody is asked again about what was answered, and the sign
+is there where the screen shows something else. Outside the suite the last state ran with 210
+seeds, half of them without the hub's answers arriving: 5,273 edits and 485 rounds of answers.
+The files were the same each time, and no chart stood there twice. What is left is in §8.2: two
+questions that came again, two about nothing after a lost answer, and two deletions of which
+nobody heard.
 
 For the hub records: `test_recordmerge.py` has what a merge makes of the files,
 `test_recordstate.py` what survives a crash at every step on the disk, `test_record_exchange.py`
