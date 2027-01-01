@@ -12,7 +12,8 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-from qtpy.QtCore import QEvent, QPointF, QRect, QSize, Qt, Signal
+from qtpy.QtCore import QEvent, QPointF, QRect, QSize, Qt
+from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — qtpy re-export
 from qtpy.QtGui import (QColor, QFont, QFontInfo, QFontMetrics, QPainter, QTextCharFormat,
                         QTextLayout, QTextOption)
 from qtpy.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QPushButton, QSizePolicy,
@@ -147,14 +148,15 @@ class Text(QWidget):
         lay.setTextOption(option)
         formats, at = [], 0
         for t, color in pieces:
+            length = len(t.encode("utf-16-le")) // 2        # as Qt counts
             if color:
-                piece = QTextLayout.FormatRange()
-                piece.start, piece.length = at, len(t.encode("utf-16-le")) // 2
                 look = QTextCharFormat()
                 look.setForeground(QColor(color))
-                piece.format = look
+                piece = QTextLayout.FormatRange()
+                for name, value in (("start", at), ("length", length), ("format", look)):
+                    setattr(piece, name, value)     # (plain fields: the stub has them wrong)
                 formats.append(piece)
-            at += len(t.encode("utf-16-le")) // 2
+            at += length
         lay.setFormats(formats)
         lay.beginLayout()
         y, starts = 0.0, []
@@ -432,7 +434,7 @@ class Card(_Held):
         self._put(body)
 
     def _dress(self, c: Choice, on: bool, known: bool = True) -> None:
-        dot, sub, b, _value = self._rows[c.n]
+        dot, sub, b, _ = self._rows[c.n]
         dot.set_text([("●", BLUE) if on else ("○", FAINT)])
         if sub.text():
             sub.swap(self._sub(c, on, known))
@@ -589,6 +591,7 @@ class Card(_Held):
                 b = self._rows[c.n][2]
                 focus = b.hasFocus()
                 self._dress(c, c.n == self.in_use(), known)
+                self._rows[c.n][3].swap(c.text)
                 if b.isVisibleTo(self) != (known and c.possible):
                     b.setVisible(known and c.possible)
                     if focus:

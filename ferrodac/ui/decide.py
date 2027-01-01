@@ -15,9 +15,8 @@ import time
 from typing import Callable, Protocol
 
 from qtpy.QtCore import QEvent, QRect, QSize, Qt, QTimer
-from qtpy.QtWidgets import (QApplication, QDialog, QFrame, QHBoxLayout, QMessageBox,
-                            QScrollArea, QScrollBar, QSizePolicy, QStyle, QToolButton,
-                            QVBoxLayout, QWidget)
+from qtpy.QtWidgets import (QApplication, QDialog, QHBoxLayout, QMessageBox, QScrollArea,
+                            QScrollBar, QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from ..core.decisions import (BACK, COPY, DELETE, GONE, WAITING, Decided, Lists, Question,
                               Row)
@@ -190,7 +189,6 @@ class _Head(QWidget):
         if sub:
             box.addWidget(Text(sub, GREY, size=-1))
         row.addLayout(box, 1)
-        row.setAlignment(box, Qt.AlignmentFlag.AlignVCenter)
         self.all: "Button | None" = None
         if bulk:
             self.all = Button(KEEP_ALL, KEEP_ALL_TIP)
@@ -446,7 +444,7 @@ class DecideWindow(QDialog):
             elif isinstance(w, (Card, Line)):
                 order += [w.anchor, *w.buttons()]
         order.append(self._close_button)
-        for a, b in zip(order, order[1:]):
+        for a, b in zip(order, order[1:], strict=False):
             QWidget.setTabOrder(a, b)
 
     # -- clicks ---------------------------------------------------------------------------------
@@ -580,9 +578,8 @@ class DecideWindow(QDialog):
         """As high as what it says, up to ``SIZE``."""
         w = SIZE.width()
         self.ensurePolished()
-        layout = self._scroll.widget().layout()
         bar = self._scroll.verticalScrollBar().sizeHint().width()
-        high = layout.totalHeightForWidth(w - EDGE - bar)
+        high = self._v.totalHeightForWidth(w - EDGE - bar)
         foot = max(self._foot.heightForWidth(w - 2 * EDGE - 10
                                              - self._close_button.sizeHint().width()),
                    self._close_button.sizeHint().height())

@@ -177,19 +177,23 @@ def _says(holder):
             for t in holder.findChildren(Text) if t.isVisible() and t.text()]
 
 
-def _pressed(w, button, event):
-    """A mouse event at the button's middle, through the window as a real one."""
-    from qtpy.QtCore import Qt
+def _pressed(w, button, event, beside=0):
+    """A mouse event at the button's middle, or that far left of it, through the window as a
+    real one."""
+    from qtpy.QtCore import QPoint, Qt
     from qtpy.QtTest import QTest
-    getattr(QTest, event)(w.windowHandle(), Qt.MouseButton.LeftButton,
-                          Qt.KeyboardModifier.NoModifier,
-                          button.mapTo(w, button.rect().center()))
+    at = button.mapTo(w, button.rect().center()) - QPoint(beside, 0)
+    if event == "mouseMove":
+        QTest.mouseMove(w.windowHandle(), at)
+    else:
+        getattr(QTest, event)(w.windowHandle(), Qt.MouseButton.LeftButton,
+                              Qt.KeyboardModifier.NoModifier, at)
 
 
 def _places(w):
-    """Where each card, row and heading stands in the window, and each button on it."""
+    """Where each card, row and heading stands in the window."""
     from qtpy.QtCore import QPoint
-    return [(x, x.mapTo(w, QPoint(0, 0)).y(), x.height())
+    return [(x, x.mapTo(w, QPoint(0, 0)).y(), (x.width(), x.height()))
             for x in (*w._cards, *w._lines, *w._heads)]
 
 
@@ -423,8 +427,7 @@ def test_the_tab_key_goes_from_top_to_bottom_also_after_a_choice(qapp, window):
     _pump(qapp)
     assert _tabs(w, w._scroll) == [
         "Keep all as they are", "Choose again", "Keep it", "Delete it…", "Open this copy",
-        "Open the one in use",
-        "Delete copy…", "Keep this", "Use this instead", "Close"]
+        "Open the one in use", "Delete copy…", "Keep this", "Use this instead", "Close"]
 
 
 def _tabs(w, at):
@@ -538,6 +541,23 @@ def test_news_between_press_and_release(qapp, window):
     assert "“Other”" in _says(w._cards[0])
 
 
+def test_news_while_the_mouse_is_beside_the_pressed_button(qapp, window):
+    """Pressed, moved away to think about it, and back: it is still the same click."""
+    w = window(_lists(TITLE, GAUGE))
+    use = _button(w._cards[0], "Use this instead")
+    _pressed(w, use, "mousePress")
+    _pressed(w, use, "mouseMove", beside=200)
+    _pump(qapp)
+    assert not use.isDown()
+    w.set_lists(_lists(GAUGE))
+    _pump(qapp)
+    assert use.isVisible() and w._cards[0].state == "open"
+    _pressed(w, use, "mouseMove")
+    _pressed(w, use, "mouseRelease")
+    _pump(qapp, lambda: not w._news)
+    assert w._do.did == [("choose", TITLE, 0)]
+
+
 def test_news_while_space_is_down(qapp, window):
     from qtpy.QtCore import Qt
     from qtpy.QtTest import QTest
@@ -557,8 +577,14 @@ def test_news_while_space_is_down(qapp, window):
 def test_lists_that_come_from_within_a_click(qapp, window):
     """The application may look at the folder before it answers."""
     w = window(_lists(TITLE, GAUGE))
-    w._do.meanwhile = lambda: w.set_lists(_lists(GAUGE))
+    states = []
+
+    def look():
+        w.set_lists(_lists(GAUGE))
+        states.append(w._cards[0].state)
+    w._do.meanwhile = look
     _button(w._cards[0], "Use this instead").click()
+    assert states == ["open"]                       # the card waits for its answer first
     _pump(qapp, lambda: not w._news)
     assert w._cards[0].state == "done"
     assert "✓  “Main chamber” is in use. It goes to every PC." in _says(w._cards[0])
@@ -657,6 +683,16 @@ def test_what_is_new_comes_at_the_end(qapp, window):
                                                        "Waiting for another program"]
     _button(w, "Keep all as they are").click()      # the heading counts it, so it is meant too
     assert w._do.did == [("all", [TITLE, GAUGE, new])]
+
+
+def test_new_ones_that_need_the_scroll_bar_move_nothing(qapp, window):
+    """Were the bar to take its room from the cards then, all their lines would break anew."""
+    w = window(_lists(TITLE), size=(640, 400))
+    assert w._scroll.verticalScrollBar().maximum() == 0
+    before = _places(w)
+    w.set_lists(_lists(TITLE, *(_title(field=f"new{i}") for i in range(5))))
+    _pump(qapp)
+    assert w._scroll.verticalScrollBar().maximum() > 0 and _unmoved(w, before) == []
 
 
 def test_the_first_question_in_a_window_with_only_copies(window):
@@ -810,6 +846,10 @@ def _cut(w):
     from ferrodac.ui.decidecards import Button, Text
     out = []
     for t in w.findChildren(Text):
+        lay = t.laid(t.width())[0]
+        if t.isVisible() and t.text() not in ("●", "○") and any(
+                lay.lineAt(i).naturalTextWidth() > t.width() for i in range(lay.lineCount())):
+            out.append(("too wide", t.text()[:40], t.size()))
         if t.isVisible() and t.text() and (
                 t.height() < t.heightForWidth(t.width())
                 or t.width() < 3 * t.line_height()):
