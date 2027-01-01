@@ -32,6 +32,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 from . import gitnotes
@@ -757,7 +758,7 @@ def choose_again(project: Any, here: Here, q: Question, n: int, was: int, *,
     c = next((c for c in q.choices if c.n == n), None)
     if c is None:
         return Decided(False, SINCE, again=False)
-    d = _decide(project, here, q, c, lambda *of: answer.answer_again(*of, was), save, switch_off,
+    d = _decide(project, here, q, c, partial(answer.answer_again, was=was), save, switch_off,
                 None, online, now)
     if d.question is q:
         return replace(d, question=None)
