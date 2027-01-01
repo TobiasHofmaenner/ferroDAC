@@ -235,6 +235,7 @@ class ProjectSyncService(QObject):
         self._raced: dict = {}                 # pid -> syncs in a row that somebody outran
         self._record_waits: dict = {}          # pid -> times its sync waited for the record
         self._told: dict = {}                  # pid -> what the user knows already (syncnews)
+        self.open_layout: Any = lambda _pid: ""     # its layout file on screen: "layouts/x.json"
         self._late: dict = {}                  # pid -> (timer, tries) for files not in yet
         self._put_back: dict = {}              # pid -> files that were missing, and are back
         self._debounce: dict = {}              # pid -> the after-commit timer
@@ -622,7 +623,7 @@ class ProjectSyncService(QObject):
             self.records.synced(pid, [])       # from now on its records can be merged)
         if res.gone and self.records is not None:
             self.records.closed(pid, res.gone)
-        lines = news(res, p.path, self._told.setdefault(pid, set()))
+        lines = news(res, p.path, self._told.setdefault(pid, set()), self.open_layout(pid))
         for line in lines:
             log.info("project %s: %s", pid[:8], line)
         if res.repaired:

@@ -345,6 +345,39 @@ def clear_layout(layout) -> None:
             w.deleteLater()
 
 
+class LastingLine:
+    """A line of the status bar that has to be read, and that other messages of the same
+    moment replace (a hub's newer layout loading, the commit that the same action makes): it
+    comes back when they are gone, until it was on for its time in all. ``due`` announces
+    it; whoever does that shows it, alone or among others."""
+
+    def __init__(self, bar) -> None:
+        self._bar, self.text = bar, ""
+        self._ms = 0                                # for how long it is still to be on,
+        self._since: float | None = None            # and since when it is
+        bar.messageChanged.connect(self._changed)
+
+    def due(self, text: str, ms: int) -> None:
+        self.text, self._ms, self._since = text, ms, None
+
+    def over(self) -> None:
+        """It was read, or is not true any more."""
+        self._ms = 0
+
+    def left(self) -> int:
+        """For how many ms it is still due."""
+        on = (time.monotonic() - self._since) * 1000 if self._since is not None else 0.0
+        left = int(self._ms - on)
+        return left if left >= 500 else 0           # (its own timeout ends it, about then)
+
+    def _changed(self, shown: str) -> None:
+        self._ms, self._since = self.left(), None
+        if self._ms and self.text in shown:
+            self._since = time.monotonic()
+        elif self._ms and not self._bar.currentMessage():   # (another line may be back first)
+            self._bar.showMessage(self.text, self._ms)
+
+
 def app_settings():
     """The app's persistent settings store (user scope, ``ferroDAC``/``ferroDAC``).
 

@@ -16,6 +16,7 @@ import re
 import shutil
 import sys
 import time
+from dataclasses import replace
 from typing import Any
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
@@ -37,24 +38,24 @@ from qtpy.QtWidgets import (
 
 from ..core import channelcolors
 from ..core import arrangement as arr
-from ..core import panelorder
+from ..core import layoutsave, panelorder
 from ..core.device import Status
 from ..core.engine import Engine
 from ..core.errors import report
 from ..core.history import HistoryBuffer
 from ..core.interaction import AnswerRefused
-from ..core.layoutbase import (BASE_KEY, base_note, bench_label, read_base,
+from ..core.layoutbase import (BASE_KEY, bench_label, last_held, read_base,
                                reopen_choice, safe_canonical, unique_layout_name)
 from ..core.layoutbase import signature as layout_signature
 from ..core.manager import DeviceManager
 from ..core.markers import ORIGIN_DEVICE, RECORDING
-from ..core.projects import ProjectManager, json_bytes, layout_lock, put_layout
+from ..core.projects import ProjectManager, json_bytes, put_layout
 from ..core.registry import load_builtin_drivers
 from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
-from ..core.sharedstate import Side
+from ..core.sharedstate import CONFLICTS, Side
 from ..core.tag import curated_device_ids
 from ..datafolder import default_data_folder
-from ._common import (app_settings, color_for, colors_to_fix, export_theme, fmt,
+from ._common import (LastingLine, app_settings, color_for, colors_to_fix, export_theme, fmt,
                       recording_refusal)
 from .arrangement import Arranger
 from .arrangement_actions import ArrangementActions, existing_layout
@@ -64,6 +65,7 @@ from .logview import LogPanel, QtLogHandler, SyncStatusWidget
 from .panels import PANEL_TYPES
 from .taglock import MENU_TEXT as LOCK_TAGS_TEXT
 from .taglock import REFUSED_MS, UnlockedChip, lock_tip, tag_lock
+from .syncnews import asked_at_save
 from .tasks import run_task
 from .windowfit import (SETTLE_POLL_MS, SETTLE_POLLS, UNMAXIMISE_SETTLE_S,
                         SqueezeScroll, fit_rect, unsqueezed_height)
@@ -138,8 +140,13 @@ CATCH_UP_WINDOW_S = 120.0
 # app_settings key of MainWindow._channel_looks, as JSON {device uuid: [source id, ...]}.
 _CHANNEL_LOOKS = "devices/channel_looks"
 
-# How long the status bar shows which devices an open left off, in all (_keep_left_off).
+# How long the status bar shows which devices an open left off, in all (LastingLine).
 LEFT_OFF_MS = 15000
+# …and which question a save has raised.
+QUESTION_MS = 15000
+
+# A copy of a dashboard as _keep_working_aside names it, wherever it lies now.
+_KEPT_COPY = re.compile(r"\.working-\d{8}T\d{6}Z(-\d+)?\.json$")
 
 
 def _missing_text(missing) -> str:
@@ -532,10 +539,21 @@ class MainWindow(QMainWindow):
         # the open named layout it is the BASE the working session notes
         # (core.layoutbase): a reopen tells a colleague's change from this bench's
         self._layout_on_disk = None
+        # …and what colleagues have made of that file since: (that _layout_on_disk, the
+        # file's content). A layout that was renamed is found again by it
+        self._layout_filed = (None, None)
         # whether this bench WROTE _layout_on_disk's content there (False: loaded it);
         # noted with the base, so a reopen keeps this bench's own change aside when a
         # colleague's later publish replaced it (core.layoutbase.reopen_choice)
         self._layout_wrote = False
+        # …and not all that was written here is there any more: a colleague's version has
+        # replaced it, or put it back. The next open keeps this bench's version aside
+        self._layout_put_back = False
+        # what the dashboard held when it last met the open layout's file: a save writes
+        # what was changed since then (core.layoutsave). Its content is _layout_baseline,
+        # which alone is known (None here) after a version up to 1.4.6 wrote the session
+        self._seen: "layoutsave.Seen | None" = None
+        self._save_again = False           # the last save met a file that kept changing
         # the open named layout whose record could not be published (bump_hub raised:
         # project.json locked): the next autosave publishes it again
         self._publish_pending = None
@@ -544,9 +562,6 @@ class MainWindow(QMainWindow):
         self._working_hold = None
         self._layout_notice = ""           # which layout a (re)open shows, and why
         self._left_off_notice = ""         # …which of its devices were not switched on
-        self._left_off_shown = ""          # (the last such line handed out: it is
-        self._left_off_ms = 0              # shown for so much longer, and since when
-        self._left_off_since = None        # it is on the status bar; _keep_left_off)
         self._view_notice = ""             # …which charts show a Y range kept from last time
         self._view_key = False             # the store record whose view the open restored
         self._publish_after_restore = False   # a change found at the startup restore
@@ -569,7 +584,6 @@ class MainWindow(QMainWindow):
         self._arr_shared_form = False      # write new layouts as shared (Share project)
         # layout writes that wait for a running sync of their project: {pid: [fn]}
         self._after_sync: dict = {}
-        self._waiting_autosaves: set = set()   # (pid, path) of a content autosave
         self._autosave_on = False
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
@@ -623,9 +637,12 @@ class MainWindow(QMainWindow):
         self._saved_notice_ids: list = []
         self.manager.saved_outputs_pending.connect(self._note_saved_outputs)
         self.manager.devices_left_off.connect(self._note_devices_left_off)
-        self.statusBar().messageChanged.connect(self._keep_left_off)
         # (a message that is longer than the bar can be read there: it is one line, and cut)
         self.statusBar().messageChanged.connect(lambda m: self.statusBar().setToolTip(m))
+        # the two lines that other messages must not hide: an instrument is off, and a save
+        # has raised a question, which stands nowhere else but in the log
+        self._left_off_line = LastingLine(self.statusBar())
+        self._question_line = LastingLine(self.statusBar())
         self.manager.device_added.connect(self._left_off_acted_on)
         self.interactions.added.connect(self._on_prompt_added)
         self.interactions.resolved.connect(self._on_prompt_resolved)
@@ -755,7 +772,7 @@ class MainWindow(QMainWindow):
             activate=self._switch_project, create_local=self._add_project,
             create_hub=self._add_project_hub, reveal=self._reveal_project,
             share=self._share_project, clone=self._clone_hub_project,
-            open_layout=self._open_layout, reveal_path=self._reveal_path,
+            open_layout=self._open_from_navigator, reveal_path=self._reveal_path,
             curate=self._curate_sources, add_layout=self._on_add_layout,
             add_doc=self._add_doc, add_bookmark=self._add_bookmark,
             jump_window=self._jump_to_window, remove_bookmark=self._remove_bookmark,
@@ -1317,6 +1334,12 @@ class MainWindow(QMainWindow):
             return
         if "project.json" in files:                   # its name, its campaign
             self._update_project_title()
+        rel = self._open_layout_file(pid)
+        if rel in files:
+            held = self._read_session_data(os.path.join(mgr.active.path, rel)) or {}
+            now = self._canonical_layout(held.get("layout"))
+            if now is not None:                       # (None: it is gone)
+                self._layout_filed = (self._layout_on_disk, now)
         acts = getattr(self, "_arr_actions", None)
         if acts is not None:                          # a Share that arrived by git:
             acts.on_arrival(pid)                      # the chip (shown at the next open)
@@ -1333,6 +1356,26 @@ class MainWindow(QMainWindow):
         if (any(f.startswith("procedures/") for f in files)
                 and getattr(self, "procedures", None) is not None):
             self.procedures.set_project(mgr.active)
+
+    def _on_change_put_back(self, pid: str, rel: str) -> None:
+        """A record has put back a change made here in the layout file ``rel`` of project
+        ``pid``. This bench's version of that layout is kept beside the project when it is
+        opened the next time (core.layoutsave.may_be_missing). Until then the working session
+        of a project that is not open now has it, so it is noted there."""
+        active = self._project_mgr.active
+        if active is not None and active.id == pid:
+            self._layout_put_back = self._layout_put_back or rel == self._open_layout_file(pid)
+            return
+        p = self._project_mgr.get(pid)
+        data = self._read_session_data(p.working_path) if p is not None else None
+        note = data.get(BASE_KEY) if data is not None else None
+        if (p is None or data is None or not isinstance(note, dict) or note.get("missing")
+                or rel != f"layouts/{note.get('layout')}.json"):
+            return
+        try:
+            self._put_working(p.working_path, {**data, BASE_KEY: {**note, "missing": True}})
+        except OSError:
+            report(logging.getLogger("ferrodac"), "working session", key=p.working_path)
 
     def _active_readme(self) -> str | None:
         """The active project's README.md path, bootstrapping a starter if missing."""
@@ -1681,34 +1724,16 @@ class MainWindow(QMainWindow):
         answer: while the line about devices left off is due they stand behind it (the
         sync read-out shows the link's state too). The answer to a command ("✓ …",
         "⚠ …") is shown alone; the line comes back after it."""
-        left = self._left_off_left()
+        left = self._left_off_line.left()
         if left and not msg.startswith(("✓", "⚠")):
-            self.statusBar().showMessage(f"{self._left_off_shown} {msg}", left)
+            self.statusBar().showMessage(f"{self._left_off_line.text} {msg}", left)
         else:
             self.statusBar().showMessage(msg, 6000)
-
-    def _left_off_left(self) -> int:
-        """For how many ms the line about devices left off is still due."""
-        since = self._left_off_since
-        on = (time.monotonic() - since) * 1000 if since is not None else 0.0
-        left = int(self._left_off_ms - on)
-        return left if left >= 500 else 0          # (its own timeout ends it, about then)
-
-    def _keep_left_off(self, shown: str) -> None:
-        """The status bar's text changed. The line about devices left off is the only
-        place that says why an instrument is off, and other messages of the same open
-        or start replace it (a hub's newer layout loading, the project sync): it comes
-        back when they are gone, until it was on for LEFT_OFF_MS in all."""
-        self._left_off_ms, self._left_off_since = self._left_off_left(), None
-        if self._left_off_ms and self._left_off_shown in shown:
-            self._left_off_since = time.monotonic()
-        elif self._left_off_ms and not shown:
-            self.statusBar().showMessage(self._left_off_shown, self._left_off_ms)
 
     def _left_off_acted_on(self, *_) -> None:
         """The user switched a device on: the line about those left off was read, and
         may be out of date. It does not come back."""
-        self._left_off_ms = 0
+        self._left_off_line.over()
 
     def _on_hub_catalog(self) -> None:
         """The hub's source catalog landed (GUI thread): the routes and Timeline
@@ -2245,6 +2270,7 @@ class MainWindow(QMainWindow):
         self._project_sync = projectsync.ProjectSyncService(
             self._git_ops, self._project_mgr, self.hub, identity=self._git_identity,
             backup_dir=os.path.join(self._app_dir(), BACKUP_DIR), parent=self)
+        self._project_sync.open_layout = self._open_layout_file
         self._project_sync.synced.connect(self._on_project_synced)
         self._project_sync.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
         self._project_sync.notice.connect(self._on_hub_notice)
@@ -2264,8 +2290,10 @@ class MainWindow(QMainWindow):
         self._hub_records = recordintake.RecordIntake(
             self._tasks, self._git_ops, self._project_mgr, self.hub, me=self._this_side,
             on_listed=self._on_hub_projects_changed, identity=self._git_identity,
-            backup_args=self._project_sync.backup_args, parent=self)
+            backup_args=self._project_sync.backup_args,
+            open_layout=self._open_layout_file, parent=self)
         self._hub_records.files_changed.connect(self._on_project_files)
+        self._hub_records.put_back.connect(self._on_change_put_back)
         self._hub_records.status.connect(lambda m: self.statusBar().showMessage(m, 10000))
         self._hub_records.notice.connect(self._on_hub_notice)
         self._hub_records.changed.connect(self._project_sync.changed)
@@ -2750,9 +2778,9 @@ class MainWindow(QMainWindow):
         msg = (f"Saved outputs not applied: {'; '.join(parts)} — open the device's "
                f"Configure… (⚙) to apply")
         logging.getLogger("ferrodac").info(msg)
-        shown = self.statusBar().currentMessage()  # the same open's line about devices
-        if self._left_off_shown and self._left_off_shown in shown:   # left off stays
-            msg = f"{self._left_off_shown} {msg}"
+        left_off = self._left_off_line.text        # the same open's line about devices
+        if left_off and left_off in self.statusBar().currentMessage():   # left off stays
+            msg = f"{left_off} {msg}"
         self.statusBar().showMessage(msg, 15000)
 
     def _note_devices_left_off(self, devices: list) -> None:
@@ -3574,7 +3602,7 @@ class MainWindow(QMainWindow):
                 new = os.path.join(hp.layouts_dir, os.path.basename(cur))
                 data = self._read_session_data(new)
                 if data is not None:
-                    self._active_layout_path = new
+                    self._layout_moved(new)
                     self._layout_on_disk = (new, safe_canonical(data.get("layout")))
             try:
                 self._write_session(hp.working_path, working=True)
@@ -3974,11 +4002,7 @@ class MainWindow(QMainWindow):
                     os.path.splitext(os.path.basename(p.layout_path(name.strip())))[0])
                 if (self._active_layout_path and os.path.abspath(self._active_layout_path)
                         == os.path.abspath(pay["path"])):
-                    self._active_layout_path = p.layout_path(name.strip())
-                    disk = self._layout_on_disk
-                    if disk is not None and (os.path.abspath(disk[0])
-                                             == os.path.abspath(pay["path"])):
-                        self._layout_on_disk = (self._active_layout_path, disk[1])
+                    self._layout_moved(p.layout_path(name.strip()))
                 self._refresh_explorer()
                 self._republish_active_if_hub()    # the layouts ARE the shared record
         elif verb == "duplicate_layout":
@@ -5721,7 +5745,7 @@ class MainWindow(QMainWindow):
         devices, window, layout and blobs): it also records "active_layout", the stem
         of the named layout open now (one in the active project's layouts/ folder) or
         None, so a project switch or a restart re-binds only a layout that was really
-        open (_relink_active_layout), and the note ``shared_layout_base``
+        open (_linked_layout), and the note ``shared_layout_base``
         (core.layoutbase): the content that layout's file held when this dashboard
         last loaded it or wrote it, so a reopen tells a colleague's change from this
         bench's (_restore_working_session). A working session that could not be read
@@ -5742,23 +5766,27 @@ class MainWindow(QMainWindow):
         if working and hold and self._norm_dir(path) == self._norm_dir(hold):
             return                                 # unreadable at the open: left alone
         if not working:
-            with layout_lock(path).brief():
-                self._write_layout_file_now(path)
+            self._write_layout_file_now(path)
             return
         data = self._session_data()
         stem = self._active_layout_stem()
         data["active_layout"] = stem
-        note = self._shared_base_note(stem)
+        note = self._shared_base_note(stem, data["layout"])
         if note is not None:                       # per machine: what the open named
             data[BASE_KEY] = note                  # layout held when last loaded/written
-        self._keep_pre_143_copy(path)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"                        # atomic — this is the every-few-seconds
-        with open(tmp, "w", encoding="utf-8") as fh:   # working autosave; a crash mid-write
-            json.dump(data, fh, indent=2)              # must not truncate & lose the layout
-        os.replace(tmp, path)
+        self._put_working(path, data)
         self._note_arrangement(path, data)         # this bench's arrangement record, with
         #                                            the blob it was written with
+
+    def _put_working(self, path: str, data: dict) -> None:
+        """A project's working.json, atomically: it is written every few seconds, and a
+        crash meanwhile must not truncate and lose the layout."""
+        self._keep_pre_143_copy(path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp, path)
 
     def _session_data(self) -> dict:
         """The current session as ``_write_session`` writes it (devices, layout,
@@ -5781,14 +5809,19 @@ class MainWindow(QMainWindow):
             data[panelorder.KEY] = order
         return data
 
-    def _order_to_write(self, old, layout: dict) -> "dict | None":
+    def _order_to_write(self, old, layout: dict, stem: "str | None" = None) -> "dict | None":
         """The ``panel_order`` a write of the live ``layout`` puts into the layout
-        file ``old`` (its content as read just before; None when missing): this
-        bench's entries, and the file's entries this bench does not decide; None
-        (the file's key stays as it is) when the file holds one in a form this build
-        does not read (core.panelorder.merged)."""
-        return panelorder.merged(old, layout, self.dashboard.export_panel_order(),
-                                 self.dashboard.order_owned())
+        file ``old`` (its content as read just before; None when missing) of the layout
+        ``stem``: this bench's entries, and the file's entries this bench does not
+        decide or has not changed since a colleague did; None (the file's key stays as
+        it is) when the file holds one in a form this build does not read
+        (core.panelorder.merged)."""
+        store = self._arrangement_store() if stem is not None else None
+        mine = self.dashboard.export_panel_order()
+        theirs = panelorder.changed_elsewhere(old, mine, store.order_seen(stem)) \
+            if store is not None else set()
+        return panelorder.merged(old, layout, {k: v for k, v in mine.items() if k not in theirs},
+                                 self.dashboard.order_owned() - theirs)
 
     # -- layout files: read-modify-writes (DESIGN §8.5.4, PR 14b) --------------
     def _project_of_layout(self, path):
@@ -5842,37 +5875,50 @@ class MainWindow(QMainWindow):
 
     def _write_layout_file_now(self, path: str) -> None:
         """_write_session for a layout file (see there). Raises what the read and
-        the write raise."""
+        the write raise.
+
+        The layout that is open is merged into its file (core.layoutsave): in a solo
+        project the folder may be shared through a sync tool, and hold what another
+        computer has changed. Not when the file is missing (nobody has told ferroDAC that
+        it was deleted: it is written anew), nor any other layout: that one is new, or the
+        user replaces it."""
         p = self._project_of_layout(path)
         stem = os.path.splitext(os.path.basename(path))[0]
         store = self._arrangement_store() if p is not None and p is self._project_mgr.active \
             else None
         rec = store.record(stem) if store is not None else None
-        old = self._read_layout_for_write(path)
         tree = self._intent_now()
-        status, fkey = arr.file_key(old)
-        known = [fkey.get("shared_at")] if status == "valid" else []
         have = arr.info_of(rec)
-        if have is not None:
-            known.append(have.get("shared_at"))
         shared_form = bool(self._arr_shared_form or arr.has_colleagues(p))
-        if shared_form:
-            key = arr.new_key(tree, bench_label(), arr.stamp(known))
-            layout = self.dashboard.export_layout()
-            data = arr.new_layout_write(old, layout, self._b64(self.workspace.saveState()),
-                                        key, order=self.dashboard.export_panel_order())
-        else:
-            if status == "valid" and arr.signature(fkey) == arr.signature(tree):
-                key = fkey                         # the same arrangement: the same bytes
+        is_open = layoutsave.same_file(path, self._active_layout_path)
+        session = self._session_data()
+
+        def make() -> tuple:
+            old = self._read_layout_for_write(path)
+            status, fkey = arr.file_key(old)
+            known = [fkey.get("shared_at")] if status == "valid" else []
+            if have is not None:
+                known.append(have.get("shared_at"))
+            merges = is_open and old is not None
+            saved = self._merged_layout(path, old if merges else None,
+                                        self._seen if merges else None, session["layout"])
+            layout: dict = saved.layout or {}      # (never None: only a deleted one is)
+            if shared_form:
+                data = arr.new_layout_write(
+                    old, layout, self._b64(self.workspace.saveState()),
+                    arr.new_key(tree, bench_label(), arr.stamp(known)),
+                    order=self.dashboard.export_panel_order())
             else:
-                key = arr.new_key(tree, bench_label(), arr.stamp(known))
-            session = self._session_data()
-            data = arr.solo_write(old, session, key,
-                                  order=self._order_to_write(old, session["layout"]))
-        put_layout(path, json_bytes(data))
-        self._layout_on_disk = (path, self._canonical_layout(data["layout"]))
-        self._layout_wrote = True
-        self._note_layout_file(path, data)         # …and the blobs this bench wrote
+                key = (fkey if status == "valid"   # the same arrangement: the same bytes
+                       and arr.signature(fkey) == arr.signature(tree)
+                       else arr.new_key(tree, bench_label(), arr.stamp(known)))
+                data = arr.solo_write(
+                    old, {**session, "layout": layout}, key,
+                    order=self._order_to_write(old, layout, stem if store is not None else None))
+            data = layoutsave.with_marks(data, saved.marks)
+            return json_bytes(data), (saved, data)
+        saved, data = layoutsave.replace_file(path, make)
+        self._saved_layout(path, saved, data)      # …and the blobs this bench wrote
         if store is not None and arr.file_key(data)[0] == "valid":
             try:                                   # the arrangement written is this
                 store.pin(stem, arr.key_info(data[arr.KEY], arr.file_blobs(data)),
@@ -5886,35 +5932,99 @@ class MainWindow(QMainWindow):
             self._save_arrangement_store(store)
 
     def _write_layout_content(self, path: str) -> None:
-        """A content change written into a shared layout file (a project with
-        colleagues; DESIGN §8.5.4): the live content, and every other value as the
-        file holds it — the arrangement, the blobs, devices and window, unknown keys —
-        except that a shared arrangement an older bench dropped from the file (or an
-        earlier one put back) is restored, with its own stamp and blobs
-        (core.arrangement.restore_for). Never built from _session_data(): this
-        bench's window, devices and blobs never reach the file. Raises what the
-        read and the write raise; nothing is written then."""
-        old = self._read_layout_for_write(path)
+        """What was changed on this dashboard, written into a shared layout file (a
+        project with colleagues; DESIGN §8.5.4). The rest of the layout stays as the
+        file holds it, also where colleagues have changed it since this dashboard
+        showed it (core.layoutsave), and so does every other value — the arrangement,
+        the blobs, devices and window, unknown keys — except that a shared
+        arrangement an older bench dropped from the file (or an earlier one put back)
+        is restored, with its own stamp and blobs (core.arrangement.restore_for).
+        Never built from _session_data(): this bench's window, devices and blobs never
+        reach the file. A layout that was deleted, with nothing changed here, is not
+        made again. Raises what the read and the write raise; nothing is written then."""
+        layout = self.dashboard.export_layout()
+        if self._layout_wrote and not self._merges_versions() and self._canonical_layout(
+                (self._read_session_data(path) or {}).get("layout")) != self._held(path):
+            self._layout_put_back = True           # a record has replaced what was written here
+        saved, data = self._put_into_layout(path, self._seen, layout, self._order_to_write)
+        if data is None:
+            logging.getLogger("ferrodac").info(
+                "layout %s was deleted, and nothing was changed here: it stays deleted",
+                os.path.basename(path))
+            return
+        self._saved_layout(path, saved, data)
+
+    def _put_into_layout(self, path: str, seen, layout: dict, order) -> tuple:
+        """``layout`` merged into the shared layout file ``path``, with ``seen`` as the
+        base: ``(core.layoutsave.Saved, what the file holds now; None: it stays
+        deleted)``. ``order``: a function of the file, its new layout and the layout's name
+        that gives the ``panel_order`` for it (None: the file's)."""
         stem = self._layout_stem_of(path)
         store = self._arrangement_store() if stem is not None else None
-        restore = None
-        if store is not None and stem is not None:
-            try:
-                restore = arr.restore_for(old, store.record(stem))
-            except Exception:                      # noqa: BLE001 — reported; no restore
-                report(logging.getLogger("ferrodac"), "arrangement restore", key=path)
-        layout = self.dashboard.export_layout()
-        data = arr.content_write(old, layout, restore,
-                                 order=self._order_to_write(old, layout))
-        put_layout(path, json_bytes(data))
-        self._layout_on_disk = (path, self._canonical_layout(data["layout"]))
-        self._layout_wrote = True
-        self._note_layout_file(path, data)
+
+        def make() -> tuple:
+            old = self._read_layout_for_write(path)
+            restore = None
+            if store is not None and stem is not None:
+                try:
+                    restore = arr.restore_for(old, store.record(stem))
+                except Exception:                  # noqa: BLE001 — reported; no restore
+                    report(logging.getLogger("ferrodac"), "arrangement restore", key=path)
+            # (None for a file that is there: it could not be read and was kept aside)
+            broken = old is None and os.path.exists(path)
+            saved = self._merged_layout(path, old, None if broken else seen, layout)
+            if saved.layout is None:
+                return None, (saved, None, None)
+            data = layoutsave.with_marks(arr.content_write(
+                old, saved.layout, restore,
+                order=order(old, saved.layout, stem) if order else None), saved.marks)
+            return json_bytes(data), (saved, data, restore)
+        saved, data, restore = layoutsave.replace_file(path, make)
         if restore is not None:
             logging.getLogger("ferrodac").info(
                 "layout %s: the shared arrangement %s (dropped by an older bench) is "
                 "back in the file", os.path.basename(path),
                 arr.stamp_text(restore.get("shared_by"), restore.get("shared_at")))
+        return saved, data
+
+    def _merged_layout(self, path: str, old, seen, layout: dict) -> "layoutsave.Saved":
+        """core.layoutsave.merged for the layout file ``path``, which holds ``old``."""
+        try:
+            written = os.path.getmtime(path)
+        except OSError:
+            written = None
+        p = self._project_of_layout(path)
+        return layoutsave.merged(
+            path, old, seen, layout, layoutsave.sides(
+                self._this_side(), old, written, time.time(), p.version if p else 0),
+            os.path.splitext(os.path.basename(path))[0])
+
+    def _saved_layout(self, path: str, saved: "layoutsave.Saved", data: dict) -> None:
+        """The dashboard was just saved into the layout file ``path``, which holds
+        ``data`` now."""
+        self._seen = saved.seen
+        self._layout_on_disk = (path, self._canonical_layout(data["layout"]))
+        self._layout_wrote = True
+        self._note_layout_file(path, data)
+        said = self._questions_raised(path, saved)
+        if said:
+            self.statusBar().showMessage(said, QUESTION_MS)
+
+    def _questions_raised(self, path: str, saved: "layoutsave.Saved") -> str:
+        """What to tell the user about the questions a save has raised in the layout file
+        ``path``. The next record of the hub has them as well: that is not said again. (What
+        the same action says after it, a switch or a commit, does not hide it for good.)"""
+        p = self._project_of_layout(path)
+        name = os.path.splitext(os.path.basename(path))[0]
+        if p is not None and saved.marks:
+            self._hub_records.told(p.id, f"layouts/{name}.json", saved.marks)
+        for entry in saved.asked:
+            logging.getLogger("ferrodac").info("layout %s: open question: %s: %s", name,
+                                               entry.get("label"), entry.get("values"))
+        said = " ".join(asked_at_save(name, saved.asked))
+        if said:
+            self._question_line.due(said, QUESTION_MS)
+        return said
 
     def _keep_pre_143_copy(self, path: str) -> None:
         """Before 1.4.3 first writes a project's working.json, copy it once to
@@ -5976,17 +6086,6 @@ class MainWindow(QMainWindow):
                     report(logging.getLogger("ferrodac"), "layout write after a sync")
                     self.statusBar().showMessage("Layout NOT autosaved — see the log",
                                                  10000)
-
-    def _autosave_after_sync(self, pid: str, path: str) -> None:
-        """The content autosave that waited for a sync of ``pid``: it runs when the
-        same layout of the same project is still open (else its change is in this
-        machine's working session, whose note says "changed here")."""
-        self._waiting_autosaves.discard((pid, path))
-        p = self._project_mgr.active
-        if (p is None or p.id != pid or not self._active_layout_path
-                or self._norm_dir(self._active_layout_path) != self._norm_dir(path)):
-            return
-        self._do_autosave()
 
     # -- this bench's arrangement (DESIGN §8.5.3, §8.5.4) ----------------------
     def _arrangement_store(self) -> "arr.ArrangementStore | None":
@@ -6126,7 +6225,9 @@ class MainWindow(QMainWindow):
             if store is None or stem is None:
                 return
             store.note_file(stem, arr.file_signature(data))
-            store.note_order_seen(stem, panelorder.memory_of(data))   # (PR 15)
+            store.note_order_seen(stem, panelorder.memory_of(   # as this bench shows them:
+                {**data, panelorder.KEY: {**panelorder.entries_of(data),   # the file may have
+                                          **self.dashboard.export_panel_order()}}))   # newer
         except Exception:                          # noqa: BLE001 — reported; secondary
             report(logging.getLogger("ferrodac"), "arrangement record", key=path)
             return
@@ -6638,17 +6739,18 @@ class MainWindow(QMainWindow):
             return None
         return os.path.splitext(os.path.basename(path))[0]
 
-    def _relink_active_layout(self, project, data) -> None:
-        """Re-bind the autosave target from a parsed working session `data` of
-        `project`: its "active_layout" layout when that file still exists in the
-        project's layouts/ folder, else None. A missing key (an older working.json),
-        unreadable data (None) or a stem that resolves outside layouts/ links
-        nothing, so autosave writes only working.json."""
-        self._active_layout_path = self._linked_layout(project, data)
+    def _open_layout_file(self, pid: str) -> str:
+        """The open layout of project ``pid`` as "layouts/Main.json"; "" when it is not the
+        active one or has none open."""
+        p, stem = self._project_mgr.active, self._active_layout_stem()
+        return f"layouts/{stem}.json" if stem and p is not None and p.id == pid else ""
 
     def _linked_layout(self, project, data):
-        """The layout file a working session `data` of `project` was bound to (see
-        _relink_active_layout), or None."""
+        """The layout file a working session `data` of `project` is bound to: its
+        "active_layout" layout when that file still exists in the project's layouts/
+        folder, else None. A missing key (an older working.json), unreadable data (None)
+        or a stem that resolves outside layouts/ is none, so autosave writes only
+        working.json."""
         stem = data.get("active_layout") if isinstance(data, dict) else None
         if project is not None and isinstance(stem, str) and stem:
             cand = os.path.join(project.layouts_dir, stem + ".json")
@@ -6657,27 +6759,50 @@ class MainWindow(QMainWindow):
                 return cand
         return None
 
-    def _shared_base_note(self, stem):
-        """The working session's ``shared_layout_base`` note for the open named
-        layout ``stem`` (core.layoutbase.base_note): what its file held when this
-        dashboard last loaded or wrote it (``_layout_on_disk``), the dashboard's
-        layout then (``_layout_baseline``) and whether this bench wrote it
-        (``_layout_wrote``). None when no layout is open or the dashboard last
-        loaded or wrote another file."""
-        disk, path = self._layout_on_disk, self._active_layout_path
-        if not stem or disk is None or not path:
+    def _shared_base_note(self, stem, layout):
+        """The working session's ``shared_layout_base`` note for the open named layout
+        ``stem``, beside the dashboard's ``layout``: what the dashboard and the file
+        held when they last met (``_seen``, ``_layout_on_disk``), and whether this
+        bench wrote it (``_layout_wrote``). So a save after the next start knows what
+        was changed here (core.layoutsave.note). None when no layout is open, or that
+        is unknown."""
+        path, seen = self._active_layout_path, self._seen
+        if not stem or seen is None or not layoutsave.same_file(seen.path, path):
             return None
-        if self._norm_dir(disk[0]) != self._norm_dir(path):
-            return None
-        return base_note(stem, disk[1], self._layout_baseline, wrote=self._layout_wrote)
+        return layoutsave.note(stem, seen, self._canonical_layout(layout),
+                               self._held(path) or seen.key,
+                               wrote=self._layout_wrote, merges=self._merges_versions(),
+                               missing=self._layout_put_back)
+
+    def _merges_versions(self) -> bool:
+        """Whether a colleague's version of a layout is merged into the active project's
+        file. A hub's record replaces it as long as the project has no repository here."""
+        p = self._project_mgr.active
+        return p is None or not getattr(p, "is_hub", False) or self._hub_records.merges(p.id)
 
     # -- the working layout is bound to a shared layout (bug #20, 1.4.2) ----------
     def _loaded_from(self, path) -> bool:
         """Whether the dashboard's layout was last loaded from, or written to, the
         file ``path`` (``_layout_on_disk``; a failed import clears it)."""
         disk = self._layout_on_disk
-        return (bool(path) and disk is not None
-                and self._norm_dir(disk[0]) == self._norm_dir(path))
+        return disk is not None and layoutsave.same_file(disk[0], path)
+
+    def _held(self, path) -> "str | None":
+        """What the layout file ``path`` held when this dashboard last loaded it or wrote
+        it, canonical; None when it is not that file's."""
+        disk = self._layout_on_disk
+        return disk[1] if disk is not None and layoutsave.same_file(disk[0], path) else None
+
+    def _layout_moved(self, new: str) -> None:
+        """The file of the open layout is ``new`` from now on (it was renamed, or the
+        project has moved): what is known of it goes with it."""
+        old, self._active_layout_path = self._active_layout_path, new
+        if self._loaded_from(old):
+            self._layout_on_disk = (new, self._held(old))
+        if self._seen is not None and layoutsave.same_file(self._seen.path, old):
+            self._seen = replace(self._seen, path=new)
+        if self._publish_pending == old:
+            self._publish_pending = new
 
     def _open_first_layout(self, p, session=None, *, geometry: bool = False,
                            devices: bool = True) -> list:
@@ -6720,12 +6845,13 @@ class MainWindow(QMainWindow):
                 got = self._import_layout_contained(
                     layout, path, order=panelorder.entries_of(data),
                     memory=self._order_memory(name),
-                    seen=self._order_seen_at_open(name, data))
+                    seen=self._order_seen_at_open(name, data),
+                    marks=layoutsave.marks_of(data))
                 got += self._arrange_fresh(path, layout, data)
                 self._restore_view(name)
                 self._report_restore_problems(path, got)
             else:
-                got = self._open_session_data({**session, "layout": layout}, wpath,
+                got = self._open_session_data(self._with_layout(session, data), wpath,
                                               geometry=geometry, layout_from=path,
                                               devices=devices)
                 devices = False                    # requested once
@@ -6755,6 +6881,9 @@ class MainWindow(QMainWindow):
         if session is None:
             problems += self._arrange_fresh(None)
         path = p.layout_path("Default")
+        if p.layouts():                            # a colleague's has just come
+            return problems + self._open_first_layout(p, session, geometry=False,
+                                                      devices=False)
         try:
             self._write_session(path)              # persist it as the project's first layout
         except Exception as exc:                   # noqa: BLE001 — reported; left unbound
@@ -6771,19 +6900,20 @@ class MainWindow(QMainWindow):
     def _restore_working_session(self, p, *, geometry: bool, devices: bool = True) -> list:
         """Restore project ``p``'s working session (``working.json``: this machine's
         devices, window, panel arrangement and layout) and re-bind the named layout
-        that was open when it was saved (_relink_active_layout). Returns the restore
+        that was open when it was saved (_linked_layout). Returns the restore
         problems; never raises.
 
         A HUB project's dashboard is always bound to one of its shared named
         layouts, so what it shows — its chart names — reaches colleagues and
-        theirs reach it (bug #20; _reopen_hub_session):
+        theirs reach it (bug #20; _reopen_bound):
 
         - The bound layout's file may hold a newer version than this session: a
           colleague's, which a hub record or a git pull brought since this machine
           last had it. ``core.layoutbase.reopen_choice`` decides from the
           session's ``shared_layout_base`` note which one is shown; the shared one
           is shown inside this machine's session (its devices, window and panel
-          arrangement stay), and a session holding content nobody else may have is
+          arrangement stay), after an edit of this session that it did not get has been
+          merged into it, and a session holding content nobody else may have is
           first kept beside the project's cache folder (_keep_working_aside) — if
           that copy cannot be made, or the shared layout does not import, the
           session stays on screen and nothing is written over the shared file.
@@ -6798,8 +6928,9 @@ class MainWindow(QMainWindow):
           opened (_open_unreadable_session).
 
         Anything unexpected on that path shows the session, as before 1.4.2. A
-        local project restores as before: its session wins, and only the layout
-        that was open is re-bound. ``devices=False`` (the catch-up of
+        project that is not a hub's but has a git remote opens in the same way when a
+        layout was open. In a project without colleagues the session wins, and only the
+        layout that was open is re-bound. ``devices=False`` (the catch-up of
         _finish_open_on_delivery): this machine's devices are not requested again
         — their saved options and rates are the live ones."""
         wpath = p.working_path
@@ -6814,19 +6945,25 @@ class MainWindow(QMainWindow):
 
     def _restore_working_session_inner(self, p, data, *, geometry: bool,
                                        devices: bool) -> list:
-        wpath = p.working_path
-        if getattr(p, "is_hub", False):
+        wpath, path = p.working_path, self._linked_layout(p, data)
+        hub = getattr(p, "is_hub", False)
+        if hub or path is not None and arr.has_colleagues(p):
             try:
                 if data is None:
                     return self._open_unreadable_session(p, geometry=geometry)
-                return self._reopen_hub_session(p, data, geometry=geometry,
-                                                devices=devices)
+                if path is not None:
+                    return self._reopen_bound(p, data, path, geometry=geometry,
+                                              devices=devices)
+                return self._reopen_unbound(p, data, geometry=geometry, devices=devices)
             except Exception:                      # noqa: BLE001 — reported; the session
-                report(logging.getLogger("ferrodac"), "hub project reopen",  # is shown
+                report(logging.getLogger("ferrodac"), "shared project reopen",  # is shown
                        key=p.id)
                 self._layout_notice = ""
         problems = self.open_session(wpath, geometry=geometry, devices=devices)
-        self._relink_active_layout(p, data)
+        self._active_layout_path = path
+        if path is not None and isinstance(data, dict):
+            stem, doc = os.path.splitext(os.path.basename(path))[0], self._read_session_data(path)
+            self._session_shown(data, path, doc, layoutsave.seen_of(data, stem, path, doc))
         return problems
 
     def _open_unreadable_session(self, p, *, geometry: bool) -> list:
@@ -6859,56 +6996,86 @@ class MainWindow(QMainWindow):
                " The saved file is left untouched until the project is opened again."))
         return problems
 
-    def _reopen_hub_session(self, p, data: dict, *, geometry: bool,
-                            devices: bool = True) -> list:
+    def _reopen_unbound(self, p, data: dict, *, geometry: bool,
+                        devices: bool = True) -> list:
         """_restore_working_session for hub project ``p`` and its working session
-        ``data``. Returns the restore problems (the status bar notice it leaves in
-        ``_layout_notice``)."""
-        wpath = p.working_path
+        ``data``, which has no layout file: that is gone, or there never was one (1.4.1)
+        and the dashboard is bound to one now."""
         stem = data.get("active_layout")
-        path = self._linked_layout(p, data)
-        if path is None and isinstance(stem, str) and stem:
+        if isinstance(stem, str) and stem:
             return self._reopen_after_delete(p, data, stem, geometry=geometry,
                                              devices=devices)
-        if path is None:                           # never bound (1.4.1): bind it now
-            problems = self._open_session_data(data, wpath, geometry=geometry,
-                                               devices=devices)
-            self._active_layout_path = None
-            if self._loaded_from(wpath):
-                self._bind_shared_layout(p, data)
-            return problems
-        stem = os.path.splitext(os.path.basename(path))[0]
-        shared = self._read_session_data(path)
-        shared_layout = shared.get("layout") if shared is not None else None
-        base = read_base(data, stem)
-        choice = reopen_choice(data.get("layout"), shared_layout, base)
-        log = logging.getLogger("ferrodac")
-        if choice.show == "shared":
-            return self._show_shared_layout(p, data, path, shared_layout, choice,
-                                            geometry=geometry, devices=devices)
-        problems = self._open_session_data(data, wpath, geometry=geometry,
+        problems = self._open_session_data(data, p.working_path, geometry=geometry,
                                            devices=devices)
-        self._active_layout_path = path
-        if choice.why == "shared unreadable" or not self._loaded_from(wpath):
-            return problems                        # that file is not this dashboard's
-        self._layout_on_disk = (path, safe_canonical(shared_layout))   # the base, and
-        self._layout_wrote = base[2] if base is not None else True    # who wrote it
-        if choice.publish:                         # changed here, never written there:
-            self._layout_baseline = self._layout_on_disk[1]   # the next autosave
-            self._publish_soon()                   # writes it and publishes it
-        log.debug("project %s: layout %s reopened from this machine's session (%s)",
-                  p.id, stem, choice.why)
+        self._active_layout_path = None
+        if self._loaded_from(p.working_path):
+            self._bind_shared_layout(p, data)
         return problems
 
-    def _show_shared_layout(self, p, data: dict, path: str, layout, choice, *,
+    def _reopen_bound(self, p, data: dict, path: str, *, geometry: bool,
+                      devices: bool = True) -> list:
+        """_restore_working_session for the project with colleagues ``p`` and its
+        working session ``data``, whose layout is the file ``path``. Returns the restore
+        problems (the status bar notice it leaves in ``_layout_notice``).
+
+        ``core.layoutbase.reopen_choice`` says which of the two is shown. An edit that
+        never got into the file goes there: with the next autosave when nobody else has
+        changed the file since, else before the file is shown (_show_shared_layout).
+        Without such an edit nothing is written."""
+        stem = os.path.splitext(os.path.basename(path))[0]
+        doc = self._read_session_data(path)
+        choice = reopen_choice(data.get("layout"), doc.get("layout") if doc is not None
+                               else None, read_base(data, stem))
+        seen = layoutsave.seen_of(data, stem, path, doc)
+        if choice.show == "shared":
+            if seen is not None and choice.why in ("changed elsewhere", "both changed"):
+                choice = replace(choice, keep_aside=layoutsave.may_be_missing(data, stem, doc))
+            return self._show_shared_layout(p, data, path, doc, choice, seen,
+                                            geometry=geometry, devices=devices)
+        problems = self._open_session_data(data, p.working_path, geometry=geometry,
+                                           devices=devices)
+        self._session_shown(data, path, doc, seen, writable=choice.why != "shared unreadable")
+        logging.getLogger("ferrodac").debug(
+            "project %s: layout %s reopened from this machine's session (%s)", p.id, stem,
+            choice.why)
+        return problems
+
+    def _session_shown(self, data: dict, path: str, doc, seen, *, writable: bool = True) -> None:
+        """This machine's session ``data`` is on screen, and its layout is the file
+        ``path``, which holds ``doc``. ``seen``: what the dashboard held when it last met
+        that file (core.layoutsave.seen_of; None: unknown). An edit made since then goes
+        into the file with the next autosave. ``writable`` False: the file could not be
+        read, and is left alone."""
+        self._active_layout_path = path
+        shown, self._seen = self._seen, seen
+        if shown is None or seen is None:          # (the session did not import)
+            return
+        unsaved = safe_canonical(data.get("layout")) != seen.key
+        if not unsaved:                            # as this version exports it
+            self._seen = replace(shown, path=path, marks=seen.marks)
+        if not writable:
+            return
+        stem = os.path.splitext(os.path.basename(path))[0]
+        there = safe_canonical((doc or {}).get("layout"))
+        # (what the file holds, unless that is more than the dashboard ever showed)
+        self._layout_on_disk = (path, there if there == seen.key or layout_signature(there)
+                                in last_held(data, stem) else seen.key)
+        self._layout_wrote = layoutsave.may_be_missing(data, stem, doc)
+        if unsaved:
+            self._layout_baseline = seen.key
+            self._publish_soon()
+
+    def _show_shared_layout(self, p, data: dict, path: str, doc, choice, seen=None, *,
                             geometry: bool, devices: bool = True) -> list:
-        """Show the bound shared layout ``layout`` (the file ``path``) inside this
+        """Show the bound shared layout ``path``, which holds ``doc``, inside this
         machine's working session ``data``, as ``choice`` (core.layoutbase.Reopen)
-        says. A session nobody else may have is kept aside FIRST; when that copy
-        cannot be made, or the shared layout does not import, the session stays on
-        screen, bound to the file but never written to it or published from here
-        (_autosave_named_layout: the dashboard did not load it) — a change made to
-        it stays in this machine's working session, kept aside at the next reopen."""
+        says. An edit in the session that never got into the file is merged into it first
+        (``seen``: its base). When that cannot be written, the session stays on screen and
+        the next autosave tries again. A session nobody else may have is kept aside
+        FIRST; when that copy cannot be made, or the shared layout does not import, the
+        session stays on screen, bound to the file but never written to it or published
+        from here (_autosave_named_layout: the dashboard did not load it) — a change made
+        to it stays in this machine's working session, kept aside at the next reopen."""
         wpath = p.working_path
         stem = os.path.splitext(os.path.basename(path))[0]
         log = logging.getLogger("ferrodac")
@@ -6925,7 +7092,18 @@ class MainWindow(QMainWindow):
                 "dashboard could not be saved aside, so it stays on screen and is not "
                 "shared — see the log.")
             return problems
-        problems = self._open_session_data({**data, "layout": layout or {}}, wpath,
+        late = ""
+        if choice.why == "both changed" and seen is not None:
+            try:
+                data, doc, late = self._save_late_edit(p, data, path, seen)
+            except Exception:                      # noqa: BLE001 — reported + shown
+                report(log, "layout autosave", path=path)
+                problems = self._open_session_data(data, wpath, geometry=geometry,
+                                                   devices=devices)
+                self._session_shown(data, path, doc, seen)
+                self._layout_notice = "Layout NOT autosaved — see the log"
+                return problems
+        problems = self._open_session_data(self._with_layout(data, doc), wpath,
                                            geometry=geometry, layout_from=path,
                                            devices=devices)
         if not self._loaded_from(path):            # the shared layout did not import
@@ -6936,16 +7114,45 @@ class MainWindow(QMainWindow):
                                    "dashboard stays on screen (see the log).")
             return problems
         self._active_layout_path = path
-        if not kept and self._layout_content_key() == safe_canonical(data.get("layout")):
+        if late:
+            self._layout_wrote = True
+            self._publish_pending = path
+            self._publish_soon()
+        elif not kept and self._layout_content_key() == safe_canonical(data.get("layout")):
             return problems                        # the same once imported: no news
-        msg = (f"Layout “{stem}” was changed on another bench — showing that version."
-               + self._kept_aside_text(kept))
+        msg = (late or f"Layout “{stem}” was changed on another bench — showing that version."
+               ) + self._kept_aside_text(kept)
         log.log(logging.WARNING if kept else logging.INFO,
                 "project %s: layout %s: the shared version is shown (%s)%s", p.id, stem,
                 choice.why, f"; the previous working session is kept in {kept}"
                 if kept else "")
         self._layout_notice = msg
         return problems
+
+    def _save_late_edit(self, p, data: dict, path: str, seen) -> tuple:
+        """An edit in the working session ``data`` never got into its layout file ``path``
+        (another program held it open, the disk was full, the app was killed), and the
+        file has changed since: it goes in now. The session on disk gets the layout as it
+        is after that at once: a second start after a crash must not put the edit in
+        again, over what a colleague may have decided meanwhile. Returns the session, what
+        the file holds, and what to tell the user. Raises what the write raises."""
+        stem = os.path.splitext(os.path.basename(path))[0]
+        saved, doc = self._put_into_layout(path, seen, data["layout"], None)
+        if doc is None:                            # (gone in this very moment)
+            raise FileNotFoundError(path)
+        data = {**data, "layout": doc["layout"]}
+        shown = layoutsave.Seen.of(path, doc["layout"], saved.marks)
+        data[BASE_KEY] = layoutsave.note(stem, shown, shown.key, shown.key, wrote=True,
+                                         merges=self._merges_versions())
+        try:
+            self._put_working(p.working_path, data)
+        except OSError:                            # the next autosave writes it
+            report(logging.getLogger("ferrodac"), "layout autosave", path=p.working_path)
+        said = self._questions_raised(path, saved)
+        return data, doc, (
+            f"A change made here is saved only now. {said}" if said else
+            f"Layout “{stem}”: a change made here was not in the shared layout yet. It is now, "
+            "together with what others have changed.")
 
     def _reopen_after_delete(self, p, data: dict, stem: str, *, geometry: bool,
                              devices: bool = True) -> list:
@@ -6959,26 +7166,23 @@ class MainWindow(QMainWindow):
         is published and the next open tries again."""
         wpath = p.working_path
         log = logging.getLogger("ferrodac")
-        mine = safe_canonical(data.get("layout"))
-        # the same dashboard: the session's content, or — unchanged here since — the
-        # content this bench loaded from the gone file (since 1.4.3 an unedited file
-        # is never rewritten, so an older file keeps the form it arrived in)
-        base = read_base(data, stem)
-        loaded = ({base[0]} if base is not None and mine is not None
-                  and base[1] == layout_signature(mine) else set())
-        match = self._layout_with_content(p, {mine} - {None}, loaded)
+        # the same dashboard: the session's content, or what the gone file held when this
+        # bench last read or wrote it (the session may have an edit it did not get)
+        match = self._layout_with_content(p, {safe_canonical(data.get("layout"))} - {None},
+                                          last_held(data, stem))
         if match is not None:
             # a colleague's rename: this bench's arrangement record moves with it
             # (when the new name has none), else the session's becomes its `local`
             name = os.path.splitext(os.path.basename(match[0]))[0]
             self._move_arrangement(stem, name)
             self._arr_session_mine = name
-            problems = self._open_session_data(data, wpath, geometry=geometry,
-                                               devices=devices, bound=match[0])
+            data = {**data, "active_layout": name}
+            if isinstance(data.get(BASE_KEY), dict):
+                data[BASE_KEY] = {**data[BASE_KEY], "layout": name}
+            problems = self._reopen_bound(p, data, match[0], geometry=geometry,
+                                          devices=devices)
             devices = False                        # requested once
-            if self._loaded_from(wpath):
-                self._active_layout_path, self._layout_on_disk = match[0], match
-                self._layout_wrote = True              # (its content: this session's)
+            if self._loaded_from(match[0]):
                 log.info("project %s: layout %s is gone; the dashboard is bound to %s "
                          "(the same content)", p.id, stem, name)
                 self._layout_notice = (f"Layout “{stem}” is no longer in this project — "
@@ -7017,7 +7221,7 @@ class MainWindow(QMainWindow):
                 "stays on screen, saved on this computer only (see the log).")
 
     def _layout_with_content(self, p, keys: set, sigs=()):
-        """``(path, canonical)`` of the first named layout of ``p`` whose content
+        """``(path, what it holds)`` of the first named layout of ``p`` whose content
         (``safe_canonical``) is one of ``keys``, or whose content's signature
         (core.layoutbase.signature) is one of ``sigs``, or None. A file that cannot
         be read is skipped."""
@@ -7026,8 +7230,16 @@ class MainWindow(QMainWindow):
             disk = self._read_session_data(path)
             canon = safe_canonical(disk.get("layout")) if disk is not None else None
             if canon is not None and (canon in keys or layout_signature(canon) in sigs):
-                return path, canon
+                return path, disk
         return None
+
+    @staticmethod
+    def _with_layout(session: dict, doc: "dict | None") -> dict:
+        """This machine's working session ``session`` around the layout of the layout file
+        ``doc``, with the questions in it."""
+        doc = doc or {}
+        return {**session, "layout": doc.get("layout") or {},
+                CONFLICTS: doc.get(CONFLICTS)}
 
     def _publish_soon(self) -> None:
         """Have the autosave run soon (it publishes a hub project's changed layout);
@@ -7037,22 +7249,28 @@ class MainWindow(QMainWindow):
         else:
             self._publish_after_restore = True
 
-    def _keep_working_aside(self, p) -> str:
+    def _keep_working_aside(self, p, session: "dict | None" = None) -> str:
         """Copy project ``p``'s working session, byte for byte, NEXT TO its folder
-        (``<id>.working-<UTC time>.json`` in the hub_cache folder: per machine,
-        never in the project's files or history; File ▸ Open Layout opens it)
-        before a shared layout replaces it on screen. A copy already kept that
+        (``<id>.working-<UTC time>.json`` in the hub_cache folder, for a project that is
+        not a hub's in ``kept`` beside that: per machine, never in the project's files or
+        history; File ▸ Open Layout opens it) before another layout replaces it on
+        screen. ``session``: the one on screen instead. A copy already kept that
         holds the same layout (or the same bytes) is reused: a reopen that keeps
         finding a shared layout it cannot show must not pile them up (the devices
         and window state are this machine's and stay in the session). Returns the
         path, or "" when it could not be written (logged)."""
-        folder = os.path.dirname(p.path)
+        folder = os.path.dirname(p.path) if getattr(p, "is_hub", False) \
+            else os.path.join(self._app_dir(), "kept")
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         dest, n = os.path.join(folder, f"{p.id}.working-{stamp}.json"), 1
         try:
-            with open(p.working_path, "rb") as fh:
-                raw = fh.read()
-            data = self._read_session_data(p.working_path)
+            os.makedirs(folder, exist_ok=True)
+            if session is None:
+                with open(p.working_path, "rb") as fh:
+                    raw = fh.read()
+                data = self._read_session_data(p.working_path)
+            else:
+                raw, data = json.dumps(session, indent=2).encode(), session
             mine = safe_canonical(data.get("layout")) if data is not None else None
             prefix = f"{p.id}.working-"
             for name in sorted(os.listdir(folder), reverse=True):
@@ -7101,8 +7319,10 @@ class MainWindow(QMainWindow):
         log = logging.getLogger("ferrodac")
         match = self._layout_with_content(p, mine)
         if match is not None:
-            self._active_layout_path, self._layout_on_disk = match[0], match
+            self._active_layout_path = match[0]
+            self._layout_on_disk = match[0], safe_canonical(match[1].get("layout"))
             self._layout_wrote = True                  # (its content: this dashboard's)
+            self._now_shows(match[0], layoutsave.marks_of(match[1]))
             stem = os.path.splitext(os.path.basename(match[0]))[0]
             log.info("project %s: the dashboard is bound to its layout %s (the same "
                      "content)", p.id, stem)
@@ -7121,7 +7341,9 @@ class MainWindow(QMainWindow):
         log.info("project %s: the dashboard, bound to no layout, is saved as the new "
                  "layout %s", p.id, stem)
         self._layout_notice = (f"The dashboard is now the shared layout “{stem}” — "
-                               "colleagues open it under Layouts to see its chart names.")
+                               "colleagues open it under Layouts to see its chart names."
+                               if arr.has_colleagues(p) else
+                               f"The dashboard is now the layout “{stem}” of this project.")
         if publish:
             self._republish_active_if_hub()
         return stem, True
@@ -7134,8 +7356,7 @@ class MainWindow(QMainWindow):
         notice, self._layout_notice = getattr(self, "_layout_notice", ""), ""
         off, self._left_off_notice = getattr(self, "_left_off_notice", ""), ""
         if off:                                    # (else an earlier line stays due: this
-            self._left_off_shown = off             # open did not ask for the devices)
-            self._left_off_ms, self._left_off_since = LEFT_OFF_MS, None
+            self._left_off_line.due(off, LEFT_OFF_MS)   # open did not ask for the devices)
         line, self._arr_notice = getattr(self, "_arr_notice", ""), ""
         view, self._view_notice = getattr(self, "_view_notice", ""), ""
         return " ".join(t for t in (notice, off, line, view) if t)
@@ -7219,6 +7440,9 @@ class MainWindow(QMainWindow):
         data = self._read_session_data(path)
         now = safe_canonical(data.get("layout")) if data is not None else None
         if (data is not None and now is None) or now == disk[1]:
+            if now is not None and self._seen is not None and now == self._seen.key:
+                # the value on screen counts, and the record has brought the question
+                self._seen = replace(self._seen, marks=layoutsave.marks_of(data))
             return                                 # nothing new (or not readable)
         log = logging.getLogger("ferrodac")
         self._autosave_timer.stop()
@@ -7247,14 +7471,7 @@ class MainWindow(QMainWindow):
         elif notice:
             self.statusBar().showMessage(notice, 15000)
 
-    @staticmethod
-    def _file_bytes(path: str):
-        """The file's bytes, or None when it cannot be read."""
-        try:
-            with open(path, "rb") as fh:
-                return fh.read()
-        except OSError:
-            return None
+    _file_bytes = staticmethod(layoutsave.file_bytes)
 
     @staticmethod
     def _read_session_data(path: str):
@@ -7282,10 +7499,11 @@ class MainWindow(QMainWindow):
         """The active project's autosaved working layout."""
         return self._project_mgr.active.working_path
 
-    def _do_autosave(self):
+    def _do_autosave(self) -> bool:
         """Write the working layout (and the open named layout, pushed live for a
         hub project). A failure is reported to the log (rate-limited) and shown in
-        the status bar; the next autosave tries again.
+        the status bar; the next autosave tries again. Returns False when an edit could
+        not be written into the open named layout.
 
         On a HUB project the named layout is shared: the record is republished only
         when this bench changed the layout's content since it was loaded or last
@@ -7295,16 +7513,19 @@ class MainWindow(QMainWindow):
         version. Since 1.4.3 it does not write the shared file either (bug b,
         _autosave_named_layout): this bench's arrangement lives in its working
         session and its arrangement store. The working layout (this bench's own
-        session) is always written, AFTER the named one, so the note it keeps of what the named file holds
-        (``shared_layout_base``) is never ahead of that file; a named layout that
-        cannot be written does not stop it. A device registry whose last save failed is
+        session) is always written, AFTER the named one, so the note it keeps of what the
+        named file holds (``shared_layout_base``) is never ahead of that file; a named
+        layout that cannot be written does not stop it. A device registry whose last save failed is
         written first: the uuids of the session's devices are in it."""
         self.manager.registry.save_pending()
-        failed, path = False, None                   # path: the layout being written
+        failed, saved, path = False, True, None      # path: the layout being written
         if self._active_layout_path:                 # a named layout open → it tracks
             path = self._active_layout_path          # live edits too (layouts autosave)
             try:
-                if self._autosave_named_layout(path) or self._publish_pending == path:
+                wrote = self._autosave_named_layout(path)
+                path = self._active_layout_path      # (it may have another name by now)
+                self._save_again = False
+                if wrote or self._publish_pending == path:
                     # …and if it's a HUB project, push the layout live (the named layout
                     # IS in the shared record; the working layout stays local). Inherits
                     # the autosave debounce, so this is ~one push per edit-burst. Before
@@ -7315,8 +7536,13 @@ class MainWindow(QMainWindow):
                     self._publish_pending = path
                     self._republish_active_if_hub()
                     self._publish_pending = None
+            except layoutsave.StillChanging as exc:  # tried again soon, and only the
+                failed, self._save_again = self._save_again, True   # second time in a row
+                saved = False
+                logging.getLogger("ferrodac").info("layout autosave: %s", exc)   # is said
+                self._schedule_autosave()
             except Exception:                        # noqa: BLE001 — reported + shown
-                failed = True
+                failed, saved = True, False
                 report(logging.getLogger("ferrodac"), "layout autosave", path=path)
         try:
             path = self._working_path()
@@ -7326,6 +7552,7 @@ class MainWindow(QMainWindow):
             report(logging.getLogger("ferrodac"), "layout autosave", path=path)
         if failed:
             self.statusBar().showMessage("Layout NOT autosaved — see the log", 10000)
+        return saved
 
     def _autosave_named_layout(self, path: str) -> bool:
         """The named-layout part of ``_do_autosave``: write the open named layout
@@ -7338,49 +7565,60 @@ class MainWindow(QMainWindow):
         In a project with colleagues (a hub project, or one with a git remote) a
         layout is written only when this bench changed its CONTENT since it was
         loaded or last written (``_layout_baseline``): an arrangement, a device's
-        ports re-emitted, the app closing write nothing (bug b), and the write is a
-        read-modify-write that keeps the file's arrangement, blobs, devices and
-        window (_write_layout_content). A content change is never written over a hub
-        project's shared layout the dashboard did not load (``_loaded_from``: it
-        could not be shown, or this bench's session could not be kept aside before
-        it would replace it, or the session's own layout did not import), nor
-        published: it stays in this machine's working session, which then carries no
-        note, so the next reopen keeps it aside before it shows the shared version.
-        While a sync of the project is running the write waits for its end
-        (``_when_sync_done``).
+        ports re-emitted, the app closing write nothing (bug b), and the write puts
+        only that change into the file (_write_layout_content). Nothing is written into
+        a layout the dashboard did not load (``_loaded_from``: it could not be shown, or
+        this bench's session could not be kept aside before it would replace it, or the
+        session's own layout did not import), nor published: the change stays in this
+        machine's working session. A sync that is running, or a record that is going in,
+        is no reason to wait: they look at each file again before they replace it.
 
         In a solo project the layout is written after a content change or a change
         of this bench's arrangement since the last write (Q-A6), with this bench's
         devices and window as 1.4.2 wrote them; identical bytes are not written."""
         p = self._project_mgr.active
         key = self._layout_content_key()
-        hub = getattr(p, "is_hub", False)
-        if arr.has_colleagues(p):
-            if key is not None and key == self._layout_baseline:
-                return False                       # no content change: no write (bug b)
-            if hub and not self._loaded_from(path):
-                return False                       # not this dashboard's to change
-            if p is not None and self._sync_running(p):
-                pid = p.id
-                if (pid, path) not in self._waiting_autosaves:
-                    self._waiting_autosaves.add((pid, path))
-                    self._when_sync_done(pid, lambda pid=pid, path=path:
-                                         self._autosave_after_sync(pid, path))
-                return False
-            before = self._file_bytes(path)
-            unshared = self._layout_baseline is None     # never shared / unknown
-            with layout_lock(path).brief():
-                self._write_layout_content(path)
-            self._layout_baseline = key
-            return unshared or self._file_bytes(path) != before
-        if (key is not None and key == self._layout_baseline
-                and not self._solo_arrangement_changed(path)):
-            return False
+        colleagues = arr.has_colleagues(p)
+        if key is not None and key == self._layout_baseline and (
+                colleagues or not self._solo_arrangement_changed(path)):
+            return False                           # nothing changed: no write (bug b)
+        if colleagues and not self._loaded_from(path):
+            return False                           # not this dashboard's to change
+        if p is not None and not os.path.exists(path):
+            path = self._renamed_elsewhere(p, path)
         before = self._file_bytes(path)
-        unshared = self._layout_baseline is None
-        self._write_session(path)
+        unshared = self._layout_baseline is None     # never shared / unknown
+        if colleagues:
+            self._write_layout_content(path)
+        else:
+            self._write_session(path)
         self._layout_baseline = key
         return unshared or self._file_bytes(path) != before
+
+    def _renamed_elsewhere(self, p, path: str) -> str:
+        """The file ``path`` of the open layout is gone. When another layout of ``p``
+        holds what it held last, somebody has renamed it: the dashboard goes on with that one,
+        as an open would (_reopen_after_delete). Returns the file to save into."""
+        since, filed = self._layout_filed
+        if filed is not None and since is self._layout_on_disk:
+            keys = {filed}                         # what it held last
+        else:
+            keys = {self._held(path), self._seen.key if self._seen is not None and
+                    layoutsave.same_file(self._seen.path, path) else None} - {None}
+        match = self._layout_with_content(p, keys)
+        if match is None:
+            return path
+        old, new = (os.path.splitext(os.path.basename(f))[0] for f in (path, match[0]))
+        self._move_arrangement(old, new)
+        self._layout_moved(match[0])
+        self._refresh_explorer()
+        logging.getLogger("ferrodac").info(
+            "project %s: layout %s is gone; the dashboard goes on with %s (the same content)",
+            p.id, old, new)
+        self.statusBar().showMessage(
+            f"Layout “{old}” is no longer in this project. “{new}” holds the same dashboard: "
+            "what you change goes there now.", 15000)
+        return match[0]
 
     def _solo_arrangement_changed(self, path: str) -> bool:
         """Whether this bench changed its arrangement of the solo layout ``path``
@@ -7555,11 +7793,12 @@ class MainWindow(QMainWindow):
             problems = self._import_layout_contained(data.get("layout", {}), src,
                                                      once=layout_from is not None,
                                                      order=order, memory=memory,
-                                                     seen=seen)
+                                                     seen=seen,
+                                                     marks=layoutsave.marks_of(data))
             held = self.dashboard.take_pending_group_states()
             try:
                 if devices:
-                    self._left_off_ms = 0           # an earlier open's line is over
+                    self._left_off_line.over()      # an earlier open's line
                     self.manager.request_devices(data.get("devices", []))
             except Exception as exc:                # noqa: BLE001
                 log.error("saved devices could not be requested", exc_info=True)
@@ -7597,17 +7836,19 @@ class MainWindow(QMainWindow):
         return problems
 
     def _import_layout_contained(self, layout, path: str, *, once: bool = False,
-                                 order=None, memory=None, seen=None) -> list:
+                                 order=None, memory=None, seen=None, marks=()) -> list:
         """Import `layout` (read from the file `path`) into the dashboard; never
-        raises. ``order``, ``memory`` and ``seen``: the channels' order of its
-        panels (the file's ``panel_order``, this bench's last order of each panel,
+        raises. ``marks``: the open questions that file has, which whoever sees the
+        layout can answer from now on (core.layoutsave). ``order``, ``memory`` and
+        ``seen``: the channels' order of its panels (the file's ``panel_order``, this bench's last order of each panel,
         and the file's entries as this bench last read or wrote them;
         Dashboard.import_layout). Returns the restore problems: the
         dashboard's per-entry restore_problems(), or, when import_layout itself
         raised, one problem naming the copy of `path` that _quarantine_session kept
         before any autosave can overwrite it (``once``: or one kept before with the
         same bytes, _quarantine_once)."""
-        self._layout_on_disk, self._layout_wrote = None, False
+        self._layout_on_disk, self._seen = None, None
+        self._layout_wrote = self._layout_put_back = False
         try:
             self.dashboard.import_layout(layout, order=order, memory=memory, seen=seen)
             problems = self.dashboard.restore_problems()
@@ -7619,7 +7860,17 @@ class MainWindow(QMainWindow):
             return [f"layout import failed ({exc}); {keep(path)}"]
         self._layout_baseline = self._layout_content_key()   # what was loaded
         self._layout_on_disk = (path, self._canonical_layout(layout))   # …from where
+        self._now_shows(path, marks)
         return problems
+
+    def _now_shows(self, path: str, marks=()) -> None:
+        """The dashboard shows what the layout file ``path`` holds, with the questions
+        ``marks`` in it: the base of the next save (core.layoutsave)."""
+        try:
+            self._seen = layoutsave.Seen.of(path, self.dashboard.export_layout(), marks)
+        except Exception:                           # noqa: BLE001 — reported; no base
+            report(logging.getLogger("ferrodac"), "layout base", key=path)
+            self._seen = None
 
     def _report_restore_problems(self, path: str, problems: list) -> None:
         """Log one WARNING per restore problem of `path` and show them in the status
@@ -7677,7 +7928,34 @@ class MainWindow(QMainWindow):
         logging.getLogger("ferrodac").warning("kept the saved session as %s", dest)
         return f"the saved file was kept as {os.path.basename(dest)}"
 
-    def _open_layout(self, path: str) -> None:
+    def _open_from_navigator(self, path: str) -> None:
+        """As File ▸ Open Layout. But the row of the open layout can be opened as well, for
+        what colleagues have changed in its file since; then the window and the devices stay
+        in any project. (In a solo project the file's list of them can be older than what the
+        user has switched off.) Nothing new in it: nothing is built anew, which a stray
+        double-click in the middle of a measurement would do."""
+        again = layoutsave.same_file(path, self._active_layout_path)
+        if again and self._shows_all_of(path):
+            self.statusBar().showMessage(
+                f"Layout “{self._active_layout_stem()}” is open, and shows all that is in it.", 8000)
+            return
+        self._open_layout(path, again=again)
+
+    def _shows_all_of(self, path: str) -> bool:
+        """Whether the file ``path`` of the open layout holds nothing that the dashboard does
+        not show: no change, question, arrangement or order of channels from a colleague."""
+        doc, seen = self._read_session_data(path), self._seen
+        store, stem = self._arrangement_store(), self._layout_stem_of(path)
+        if doc is None or seen is None or store is None or stem is None:
+            return False
+        return (layoutsave.same_file(seen.path, path)
+                and self._canonical_layout(doc.get("layout")) == seen.key
+                and layoutsave.marks_of(doc) == seen.marks
+                and self._arr_actions.status()["newer"] is None
+                and not panelorder.changed_elsewhere(
+                    doc, self.dashboard.export_panel_order(), store.order_seen(stem)))
+
+    def _open_layout(self, path: str, *, again: bool = False) -> None:
         """Make `path` the active named layout: load it AND autosave edits back to
         it from now on (a layout behaves like a live document, not a snapshot). An
         edit or a gesture made within the autosave debounce is saved first, into
@@ -7689,37 +7967,50 @@ class MainWindow(QMainWindow):
         shared one; a solo project's layout restores the file's window and devices,
         as 1.4.2 did (a layout there can be a device set).
 
-        In a HUB project a file from outside its layouts/ folder (a copy of this
-        bench's dashboard kept aside at a reopen, another project's layout) is
-        shown, with its own window, devices and arrangement, but never autosaved
-        into: the dashboard is bound to one of the project's shared layouts — the
-        one with the same content, else a new one named after this bench, published
-        (_bind_shared_layout) — and its arrangement becomes this bench's of that
-        layout."""
+        ``again``: it is the open one, from the navigator (_open_from_navigator).
+
+        In a HUB project a file from outside its layouts/ folder (another project's
+        layout), and in any project a copy of this bench's dashboard that was kept aside
+        (_keep_working_aside), is shown, with its own window, devices and arrangement,
+        but never autosaved into: the dashboard is bound to one of the project's
+        layouts — the one with the same content, else a new one named after this bench,
+        published (_bind_shared_layout) — and its arrangement becomes this bench's of
+        that layout."""
         p = self._project_mgr.active
         if self._arrangement_timer.isActive():     # a drag just made: saved with the
             self._save_arrangement()               # layout it was made in
-        if self._autosave_timer.isActive() and getattr(self, "_autosave_on", False):
+        unsaved: "str | None" = ""
+        if getattr(self, "_autosave_on", False) and p is not None and (
+                self._autosave_timer.isActive() or self._layout_unsaved(p)):
             self._autosave_timer.stop()            # …and an edit, as a switch does
-            self._do_autosave()
+            if not self._do_autosave():
+                name = self._active_layout_stem()
+                unsaved = self._keep_unsaved(p, f"What you changed in layout “{name}” could "
+                                             "not be saved")
+            elif not self._loaded_from(self._active_layout_path) and self._layout_unsaved(p):
+                unsaved = self._keep_unsaved(p, "The dashboard on screen was in no layout")
+        if unsaved is None:
+            return
         inside = (p is not None and self._norm_dir(os.path.dirname(path))
                   == self._norm_dir(p.layouts_dir))
-        if getattr(p, "is_hub", False) and not inside:
+        if p is not None and not inside and (getattr(p, "is_hub", False)
+                                             or _KEPT_COPY.search(path)):
             self._active_layout_path = None
             problems = self.open_session(path)
             bound = self._bind_shared_layout(p) if self._loaded_from(path) else None
             notice = self._take_layout_notice()
             if bound is not None and not problems:
-                notice = notice or (f"Opened {os.path.basename(path)} as the shared layout "
+                notice = notice or (f"Opened {os.path.basename(path)} as the layout "
                                     f"“{bound[0]}” (the same content).")
-            self._show_open_notice(notice, problems)
+            self._show_open_notice(" ".join(filter(None, (unsaved, notice))), problems)
             self._refresh_explorer()
             return
         self._active_layout_path = path
         left = 0
-        if inside and arr.has_colleagues(p):       # this bench's window and devices
+        if inside and (again or arr.has_colleagues(p)):   # this bench's window and devices
             problems = self.open_session(path, geometry=False, devices=False)
-            left = self._devices_not_started(self._read_session_data(path))
+            if not again:
+                left = self._devices_not_started(self._read_session_data(path))
         else:
             problems = self.open_session(path)
         notice = self._take_layout_notice()
@@ -7728,8 +8019,31 @@ class MainWindow(QMainWindow):
                 "Kept this computer's window and devices: in a shared project, opening "
                 f"a layout does not start the devices it lists ({left} not running "
                 "here). Start them with 🔌 Devices.")) if t)
-        self._show_open_notice(notice, problems)
+        self._show_open_notice(" ".join(filter(None, (unsaved, notice))), problems)
         self._refresh_explorer()                   # mark the active layout
+
+    def _layout_unsaved(self, p) -> bool:
+        """Whether the dashboard of project ``p`` holds a layout that is in no file but
+        this machine's working session: an edit that is not saved yet, or a dashboard
+        that is not the open layout's (_show_shared_layout, _open_first_layout). Not one
+        whose layout the user has just deleted, unless it was changed after that."""
+        path, was = self._active_layout_path, self._layout_baseline
+        if self._loaded_from(path):
+            return self._layout_content_key() != was
+        edited = was is not None and self._layout_content_key() != was
+        return edited and path is not None or arr.has_colleagues(p) and (
+            edited or self._layout_on_disk is not None)
+
+    def _keep_unsaved(self, p, what: str) -> "str | None":
+        """Another layout is about to be opened, and ``what`` is so of the one on screen:
+        it is kept beside the project first. Returns what to tell the user, and None when
+        that copy cannot be made: then the other layout is not opened."""
+        kept = self._keep_working_aside(p, self._session_data())
+        if kept:
+            return f"{what}.{self._kept_aside_text(kept)}"
+        self.statusBar().showMessage(f"The other layout is not opened. {what}, and no copy of "
+                                     "it could be made — see the log.", 15000)
+        return None
 
     def _devices_not_started(self, data) -> int:
         """How many of the devices the layout file ``data`` lists are not running
@@ -7888,9 +8202,16 @@ class MainWindow(QMainWindow):
         same = None if existed else existing_layout(p, name)
         if same is not None:                       # another case of an existing name:
             name, path, existed = same, p.layout_path(same), True   # one file on Windows
-        if existed and QMessageBox.question(
-                self, "Replace layout?",
-                f"A layout named “{name}” already exists. Replace it?") \
+        question = f"A layout named “{name}” already exists. Replace it?"
+        if self._loaded_from(path) and layoutsave.same_file(path, self._active_layout_path):
+            # the one that is open: a save, which leaves what others have changed in it
+            if not arr.has_colleagues(p):
+                self._add_layout_now(p.id, name, path)
+                return
+            question = (f"“{name}” is the layout that is open, and what you change is saved "
+                        "into it. Save it now, and make the arrangement of its panels on this "
+                        "screen the shared one?")
+        if existed and QMessageBox.question(self, "Replace layout?", question) \
                 != QMessageBox.Yes:
             return
         if self._sync_running(p):                  # a merge may be writing layouts/:
@@ -7921,6 +8242,7 @@ class MainWindow(QMainWindow):
         if not existed and os.path.exists(path):   # the merge brought one: kept
             arrived, name = name, unique_layout_name(p, name)
             path = p.layout_path(name)
+        was_open = layoutsave.same_file(path, self._active_layout_path)
         try:
             self._write_session(path)              # snapshot the current dashboard
         except Exception:                          # noqa: BLE001 — reported + shown
@@ -7934,7 +8256,8 @@ class MainWindow(QMainWindow):
         self._refresh_explorer()
         self._republish_active_if_hub()            # share the named layout if on hub
         self.statusBar().showMessage(
-            f"Added layout “{name}” — it now autosaves"
+            (f"Saved layout “{name}”" if was_open else
+             f"Added layout “{name}” — it now autosaves")
             + (f" (a layout “{arrived}” arrived with the project sync and is kept)"
                if arrived else ""), 8000 if arrived else 5000)
         self._commit_project(f"Layout: {name}")    # §8.2 boundary commit

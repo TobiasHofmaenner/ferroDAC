@@ -196,7 +196,8 @@ def test_the_analysis_of_a_composition_panel_is_one_analysis(bench):
 
 def test_the_chart_for_a_second_quantity_is_one_chart(qapp, bench):
     """A chart shows one quantity. Where a merge has left two in it, every bench that
-    opens the layout moves the second one to a chart of its own."""
+    opens the layout moves the second one to a chart of its own, and calls it the same:
+    the first two that save the layout are not asked which title it should have."""
     shown = layout(panel("chart", 1, "Chart 1"),
                    routes={"g/p": ["chart-1"], "g/u": ["chart-1"]})["layout"]
     start, a, b = bench(shown), bench(shown), bench(shown)
@@ -206,9 +207,9 @@ def test_the_chart_for_a_second_quantity_is_one_chart(qapp, bench):
                 _source(dash, key, unit=unit)
                 dash.set_route(key, "chart-1", True)
             qapp.processEvents()
-        assert _titles(dash) == ["Chart 1", "Chart 2"]
+        assert _titles(dash) == ["Chart 1", "Chart 1 (V)"]
     both = _opened_on_two(start, a, b)
-    assert [p["title"] for p in both["panels"]] == ["Chart 1", "Chart 2"]
+    assert [p["title"] for p in both["panels"]] == ["Chart 1", "Chart 1 (V)"]
     assert both["routes"] == {"g/p": ["chart-1"], "g/u": [both["panels"][1]["id"]]}
 
 

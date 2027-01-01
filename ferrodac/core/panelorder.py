@@ -147,6 +147,15 @@ def merged(data: Any, layout: Any, entries: dict, owned: Iterable[str]) -> "dict
     return {pid: out[pid] for pid in sorted(out)}
 
 
+def changed_elsewhere(data: Any, entries: dict, seen: dict) -> set:
+    """The panels whose entry in the file ``data`` somebody else has changed, and this bench
+    has not: its own (``entries``) is as it was when it last read or wrote the file (``seen``,
+    in the form of ``memory_of``). A write leaves those to the file."""
+    filed = entries_of(data)
+    return {pid for pid, (_kind, keys) in seen.items()
+            if pid in filed and filed[pid] != keys and entries.get(pid) == keys}
+
+
 def put(out: dict, order: "dict | None") -> dict:
     """``out`` (a layout file being written) with ``order`` as its ``panel_order``
     (an empty one: the key is left out; None: the key stays as ``out`` has it),

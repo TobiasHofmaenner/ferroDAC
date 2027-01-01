@@ -61,16 +61,30 @@ def signature(canonical: "str | None") -> "str | None":
 
 
 def base_note(stem: str, shared: "str | None", here: "str | None", *,
-              wrote: bool) -> "dict | None":
+              wrote: bool, merges: bool = False) -> "dict | None":
     """The note for the working session: the bound layout's file stem, the
     signature of the shared layout this machine last loaded or wrote there
     (``shared``, a canonical string) and of the dashboard's layout at that moment
     (``here``; None when unknown), and whether this machine wrote it there
-    (``wrote``; False: it loaded it). None when ``shared`` is unknown."""
-    sig = signature(shared)
+    (``wrote``; False: it loaded it). None when ``shared`` is unknown.
+
+    ``merges``: colleagues' versions are merged into the file (since 1.5.0, in a project
+    with a repository). Then what was written here is in whatever the file holds later,
+    and no copy of it has to be kept: "wrote" is False.
+
+    Since 1.5.0 a save leaves what colleagues have changed in the file, so what it wrote
+    can hold more than the dashboard shows. Then "shared" is the dashboard's own signature
+    and "wrote" is False: the next open, of any version since 1.4.2, finds the file
+    changed elsewhere and shows it. (A 1.4.x that found it unchanged would show the
+    session, and its next edit would take the colleagues' changes back.) "file", what was
+    written, and "merges" are for 1.5.0 then (``last_held``, core.layoutsave.may_be_missing)."""
+    sig, mine = signature(shared), signature(here)
     if not stem or sig is None:
         return None
-    return {"layout": stem, "shared": sig, "here": signature(here), "wrote": bool(wrote)}
+    note = {"layout": stem, "shared": sig, "here": mine, "wrote": bool(wrote and not merges)}
+    if wrote and mine not in (None, sig):
+        note.update(shared=mine, wrote=False, file=sig, merges=merges)
+    return note
 
 
 def read_base(data, stem: str):
@@ -90,25 +104,36 @@ def read_base(data, stem: str):
     return shared, here, wrote if isinstance(wrote, bool) else True
 
 
+def last_held(data, stem: str) -> set:
+    """The signatures of what the bound layout's file held when this machine last loaded or
+    wrote it, as the note of the working session ``data`` has them: whoever finds a layout
+    of that content under another name has found the same one."""
+    base = read_base(data, stem)
+    return set() if base is None else {base[0], data[BASE_KEY].get("file")} - {None}
+
+
 @dataclass(frozen=True)
 class Reopen:
     """What a reopen shows. ``show``: "working" (this machine's session) or
     "shared" (the bound file's layout, inside this machine's session: its devices,
     window and panel arrangement stay). ``keep_aside``: keep a copy of the working
     session before it is replaced (it holds content nobody else has, or might).
-    ``publish``: the session holds a change made here that the shared file does
-    not have yet: the next autosave writes and publishes it. ``why`` names the case
-    (for the log and the tests)."""
+    ``why`` names the case."""
     show: str
     keep_aside: bool = False
-    publish: bool = False
     why: str = ""
 
 
 def reopen_choice(working, shared, base) -> Reopen:
     """Which layout a reopen shows, from the working session's layout
     (``working``), the bound shared file's (``shared``) and the session's note
-    (``base``, ``read_base``). Never raises (``safe_canonical``):
+    (``base``, ``read_base``). Never raises (``safe_canonical``).
+
+    The rule of 1.4.2 to 1.4.6, which have no more than the note's signatures. Where the
+    caller knows what the session held when it last met the file (core.layoutsave), it
+    still shows what this says, but merges a change made here into the file before it is
+    shown, and decides by itself whether a copy is kept ("changed elsewhere", "both
+    changed"; ``ui/app.py``, ``_reopen_bound``).
 
     - the shared file unreadable → the session ("shared unreadable"; the caller
       leaves that file alone);
@@ -143,7 +168,7 @@ def reopen_choice(working, shared, base) -> Reopen:
     changed_here = here_sig is None or signature(w) != here_sig
     if signature(s) == shared_sig:
         if changed_here:
-            return Reopen("working", publish=True, why="changed here")
+            return Reopen("working", why="changed here")
         return Reopen("working", why="unchanged")
     if not changed_here:
         return Reopen("shared", keep_aside=bool(wrote), why="changed elsewhere")

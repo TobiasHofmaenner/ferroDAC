@@ -4165,8 +4165,8 @@ class ProjectNavigator(QWidget):
 
     def _open_item(self, pay):
         t = pay.get("t")
-        if t == "layout" and not pay.get("active") and self.actions.open_layout:
-            self.actions.open_layout(pay["path"])
+        if t == "layout" and self.actions.open_layout:  # (the open one: with what colleagues
+            self.actions.open_layout(pay["path"])       # have changed in it since)
         elif t == "recording" and self.actions.reveal_path:
             self.actions.reveal_path(pay["path"])
         elif t == "doc":
@@ -4224,8 +4224,9 @@ class ProjectNavigator(QWidget):
             if cb is not None:
                 out.append((label, lambda cb=cb: cb()))
         elif t == "layout":
-            if not pay.get("active") and self.actions.open_layout:
-                out.append(("↗ Open", lambda path=pay["path"]: self.actions.open_layout(path)))
+            if self.actions.open_layout:
+                out.append(("↗ Open again" if pay.get("active") else "↗ Open",
+                            lambda path=pay["path"]: self.actions.open_layout(path)))
             out.append(("✎ Rename", lambda d=dict(pay): e("rename_layout", d)))
             out.append(("⧉ Duplicate", lambda d=dict(pay): e("duplicate_layout", d)))
             out.append(("✕ Delete", lambda d=dict(pay): e("delete_layout", d)))

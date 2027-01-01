@@ -2624,9 +2624,12 @@ class Dashboard(QObject):
                 return
             # Every computer that opens the layout gets here. So the id is made of what
             # led here: they all make the same chart, not one each.
+            # The same title as well, or the first two that save it would ask which one.
             pid = unique_id("chart-", f"{sink_key} {source_key}")
             if pid not in self._panels:
-                self.add_panel("chart", pid=pid, title=self._next_title("Chart"))
+                first, unit = self._panels.get(sink_key), self._sources[source_key].unit
+                self.add_panel("chart", pid=pid, title=f"{first.title if first else 'Chart'} "
+                                                       f"({unit or source_key.split('/')[-1]})")
             self.set_route(source_key, pid, True)
             log.info("routing gate: %s didn't fit %s (different dimension) → new chart %s",
                      source_key, sink_key, pid)

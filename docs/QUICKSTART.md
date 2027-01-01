@@ -541,15 +541,26 @@ itself is missing, nothing is synced until it is there again: restart ferroDAC, 
 A project's name, channels, bookmarks and layouts also come over the hub itself, within
 a moment. When you and a colleague change different things at the same time, both changes stay,
 also when one of you was offline. If you both changed the same thing, the status bar says that
-it needs a decision, and the **Log** what it is about; until then everybody shows the newer one.
-Whoever sets it again decides for all. If a message in the status bar says that changes from the
-hub are waiting, it also says why. Nothing is lost then, but what you change in that project
-waits as well, until the cause is gone. ferroDAC tries again on its own.
+it needs a decision, and the **Log** what it is about; until then everybody has the newer one,
+and the older one is kept beside it. Whoever sets it again decides for all. If a message in the
+status bar says that changes from the hub are waiting, it also says why. Nothing is lost then,
+but what you change in that project waits as well, until the cause is gone. ferroDAC tries again
+on its own.
 
-**A layout that is open is the exception.** It does not show a colleague's change until you open
-it again. If you change something in it before that, your screen is saved as it is, and what they
-changed in this layout since you opened it is undone for everybody. So when several people work
-on one layout, open it again before you change it.
+**A layout that is open** does not show a colleague's change until you open it again, so nothing
+moves on your screen while you work. To see it, double-click the layout in the Workspace tree, or
+choose **Open again** there. You can go on changing things before you do: what they changed in
+the meantime stays, and everybody gets both. If you change the very thing that they have changed,
+yours counts for now, and the status bar says so; the **Log** has theirs. To decide it for
+everybody, open the layout again and set that title, route or setting. What you deleted and they
+changed stays; open the layout again, and delete it once more if you still want to. If they
+deleted the whole layout and you change it, it is back for everybody, and stays when one of you
+opens it again and goes on with it.
+
+If a layout cannot be saved, for example because another program holds its file open, the status
+bar says **Layout NOT autosaved**. ferroDAC tries again with your next change, and when you open
+the project again. If you open another layout before that, your screen is kept in a file first,
+and the status bar names it. **File ▸ Open Layout…** opens that file as a layout of the project.
 
 This needs git on your computer and ferroDAC 1.5 on **every** computer of the project. A
 colleague's 1.4 still loses some of their own changes, and now and then puts an old title or panel
@@ -566,8 +577,9 @@ they next open the project, or start the app (once it has connected to the hub).
 To share chart names, open the same layout on every bench. Sharing a project
 that has no layout yet saves your dashboard as its **Default** layout. If a
 colleague changed the layout since you last had the project open, opening it
-shows their version; if your copy here held changes they may not have (made
-since, or your own change that their version replaced), it is saved first in
+shows their version, with what you changed in it. If something you did may not be in it any more
+(an older ferroDAC on another computer has put it back, or this computer has no git), your
+version is saved first in
 the `hub_cache` folder of your data folder as `<project id>.working-<date and
 time>.json` (the status bar names the file; **File ▸ Open Layout…** opens it and
 saves it as a shared layout of the project — the copy itself is never changed;
@@ -576,12 +588,11 @@ whose dashboard was kept only on this computer gets it back as a new shared
 layout named after your computer, for example `Working_layout_LABOR_1`; open it
 on the other benches to see its chart names there. Deleting the layout you have
 open switches to the project's next layout. A layout a colleague renamed opens
-under its new name with your arrangement of it. While the project is being synced
-with its shared repository, a layout change waits for the sync to finish (a second
-or two) and is then saved and published as usual. A layout you add then is saved
-when the sync has finished; if the sync brought a layout of the same name, yours
-gets the next free name (for example "Bake 2"), and if you open another project
-before the sync ends, the status bar says the layout was not added.
+under its new name with your arrangement of it. A layout you add while the project is being
+synced with its shared repository is saved when the sync has finished; if the sync
+brought a layout of the same name, yours gets the next free name (for example
+"Bake 2"), and if you open another project before the sync ends, the status bar
+says the layout was not added.
 
 ## If something is off
 

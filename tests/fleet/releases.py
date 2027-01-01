@@ -39,8 +39,10 @@ class Release:
     ``commit()`` is called when it commits offline changes before it replaces them."""
 
     def __init__(self, version, folder, publish, commit):
-        from qtpy.QtCore import QCoreApplication
-        self.app = QCoreApplication.instance() or QCoreApplication([])
+        from qtpy.QtWidgets import QApplication
+        # One for windows, though nothing here shows any: a process has only one, and a test
+        # that runs after this one in the same process may want windows.
+        self.app = QApplication.instance() or QApplication([])
         self.version, self.folder = version, folder
         self.projects, self.hubclient = load(version)
         self.publish_up, self.commit = publish, commit

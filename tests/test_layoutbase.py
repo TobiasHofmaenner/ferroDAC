@@ -23,8 +23,7 @@ def test_reopen_choice_tells_a_change_here_from_one_elsewhere():
     # nothing changed anywhere
     assert reopen_choice(base_l, base_l, b).why == "same"
     # changed here only: the session, and its change goes out
-    assert reopen_choice(mine, base_l, b) == Reopen("working", publish=True,
-                                                    why="changed here")
+    assert reopen_choice(mine, base_l, b) == Reopen("working", why="changed here")
     # changed elsewhere only: the shared one, nothing to keep — unless this machine
     # wrote what the session holds: a colleague's later publish (a bench still
     # showing an older copy) may have replaced this bench's own change without it
@@ -40,7 +39,7 @@ def test_reopen_choice_tells_a_change_here_from_one_elsewhere():
                                                        why="no base")
     # an unknown "here" counts as changed here
     assert reopen_choice(base_l, base_l, (b[0], None, False)).why == "same"
-    assert reopen_choice(mine, base_l, (b[0], None, False)).publish
+    assert reopen_choice(mine, base_l, (b[0], None, False)).why == "changed here"
 
 
 def test_a_layout_the_content_check_cannot_read_never_raises():
