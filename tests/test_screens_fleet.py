@@ -96,7 +96,7 @@ class Hunt:
             doc["_conflicts"] = known
             self.book.answer({**self.files(b), MAIN: json.dumps(doc).encode()}, slot)
             field = f"layout/panels[{pid}]" + ("/title" if what == "title" else "")
-            self.answered[b.name].update({field: set(tokens_of(m)) for m in known
+            self.answered[b.name].update({m["field"]: set(tokens_of(m)) for m in known
                                           if m["field"] == field})
 
     def save(self, b) -> None:

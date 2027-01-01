@@ -2669,7 +2669,7 @@ rest (`core/layoutsave.py`, without Qt; the merge is §8.6's).
   Opened layouts of 1.4.0 to 1.4.6 export something else than they hold (keys that are new, or
   old), and that is no edit either, because the base is the export.
 - *Both changed the same value:* this screen's counts, for it was typed last, and the other one is
-  kept beside it as an open question (§8.6.4). The user is told once, by the save. The question
+  kept beside it as an open question (§8.6.5). The user is told once, by the save. The question
   is answered by whoever sets that value having seen it: on a screen that was opened with it,
   and only as long as it is open in the file as well. The base therefore has the questions, too,
   from the very bytes that were shown. Somebody who types on without having opened the layout
@@ -2719,7 +2719,22 @@ question says that.
 kept beside the project (`hub_cache`, or `kept` in the data folder for a project that is not a
 hub's), and the notice names it. When that fails, the other layout is not opened.
 
-*What it costs*: @@COST@@
+*What it costs* the window's thread, the whole autosave with its record handed on and
+`working.json` (the dev box, 2027-01-01, median of 15; 1.4.6's way in brackets):
+
+| Panels | Routes | File | nothing edited | an edit | an edit, and the file has others' |
+|---|---|---|---|---|---|
+| 10 | 120 | 10 KB | 1 ms (1) | 6 ms (2) | 5 ms (3) |
+| 30 | 360 | 30 KB | 2 ms (2) | 12 ms (5) | 12 ms (5) |
+| 100 | 1200 | 102 KB | 9 ms (9) | 43 ms (19) | 41 ms (18) |
+
+The longest was 51 ms.
+
+*Tests*: `test_layoutsave.py` (the merge and the note, without a window),
+`test_layout_merging_save.py` (two real windows, case by case), `test_sync_in_the_app.py` (a save
+in the middle of a git merge and of a record), `test_screens_fleet.py` (`-m fleet`: random edits
+on screens that are behind, and three faults planted in the code, which it finds),
+`test_mixed_fleet.py` (`-m fleet`: 1.4.6 on the folder a save left behind).
 
 **Solo projects (Q-A6).** Nobody shares them, so they have no chip and no Share. The
 autosave writes the open layout when the content changed **or** a gesture changed
@@ -4791,8 +4806,9 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   voltage. Nobody's edit is lost, so nobody is asked. But a chart shows one quantity, so
   every bench that opens the layout makes a new chart for the other one by itself
   (`_migrate_refused_route`). The merge does not know quantities. So the id of that chart
-  is made of the two it is about, `unique_id("chart-", chart + source)`: all benches make
-  the same. (Up to 1.4.6 each makes its own.)
+  is made of the two it is about, `unique_id("chart-", chart + source)`, and its title of the
+  chart's and the unit, "Pressure (V)": all benches make the same. (Up to 1.4.6 each makes its
+  own.)
 - **The dialog.** An alternative can name an item that is gone by now: a gauge asked
   whether it shows `cur/cur1` or a channel, and a third bench has deleted that cursor. The
   question stays, as nobody has answered it, but that alternative has to be shown as one
@@ -4816,6 +4832,11 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   (`SyncResult.gone`, `ProjectRecords.closed`).
 - **An edit by 1.4.0 to 1.4.2 that meets no other** comes through byte for byte, and so
   without the arrangement. The app deals with that as before (8.5).
+- **A save** (built 2026-12-31, `core/layoutsave.py`, §8.5.4) is a merge as well, of the screen
+  into the file. Three things of this library it relies on: `renumbered` finds the item that a
+  screen still shows under its old id; a question is answered by a side that has changed the
+  value and *has the question in its document*, so the screen gets only those it was opened
+  with; and a deletion against an edit keeps the item.
 - **Unique ids for new panels** (built 2026-12-31) make the rules for counted ids
   unnecessary, but they have to stay while 1.4.x is in use. A merge takes two items with
   one unique id for one item. So what somebody makes gets a random id, and what the app

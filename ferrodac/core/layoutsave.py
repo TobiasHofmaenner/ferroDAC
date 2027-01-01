@@ -232,12 +232,13 @@ def note(stem: str, seen: Seen, session: "str | None", held: "str | None",
     return out
 
 
-def seen_of(session: dict, stem: str, path: str, doc: "dict | None") -> "Seen | None":
+def seen_of(session: dict, stem: str, path: str, doc: Any) -> "Seen | None":
     """The base of the working session ``session``, bound to the layout file ``path`` (``stem``)
     that holds ``doc`` (None: not readable). None when nobody can tell what was changed in the
     session: a version up to 1.4.6 has written its note and an edit was not saved after that, or
     has written none at all and the two differ. Then the caller does as they did."""
-    mine, filed = (d.get("layout") if isinstance(d, dict) else None for d in (session, doc))
+    mine: Any = session.get("layout")
+    filed: Any = doc.get("layout") if isinstance(doc, dict) else None
     key, there = safe_canonical(mine), safe_canonical(filed)
     if key is not None and key == there:            # the session shows the file, so its
         return Seen.of(path, mine, marks_of(doc))   # questions as well, whoever put them
