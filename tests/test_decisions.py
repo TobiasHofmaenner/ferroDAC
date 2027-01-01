@@ -762,3 +762,41 @@ def test_another_folder_with_the_same_cache(folder, tmp_path):
 def test_when(at, said):
     assert when(at_time(*at), datetime.fromtimestamp(NOW)) == said
     assert when("nonsense") == when(None) == when("") == when(1e300) == ""
+
+
+# --- what the app asks before it writes -----------------------------------------------------------------
+
+def test_a_row_belongs_to_one_project(folder):
+    """The same folder name and the same question in another project: its row does nothing."""
+    q = one(folder, MAIN, rich(), changed(rich(), sets("chart-1", title="a")),
+            changed(rich(), sets("chart-1", title="b")))
+    assert D.belongs(here(folder), q) and not D.belongs(here(folder, pid="p2"), q)
+    assert D.belongs(here(folder, name="Ben"), q)
+
+
+def test_deleting_a_copy(folder):
+    """It is said to git and the hub first, or the file would come back as a missing one. Only
+    what stands in conflicts/, and only in this project."""
+    from ferrodac.core import gitnotes
+    from ferrodac.core.projects import Project
+    (folder / ".git").mkdir()
+    rel = "conflicts/Plan (CRYO-PC 2026-12-31 11112222).md"
+    path = put(folder, rel, b"x")
+    project, (row,) = Project(str(folder)), lists(folder).copies
+    for other in (dataclasses.replace(row, rel="project.json"), dataclasses.replace(row, kind=BACK)):
+        assert D.delete_copy(project, here(folder), other) == D.ELSEWHERE
+    assert D.delete_copy(project, here(folder, pid="p2"), row) == D.ELSEWHERE and path.exists()
+    assert D.delete_copy(project, here(folder), row) == "" and not path.exists()
+    assert gitnotes.marks(str(folder)) == {rel}
+    assert D.delete_copy(project, here(folder), row) == ""      # (somebody was faster)
+    path.mkdir()                                                # cannot be deleted
+    (path / "x").write_text("")
+    assert D.delete_copy(project, here(folder), row).startswith("Not done:") and path.exists()
+
+
+def test_the_files_of_a_row_are_those_that_are_back_now(folder):
+    (row,) = lists(folder, back=("a.md", "b.md")).back
+    assert D.is_back(here(folder, back=("b.md", "a.md")), row) or \
+        D.is_back(here(folder, back=("a.md", "b.md")), row)
+    assert not D.is_back(here(folder, back=("a.md", "b.md", "c.md")), row)
+    assert not D.is_back(here(folder), row)

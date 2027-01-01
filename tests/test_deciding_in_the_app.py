@@ -20,7 +20,8 @@ from qtpy.QtWidgets import QDockWidget
 
 pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
 
-from ferrodac.core import projects
+from ferrodac.core import projectgit, projects
+from ferrodac.core.projectgit import ProjectRepo
 from ferrodac.core.recordstate import ProjectRecords
 from ferrodac.ui.decide import Actions
 from ferrodac.ui.deciding import Deciding
@@ -563,6 +564,7 @@ def test_three_pcs_at_one_hub(benches):
     b.title("chart-1", "of B")
     meet(a, b, c)
     assert signs(a, b, c) == ["1 to decide", "1 to decide", None]
+    assert (sign(a), sign(b), sign(c)) == ("", "", "1 value")   # (one of the two at each PC)
     window(c)
     assert "1 more, changed on other PCs" in says(c.w._deciding.window)
     click(c, "of ", "of A")
@@ -624,6 +626,113 @@ def test_the_line_when_a_layout_is_opened(benches):
         looked(x)
         still(x)
     assert [len([m for m in x.told if m == line]) for x in (a, b, c)] == [1, 1, 0]
+
+
+class Solo(Bench):
+    """A PC that has the project as a folder of its own list, and no hub."""
+
+    def __init__(self, qapp, make_window, name, home, folder):
+        self.qapp, self.make_window, self.name = qapp, make_window, name
+        self.dir, self.queue, self.told, self.folder = str(home), [], [], str(folder)
+        self.hub, self.built = Hub({}), []
+        self.start(online=False)
+        self.w._git_identity = lambda: (name, f"{name}@example.com")
+        self.w._project_mgr.track(self.folder)
+        self.w._switch_project(PID)
+        self.save()
+
+
+def folder_with_project(folder) -> None:
+    """One that ferroDAC has made, with a layout in it, and no git."""
+    os.makedirs(folder / "layouts")
+    (folder / "project.json").write_text(json.dumps({
+        "schema": 1, "id": PID, "name": "Shared", "created": "2026-12-01T08:00:00",
+        "modified": "2026-12-01T08:00:00"}, indent=2))
+    (folder / MAIN).write_text(json.dumps(layout_doc([chart(1), chart(2), gauge()]), indent=2))
+
+
+def open_main(b) -> None:
+    b.w._open_layout(b.path())
+    b.save()
+    looked(b)
+    assert {"chart-1", "chart-2"} <= b.shown().keys()
+
+
+def test_git_alone(qapp, make_window, tmp_path, monkeypatch):
+    """Three PCs that push and pull in the History window, without a hub. Who merges has the
+    chip, and so has the other one who has typed; nobody has to know about git to answer."""
+    now = ["Anna"]                              # (one at a time; the computer is the same)
+    monkeypatch.setattr(projectgit, "bench_id", lambda: f"ferrodac@{now[0]}")
+    url = str(tmp_path / "hub.git")
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", url], check=True)
+    folder_with_project(tmp_path / "Anna" / "p")
+    first = ProjectRepo(str(tmp_path / "Anna" / "p"))
+    first.init()
+    first.set_remote(url, allow_local=True)
+    assert first.commit("Start", author=("Anna", "a@example.com")) and first.push()[0]
+    pcs = []
+    for name in ("Anna", "Ben", "Cara"):
+        now[:] = [name]
+        folder = tmp_path / name / "p"
+        if name != "Anna":
+            ProjectRepo.clone(url, str(folder), allow_local=True)
+        pcs.append(Solo(qapp, make_window, name, tmp_path / name / "app", folder))
+        open_main(pcs[-1])
+
+    def exchange(b) -> None:                    # what "Pull" and "Push" do
+        now[:] = [b.name]
+        b.idle()
+        repo = ProjectRepo(b.project.path)
+        res = repo.pull(author=b.w._git_identity())
+        assert res.ok, res.message
+        b.w._project_sync.took(PID, res)
+        assert repo.push()[0]
+        b.idle()
+    for b in pcs:
+        exchange(b)
+    anna, ben, cara = pcs
+    for b in (anna, ben):
+        now[:] = [b.name]
+        b.title("chart-1", f"of {b.name}")
+    for b in (anna, ben, cara, anna):
+        exchange(b)
+    assert signs(*pcs) == ["1 to decide", "1 to decide", None]
+    window(anna)
+    now[:] = ["Anna"]
+    click(anna, "of ", "of Anna")
+    still(anna)
+    for b in (anna, ben, cara):
+        exchange(b)
+    assert signs(*pcs) == [None] * 3 and anna.raw() == ben.raw() == cara.raw()
+    assert anna.filed()["chart-1"] == anna.shown()["chart-1"] == "of Anna"
+    assert sign(ben) and sign(cara)             # (theirs is another one: "Show")
+    assert commits(cara).count("Decided: Chart “of Ben” › title") == 1
+
+
+def test_a_folder_that_two_pcs_share(qapp, make_window, tmp_path, monkeypatch):
+    """By a network drive or a sync tool: no hub, and git is not even installed. Nobody tells
+    the other PC; it looks when somebody comes back to the window."""
+    monkeypatch.setenv("PATH", str(tmp_path))
+    folder = tmp_path / "share" / "p"
+    folder_with_project(folder)
+    anna, ben = (Solo(qapp, make_window, n, tmp_path / n, folder) for n in ("Anna", "Ben"))
+    for b in (anna, ben):
+        open_main(b)
+    anna.title("chart-1", "of Anna")
+    ben.title("chart-1", "of Ben")
+    # (who has typed the value that Ben has found in the file is not known without a hub and git)
+    assert signs(anna, ben) == [None, "1 to decide"] and sign(anna) == "1 value"
+    window(anna)
+    click(anna, "of Ben", "of Anna")
+    still(anna)
+    assert anna.shown()["chart-1"] == ben.filed()["chart-1"] == "of Anna"
+    assert signs(anna, ben) == [None, None]
+    assert ben.shown()["chart-1"] == "of Ben" and sign(ben) == "1 value"
+    ben.title("chart-2", "two")                 # his next save does not ask again
+    assert not ben.asked() and ben.filed()["chart-1"] == "of Anna"
+    ben.w._deciding.changed.click()
+    assert pump(qapp, cond=lambda: ben.shown()["chart-1"] == "of Anna") and sign(ben) == ""
+    assert not (folder / ".git").exists()
 
 
 # --- the sign --------------------------------------------------------------------------------------------------

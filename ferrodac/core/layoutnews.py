@@ -10,7 +10,9 @@ is soon not looked at any more. So these are left out:
   * what nobody is asked about either (``Silent``): a dock, a slider, the order of the curves
   * what was different already when the layout was opened: the app does not show all that can
     stand in a file, and opening it again would change nothing
-  * a value with an open question: the window "Changes to decide" shows that one
+  * a value that somebody at this PC is asked about: the chip "to decide" stands beside the
+    sign, and both would speak of the same title. A question between others has no chip here,
+    so that the screen shows another value than everybody else's is news
   * what was decided on this PC and comes onto the screen by itself (``ui/deciding.py``)
 """
 
@@ -49,8 +51,8 @@ def news(seen: Seen, filed: "str | None", opened: "tuple | None" = None,
          apart: Iterable[str] = ()) -> str:
     """"2 values and 1 new chart by colleagues"; "" when the screen shows all there is.
     ``filed``: the layout in the file, canonical. ``opened``: the same and the ``Seen`` of the
-    moment when the layout was opened. ``apart``: the places of questions, open or just
-    decided here."""
+    moment when the layout was opened. ``apart``: the places of questions that the other chip
+    counts, or that were just decided here."""
     found = differences(seen.key, filed)
     if found and opened is not None:
         as_ever = differences(opened[1].key, opened[0])
@@ -103,8 +105,12 @@ def _place_of(path: tuple) -> str:
 
 def _same_without(pair: tuple, items: set) -> bool:
     """Whether a channel goes into the same things as before, apart from these items."""
-    a, b = ({s for s in json.loads(text or "[]")
-             if not items & {s, s.removeprefix("procin/"), s.partition("/")[0]}} for text in pair)
+    try:                                        # (each entry of the list is a JSON text)
+        a, b = ({s for s in map(str, map(json.loads, json.loads(text or "[]")))
+                 if not items & {s, s.removeprefix("procin/"), s.partition("/")[0]}}
+                for text in pair)
+    except (ValueError, TypeError):             # no list of names: then it is a value
+        return False
     return a == b
 
 

@@ -36,7 +36,7 @@ from ..core import decisions, layoutnews
 from ..core.decisions import DELETE, ELSEWHERE, Cache, Decided, Here, Lists, Question, Row
 from ..core.errors import report
 from ..core.layoutbase import safe_canonical
-from ..core.layoutsave import Seen, asked_in
+from ..core.layoutsave import Seen
 from ._common import LastingLine
 from .decide import ChangedChip, DecideChip, DecideWindow
 from .tasks import TaskRunner
@@ -446,5 +446,6 @@ def _looked(job: _Look, cache: Cache) -> _Look:
         if doc is not None:
             news = layoutnews.news(job.seen, safe_canonical(doc.get("layout")),
                                    job.opened, (*job.decided, *(
-                                       str(m.get("field")) for m in asked_in(doc))))
+                                       str(q.entry["field"]) for q in lists.mine
+                                       if q.rel == here.open_layout)))
     return replace(job, lists=lists, ended=decisions.ended(here, gone) if gone else {}, news=news)
