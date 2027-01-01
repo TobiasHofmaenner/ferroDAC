@@ -642,8 +642,9 @@ class Line(_Held):
 
     def __init__(self, row: Row, actions: "tuple[tuple[str, str], ...]" = ()):
         super().__init__()
-        self.row = row
+        self.row = row                      # what stands here, and what a click is about
         self.ended = False
+        self._next: "Row | None" = None     # news that need more room, see ``catch_up``
         policy = self.sizePolicy()
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
@@ -666,10 +667,10 @@ class Line(_Held):
         return [] if self.ended else list(self._buttons)
 
     def say(self, text: str, ended: bool = False) -> None:
-        """What became of it stands where the second line was. ``ended``: the buttons go."""
+        """Another second line: what became of it. ``ended``: the buttons go."""
         focus = any(b.hasFocus() for b in self._buttons)
         self.hold()
-        self._sub.set_text(in_one_line(text))
+        self._sub.set_text(text)
         if ended and not self.ended:
             self.ended = True
             if focus:                       # (not to the next row's buttons)
@@ -683,10 +684,26 @@ class Line(_Held):
         if row is None:
             if not self.ended:
                 self.say(ROW_ENDED.get(self.row.kind, ENDED), ended=True)
-        elif not self.ended and row != self.row:
-            self.row = row
-            self._title.swap(row.title)
-            self._sub.swap(row.sub)
+        elif row == self.row:
+            self._next = None
+        elif not self.ended:
+            was = self.row
+            if self._title.swap(row.title) and self._sub.swap(row.sub):
+                self.row, self._next = row, None
+            else:
+                self._title.set_text(was.title)
+                self._next = row
+
+    def catch_up(self) -> bool:
+        """A click on a row that says something else by now: it shows that, in the room it
+        needs, and does nothing else. False: it is as it stands here."""
+        row, self._next = self._next, None
+        if row is None:
+            return False
+        self.row = row
+        self._title.set_text(row.title)
+        self.say(row.sub)
+        return True
 
     # -- its own layout: the height depends on where the buttons stand ----------------------
     def _arrange(self, width: int, place: bool) -> int:

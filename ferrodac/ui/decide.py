@@ -185,9 +185,11 @@ class _Head(QWidget):
         box = QVBoxLayout()
         box.setSpacing(1)
         self.title = Text(bold=True)
+        box.addStretch(1)                   # in the middle of the button's height
         box.addWidget(self.title)
         if sub:
             box.addWidget(Text(sub, GREY, size=-1))
+        box.addStretch(1)
         row.addLayout(box, 1)
         self.all: "Button | None" = None
         if bulk:
@@ -290,6 +292,7 @@ class DecideWindow(QDialog):
             if self.isMinimized():
                 self.showNormal()
         else:
+            self.setWindowState(Qt.WindowState.WindowNoState)   # (closed while maximised)
             self._fill()
             self._put_beside(main)
             self.show()
@@ -326,9 +329,10 @@ class DecideWindow(QDialog):
         for line in self._lines:
             line.arrived(rows.pop(_same(line.row), None))
         # what is new comes below everything that is there
-        self._add(L, [q for q in L.mine if place(q) in asked],
+        self._add([q for q in L.mine if place(q) in asked],
                   [q for q in L.others if place(q) in asked],
                   [r for r in _rows(L) if _same(r) in rows])
+        self._foot.set_text(_old_versions(L.old))
         self._tally()
 
     def _fill(self) -> None:
@@ -358,7 +362,8 @@ class DecideWindow(QDialog):
             self._v.addWidget(Text(sub, GREY, center=True))
             self._v.addStretch(1)
         else:
-            self._add(L, L.mine, L.others, _rows(L))
+            self._add(L.mine, L.others, _rows(L))
+        self._foot.set_text(_old_versions(L.old))
         old = self._scroll.takeWidget()
         self._scroll.setWidget(body)
         if old is not None:
@@ -372,7 +377,7 @@ class DecideWindow(QDialog):
             if self._own_size == self.size() and not self._size_set():
                 self._resize_to(self._wanted())
 
-    def _add(self, L: Lists, mine, others, rows) -> None:
+    def _add(self, mine, others, rows) -> None:
         """Cards and rows at the end, each kind under its heading."""
         for kind, questions in ((MINE, mine), (OTHERS, others)):
             for q in questions:
@@ -389,7 +394,6 @@ class DecideWindow(QDialog):
             line.clicked.connect(self._row_clicked)
             self._lines.append(line)
             self._append(line)
-        self._foot.set_text(_old_versions(L.old))
 
     def _append(self, w: QWidget) -> None:
         self._v.insertWidget(self._v.count() - 1, w)        # (above the stretch)
@@ -491,7 +495,7 @@ class DecideWindow(QDialog):
         self._later.start()
 
     def _row_clicked(self, line: Line, key: str) -> None:
-        if self._too_soon():
+        if self._too_soon() or line.catch_up():
             return
         r = line.row
         name = in_one_line(r.title, 120)

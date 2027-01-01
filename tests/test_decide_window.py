@@ -265,13 +265,25 @@ def test_a_place_this_version_does_not_know(window):
     (Lists(), "No project is open")])
 def test_nothing_to_show(window, lists, says):
     w = window(lists)
-    assert says in _says(w) and not w._cards
+    assert says in _says(w) and not w._cards and not any("1.5.0" in s for s in _says(w))
     assert [b.text() for b in _buttons(w)] == ["Close"]
 
 
 def _buttons(w):
     from ferrodac.ui.decidecards import Button
     return [b for b in w.findChildren(Button) if b.isVisible()]
+
+
+def test_the_line_about_an_old_pc_stands_also_in_an_empty_window(window):
+    w = window(_lists(pcs=PCS))
+    assert any(s.startswith("OFFICE-3 (1.4.6) can still") for s in _says(w))
+    w.set_lists(_lists(pid="p2"))
+    assert not any("OFFICE-3" in s for s in _says(w))
+    from ferrodac.ui.decide import _old_versions
+    many = [(f"PC-{i}", "1.4.2", True) for i in range(7)]
+    assert "".join(t for t, _c in _old_versions(many)) == (
+        "PC-0 (1.4.2), PC-1 (1.4.2), PC-2 (1.4.2) and 4 more PCs can still replace changes "
+        "without asking. Install ferroDAC 1.5.0 on them.")
 
 
 def test_forty_questions(qapp, window):
@@ -820,6 +832,26 @@ def test_copies_and_files_that_are_there_again(qapp, window):
     assert _unmoved(w, before) == []
 
 
+def test_more_files_than_the_row_names(qapp, window):
+    """A click is about the files that stand there. More of them: it shows them first."""
+    w = window(_lists(back=(BACK_ROW,), copies=(COPY_ROW,)), size=(480, 500))
+    line = w._lines[1]
+    before = _places(w)
+    same = Row("b2", BACK, "4 files", BACK_ROW.sub + ", a")
+    w.set_lists(_lists(back=(same,), copies=(COPY_ROW,)))
+    _pump(qapp)
+    assert "4 files" in _says(line) and _unmoved(w, before) == []
+    many = Row("b3", BACK, "60 files", ", ".join(f"docs/Plan {i}.md" for i in range(60)))
+    w.set_lists(_lists(back=(many,), copies=(COPY_ROW,)))
+    _pump(qapp)
+    assert "4 files" in _says(line) and _unmoved(w, before) == []
+    _button(line, "Keep them").click()
+    _pump(qapp)
+    assert w._do.did == [] and "60 files" in _says(line) and _cut(w) == []
+    _button(line, "Keep them").click()
+    assert w._do.did == [("keep back", many)]
+
+
 def test_a_copy_whose_document_is_gone(window):
     row = Row("c2", COPY, "Plan.md", "The version from CRYO-PC", "conflicts/Plan.md")
     w = window(_lists(copies=(row,)))
@@ -1014,6 +1046,19 @@ def test_it_remembers_the_size_it_was_given(qapp, window, main):
         w = window(_lists(TITLE), main=main)
         assert w.width() >= 480
         w.close()
+
+
+def test_closed_while_maximised(qapp, window, main):
+    from ferrodac.ui import decide as D
+    from ferrodac.ui._common import app_settings
+    w = window(_lists(TITLE), main=main)
+    w.showMaximized()
+    _pump(qapp)
+    w.close()
+    assert app_settings().value(D.SIZE_KEY) is None
+    w.open_beside(main)
+    _pump(qapp)
+    assert not w.isMaximized() and w.width() == D.SIZE.width()
 
 
 def test_opened_twice_it_stays_where_it_is(qapp, window, main):
