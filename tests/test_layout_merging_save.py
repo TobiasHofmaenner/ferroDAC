@@ -311,6 +311,50 @@ def test_an_order_of_channels_that_a_colleague_has_changed(benches):
     assert a.d.export_panel_order() == {"chart-1": ["u/b", "u/c", "u/a"]}
 
 
+def test_two_dimensions_in_one_chart_ask_nothing(benches, qapp):
+    """A chart shows one unit. One that an older version has given two is opened with a second
+    chart for the other one, on every PC by itself: the same chart, so nobody is asked about it."""
+    from tests.harness.sharedstate_fixtures import DEVICES
+    hub, a, b = benches()
+    for x in (a, b):
+        x.w.manager.request_devices(DEVICES)
+        assert pump(qapp, cond=lambda x=x: len(x.d._sources) > 5)
+    units = {}
+    for key, port in a.d._sources.items():
+        if port.dtype == "float" and key in b.d._sources:
+            units.setdefault(port.unit, key)
+    (_u1, first), (unit, second) = list(units.items())[:2]
+    hub.colleague(lambda d: d["layout"].update(routes={first: ["chart-1"], second: ["chart-1"]}))
+    a.d.add_panel("chart", title="Mine")       # (one more here: "Chart 6" there, 7 here)
+    a.d._emit_ports()
+    a.save()
+    meet(a, b)
+    for x in (a, b):
+        x.reopen()
+        assert pump(qapp, cond=lambda x=x: len(x.d._panels) == len(x.filed()) + 1
+                    or f"t1 ({unit})" in x.filed().values(), timeout=5)
+        x.save()
+    meet(a, b)
+    assert f"t1 ({unit})" in a.filed().values() and len(a.filed()) == 6
+    assert a.filed() == b.filed() and not a.asked() and not b.asked()
+
+
+def test_a_slider_is_part_of_the_layout(benches):
+    """Its position is saved with it. A save without a move leaves a colleague's; of two that
+    have moved it the later one counts, and nobody is asked (DESIGN §8.6.4)."""
+    slider = {"id": "slider-2", "kind": "slider", "title": "Valve", "state": {
+        "pos": 0, "min": 0.0, "max": 10.0, "step": 0.5, "unit": "V"}}
+    hub, a, b = benches(2, {"Main": layout_doc([chart(1), slider])})
+    a.d.panel("slider-2")._slider.setValue(5)
+    a.save()
+    meet(a, b)
+    b.title("chart-1", "B1")
+    assert b.doc()["layout"]["panels"][1]["state"]["pos"] == 5 and not b.asked()
+    b.d.panel("slider-2")._slider.setValue(9)
+    b.save()
+    assert b.doc()["layout"]["panels"][1]["state"]["pos"] == 9 and not b.asked()
+
+
 # -- a new id --------------------------------------------------------------------------------
 
 def two_new_ones(hub, b, panel=chart, marks=()):
@@ -752,6 +796,25 @@ def test_the_name_of_the_open_layout_is_a_save(benches, monkeypatch):
     b.title("chart-1", "B1", save=False)       # the save raises a question: that is what is said
     b.w._on_add_layout()
     assert b.asked() and "others had changed the same" in b.told[-1]
+
+
+def test_an_arrangement_does_not_move_the_base(benches):
+    """Reset, its undo and a Share change what is on the screen, or the file's arrangement, and
+    nothing in the layout."""
+    hub, a, b = benches()
+    a.title("chart-1", "A1")
+    meet(a, b)
+    acts = b.w._arr_actions
+    acts._apply(b.w._arranger.tree())          # (what Reset and its undo do)
+    b.w._save_arrangement()
+    b.save()
+    acts.share(ask=False)
+    b.idle()
+    assert b.shown()["chart-1"] == "t1" and b.filed()["chart-1"] == "A1"
+    b.title("chart-2", "B2")
+    meet(a, b)
+    assert a.filed()["chart-1"] == "A1" and a.filed()["chart-2"] == "B2" and not a.asked()
+    assert a.doc()["arrangement"]["shared_by"]
 
 
 # -- a folder that another program syncs --------------------------------------------------------

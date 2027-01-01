@@ -19,7 +19,7 @@ import pytest
 pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
 from projects_hub import ProjectsHub, pump
 
-from ferrodac.core import gitnotes
+from ferrodac.core import gitnotes, recordstate
 from ferrodac.core.gitput import GitPut
 from ferrodac.core.projectgit import ProjectRepo
 from ferrodac.core.projectlock import ProjectLock
@@ -241,6 +241,11 @@ def _retitle(folder, name, i, title):
     path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
 
 
+def _with_title(doc, i, title):
+    doc["layout"]["panels"][i]["title"] = title
+    return doc
+
+
 def _title(folder, name, i):
     path = Path(folder) / "layouts" / f"{name}.json"
     return json.loads(path.read_text(encoding="utf-8"))["layout"]["panels"][i]["title"]
@@ -354,6 +359,62 @@ def test_an_edit_reaches_the_hub_before_git_stores_it(qapp, pc, hub, shared, rep
     n = hub.record(PID)["version"]
     assert "mine" in [w["name"] for w in hub.record(PID)["windows"]]
     assert f"ferroDAC-Record: {n}" in repo.git("log", "-1", "--format=%B", "main")
+
+
+@pytest.mark.parametrize("step", ["ready", "journal written", "file layouts/Main.json", "index",
+                                  "done", "a record"])
+def test_a_save_in_the_middle(qapp, pc, hub, shared, repo, tmp_path, monkeypatch, step):
+    """The autosave waits neither for a git merge nor for a hub record, and both have the folder
+    for themselves at that moment. What was typed here and what comes in are both there, in the
+    folder, at the hub and in git, and the screen stays as it is."""
+    a = pc("a").open()
+    a.synced()
+    d, want, done = a.w.dashboard, threading.Event(), threading.Event()
+    assert os.path.basename(a.w._active_layout_path) == "Main.json"
+    a.w._autosave_timer.setInterval(10 ** 8)
+
+    def stop_here():                                    # (the worker, once)
+        if not want.is_set():
+            want.set()
+            assert done.wait(10)
+
+    def save() -> bool:                                 # (the window, meanwhile)
+        if want.is_set() and not done.is_set():
+            d.retitle_panel(d.panel("chart-2"), "mine")
+            d._emit_ports()
+            began = time.perf_counter()
+            a.w._do_autosave()
+            took.append(time.perf_counter() - began)
+            done.set()
+        return done.is_set()
+    took: list = []
+    if step == "a record":
+        real = recordstate.RecordStore._replace
+        monkeypatch.setattr(recordstate.RecordStore, "_replace", lambda *args: (
+            stop_here(), real(*args))[1])
+        a.project().add_window("so that there is a merge", 1.0, 2.0)
+        hub.colleague(PID, lambda rec: rec["layouts"].update(Main=json.dumps(
+            _with_title(json.loads(rec["layouts"]["Main"]), 0, "theirs"))))
+    else:
+        monkeypatch.setattr(GitPut, "probe", staticmethod(
+            lambda now: stop_here() if now == step else None))
+        colleague(repo, tmp_path, lambda folder: _retitle(folder, "Main", 0, "theirs"))
+        assert a.s.sync(PID, "test")
+    assert pump(qapp, save, 20.0)
+    assert pump(qapp, a.idle, 20.0)
+    a.synced()
+    a.synced()
+    record = json.loads(hub.record(PID)["layouts"]["Main"])
+    stored = json.loads(repo.git("show", "main:layouts/Main.json"))
+    here = json.loads((a.folder / "layouts" / "Main.json").read_text(encoding="utf-8"))
+    for doc in (here, record, stored):
+        assert [p["title"] for p in doc["layout"]["panels"]][:2] == ["theirs", "mine"]
+        assert "_conflicts" not in doc
+    assert d.panel("chart-1").title != "theirs" and not lines(a.said, *FRIGHT), a.said
+    assert took[0] < 2 and not lines(a.said, "NOT autosaved")
+    a.w._switch_project(next(q.id for q in a.w._project_mgr.projects() if q.id != PID))
+    a.w._switch_project(PID)
+    assert d.panel("chart-1").title == "theirs" and d.panel("chart-2").title == "mine"
 
 
 # --- a file that is open elsewhere, and one that is missing ------------------------------------------
