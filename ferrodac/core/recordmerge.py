@@ -365,11 +365,12 @@ def next_base(base: Files, now: Files, got: Files) -> Files:
     What we kept stays in the base, as both sides last had it. Else two benches that kept the
     same chart seem to have made a new one each, and then there are two.
 
-    And the question about it is not in the base of a layout in which we have something
-    unsent: whoever changes the item *after* the question was put has answered it, and our
-    change is from before. One that we have answered stays there (``got`` does not ask it any
-    more): the next record can still have it, when somebody else was faster again, and that
-    must not look like a question of his."""
+    And the question about it is not in the base while we have something unsent in that item:
+    whoever changes it *after* the question was put has answered it, and our change is from
+    before. Any other question is there, also while we have changed something else: it can be
+    answered by the time we are heard, and without it in the base we would ask it again. So
+    can one that we have answered ourselves (``got`` does not ask it any more), when somebody
+    else was faster once more."""
     out = dict(now)
     for rel in filter(is_layout, got):
         if rel not in now:
@@ -381,11 +382,12 @@ def next_base(base: Files, now: Files, got: Files) -> Files:
         doc = _doc(now[rel])
         if doc is None:
             continue
-        if any(map(_keeps_an_item, entries(now[rel]))) and differences(
-                {rel: got[rel]}, {rel: now[rel]}):
+        if any(map(_keeps_an_item, entries(now[rel]))):
             asked = {m["field"] for m in entries(got[rel]) if len(_list(m.get("values"))) > 1}
-            doc["_conflicts"] = [m for m in entries(now[rel])
-                                 if not (_keeps_an_item(m) and m["field"] in asked)]
+            ours = [path for _rel, path in changes({rel: now[rel]}, {rel: got[rel]})]
+            doc["_conflicts"] = [m for m in entries(now[rel]) if not (
+                _keeps_an_item(m) and m["field"] in asked
+                and any(is_about(rel, got[rel], m, path) for path in ours))]
             out[rel] = dump(classify(rel), doc)
         kept = [m["field"] for m in entries(got[rel]) if _keeps_an_item(m)]
         had = _doc(base.get(rel)) if kept else None

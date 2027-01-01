@@ -392,22 +392,36 @@ def test_a_whole_layout_that_was_kept_stays_in_the_base_too():
     assert R.next_base(R.documents(base), R.documents(gone), clean.files) == R.documents(gone)
 
 
-def test_an_edit_from_before_a_question_is_no_answer_to_it():
+@pytest.mark.parametrize("ours, theirs", [(("a", "mine"), "open"), (("mine", "b"), "open"),
+                                          (("mine", "b"), "answered")])
+def test_an_edit_from_before_a_question_is_no_answer_to_it(ours, theirs):
+    """Nor does it ask again what has been answered by the time our edit is heard: an edit of
+    the very chart does, as it may be news to whoever has answered; one of another does not."""
     base, gone = (record(v, layouts={"X": text(*t)}) for v, t in (
         (5, ["a", "b"]), (6, ["a"])))
     got = R.take_in({**R.documents(base), X: text("a", "kept").encode()},
                     R.documents(base), gone, ME)
     asks = R.record_of(got.files, gone, 7)          # the hub's record with the question
-    # another bench has an unsent edit of another chart when that arrives
-    here = R.take_in({**R.documents(base), X: text("mine", "b").encode()},
-                     R.documents(base), asks, ME)
-    assert titles(here.files) == ["mine", "kept"] and open_marks(here.files)
+    # another bench has an unsent edit when that arrives
+    here = R.take_in({**R.documents(base), X: text(*ours).encode()}, R.documents(base), asks, ME)
+    assert titles(here.files)[0] == ours[0] and open_marks(here.files)
     after = R.next_base(R.documents(base), R.documents(asks), here.files)
-    assert "_conflicts" not in after[X].decode() or not open_marks(after)
-    # its next merge must not see the question as answered
-    later = R.record_of(here.files, asks, 8)
-    again = R.take_in(here.files, after, {**later, "name": "x"}, ME)
-    assert open_marks(again.files)
+    assert bool([m for _rel, m in open_marks(after) if m["field"].endswith("]")]) == \
+        (ours[1] == "b")
+    # its next merge must not see the question as answered by its edit
+    if theirs == "open":
+        later = {**R.record_of(got.files, asks, 8), "description": "by somebody else"}
+        assert open_marks(R.take_in(here.files, after, later, ME).files)
+    else:                                           # they have kept the chart, and are heard first
+        doc = json.loads(got.files[X])
+        who = Claim(None, iso(T0 + 50), "", "Ada", "ADA-PC")
+        for trace in (1, 0):                        # (gone with the next merge over there)
+            answered = keep(classify(X).schema, doc, doc["_conflicts"], who)
+            if not trace:
+                answered.pop("_conflicts")
+            files = {**got.files, X: json.dumps(answered).encode()}
+            again = R.take_in(here.files, after, R.record_of(files, asks, 8), ME)
+            assert not open_marks(again.files) and titles(again.files) == ["mine", "kept"]
 
 
 def test_an_answer_stands_however_often_somebody_else_is_faster():
