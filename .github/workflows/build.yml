@@ -55,7 +55,7 @@ jobs:
         with:
           fetch-depth: 0       # full history + tags → git describe works for manual builds
 
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.11.24"
           enable-cache: true
@@ -202,7 +202,7 @@ jobs:
                                   libxcb-shape0 libxcb-sync1 libxcb-xfixes0 \
                                   libxcb-xkb1 libxcb-xinerama0
 
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.11.24"
           enable-cache: true
