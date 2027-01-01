@@ -448,6 +448,32 @@ def test_an_answer_stands_however_often_somebody_else_is_faster():
         last, files = R.next_base(last, R.documents(faster), got.files), got.files
 
 
+def test_two_who_answer_differently_whether_a_chart_stays_are_asked():
+    """We delete it, and Ada keeps it. Ours reaches the hub as a question once more, because a
+    title had been typed into the chart meanwhile; then her answer comes, which is the later one.
+    She has answered the question of before, and not that somebody has deleted it again."""
+    base, gone = (record(v, layouts={"X": text(*t)}) for v, t in ((5, ["a", "b"]), (6, ["a"])))
+    both = R.take_in({**R.documents(base), X: text("a", "kept").encode()},
+                     R.documents(base), gone, ME)
+    asks = R.record_of(both.files, gone, 7)
+    ours = {**both.files, X: text("a").encode()}                            # (chosen: deleted)
+    doc = json.loads(both.files[X])
+    doc["layout"]["panels"][1]["title"] = "more"
+    for m in doc["_conflicts"]:
+        m["in_force"] = doc["layout"]["panels"][1]
+        m["values"][-1]["at"] = iso(T0 + 40)
+    typed = R.record_of({**both.files, X: json.dumps(doc).encode()}, asks, 8)
+    me = replace(ME, at=T0 + 50)
+    got = R.take_in(ours, R.documents(asks), typed, me)
+    assert titles(got.files) == ["a", "more"] and open_marks(got.files)
+    who = Claim(None, iso(T0 + 60), "", "Ada", "ADA-PC")
+    answered = keep(classify(X).schema, doc, doc["_conflicts"], who)
+    rec = R.record_of({**both.files, X: json.dumps(answered).encode()}, typed, 9)
+    then = R.next_base(R.documents(asks), R.documents(typed), got.files)
+    (mark,) = [m for _rel, m in open_marks(R.take_in(got.files, then, rec, me).files)]
+    assert [("deleted" in v, v["by"]) for v in mark["values"]] == [(True, "Anna"), (False, "Ada")]
+
+
 # --- what went away -----------------------------------------------------------------------------------------------
 
 SHARED = {"arrangement": {"node": "panel"}, "panel_order": {"chart-1": ["u/ch2", "u/ch1"]}}

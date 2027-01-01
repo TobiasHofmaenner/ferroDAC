@@ -170,7 +170,9 @@ class Hunt:
         # (what an answered alternative had replaced itself, went with it)
         went = {(s, k) for s, t in self.book.decided for k in self.book.known(s, [t])}
         lost = [x for x in lost if x[:2] not in went]
-        outvoted = [x for x in lost if self.outvoted(*x[:2], record)]
+        last = {(s, k) for s, t, *_ in lost if self.outvoted(s, t, record)
+                for k in self.book.known(s, [t])}
+        outvoted = [x for x in lost if x[:2] in last]
         self.count["lost"] = len(lost) - len(outvoted)
         self.count["one of two choices"] = len(outvoted)
         self.count["twice"] = len(twice)
@@ -366,11 +368,13 @@ class Answers(Hunt):
 
     def outvoted(self, slot: tuple, token: str, files: dict) -> bool:
         """Two have chosen differently, and the second answer came when nothing said any more
-        that there had been a first: a trace is short-lived. Both had seen both values."""
-        others = {t for s, t in self.picked if s[1:] == slot[1:] and t != token}
-        now = slots(files)[0].get(slot)
-        return (slot, token) in self.picked and bool(
-            others & (self.book.known(slot, [now]) | {now} if now else {"DEL"}))
+        that there had been a first: a trace is short-lived. Or the second one has not been heard
+        of: what he has chosen is what the hub had anyway. Both had seen both values."""
+        picks = {t for s, t in self.picked if s[1:] == slot[1:]}
+        now = slots(files)[0].get(("title", *slot[1:]))
+        said = self.book.known(("title", *slot[1:]), [now]) | {now, "KEPT"} if now else {"DEL"}
+        mine = "DEL" if token.startswith("DEL") else token
+        return mine in picks and bool((picks - {mine}) & said)
 
     def judge(self) -> None:
         was = self.count.copy()

@@ -338,16 +338,16 @@ def _kept_by_others(base: Files, files: Files, theirs: Files) -> Files:
         doc = _doc(base[rel]) if said else None
         if doc is None:
             continue
-        back = []
+        there = {m["field"] for m in entries(base[rel])}
+        back = []                           # (who has deleted it since has answered, too)
         for m in entries(files[rel]):
             kept, item = said.get(m["field"]), _item(doc, m["field"])
-            if kept and item is not None and _keeps_an_item(m) and not any(
-                    isinstance(v, dict) and v.get("deleted") and _second(v) > _second(kept)
-                    for v in m["values"]):
+            if kept and item is not None and m["field"] not in there and _keeps_an_item(m) \
+                    and not any(isinstance(v, dict) and v.get("deleted")
+                                and _second(v) >= _second(kept) for v in m["values"]):
                 back.append({**m, "in_force": item})
         if back:
-            there = {m["field"] for m in back}
-            doc["_conflicts"] = [*(m for m in entries(base[rel]) if m["field"] not in there), *back]
+            doc["_conflicts"] = [*entries(base[rel]), *back]
             out[rel] = dump(classify(rel), doc)
     return out
 

@@ -5028,11 +5028,11 @@ open any more.
   answered here stays in the base now.
 - *Three people press "Keep all" in the same moment.* The same rule put a question again that a
   colleague had answered, because this bench had decided something about another chart and was
-  not heard yet: 34 times in 160 runs. It is there for an edit of the very item, which may be news
-  to whoever has deleted it, and now it is only used for that. Nor is it news to who has answered
-  that the item stays: then our edit goes into it, and nobody is asked (`_kept_by_others`). In 1,600 random fleets with every
-  trouble at once as many edits are lost as before (3.9 and 3.8 % of 50,700, nearly all of them
-  beside damaged files, restored hubs and the git merges of 1.4.x).
+  not heard yet: 34 times in 160 runs. It is there for an edit of the very item, which may be
+  news to whoever has deleted it, and now it is only used for that. Nor is such an edit news to
+  who has answered that the item stays: it goes in, and nobody is asked (`_kept_by_others`). In
+  1,600 random fleets with every trouble at once as many edits are lost as before (@@FLEETS@@,
+  nearly all of them beside damaged files, restored hubs and the git merges of 1.4.x).
 - *A change that has become a question is not gone.* Somebody deletes a gauge and a colleague
   changes it: it is there again, with a question. The bench took the record also for one that
   had put a change of it back, said so, and had a second row for it in the window.
@@ -5041,7 +5041,9 @@ open any more.
 - *An item that somebody has kept is an old one.* A chart was deleted, one bench had answered that
   it stays, and another typed into it offline. The record did not have it, so the merge took the
   two for new charts that had got one number by accident, and made two of them. The question "kept
-  or deleted" had been the sign that the item is older; its answer is one too (`ids._is_older`).
+  or deleted" had been the sign that the item is older; its answer is one too. And when the next
+  save has taken the answer away, it is enough that the other side asks: this version gives no
+  new item a counted number (`ids._has_not_added`).
 
 #### 8.6.9 Tests
 
