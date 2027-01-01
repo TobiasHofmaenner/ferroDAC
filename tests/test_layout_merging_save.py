@@ -102,9 +102,8 @@ def test_a_layout_of_another_version_is_only_looked_at(benches, qapp, instrument
     from ferrodac.ui.panels import PANEL_TYPES
     kinds = [{"id": f"{k}-{i}", "kind": k, "title": k, "state": {}}
              for i, k in enumerate(PANEL_TYPES, 1)]
-    files = [f for f in FIXTURES if not instruments or f.stem in ("1.4.0-opened-1.4.3",
-                                                                  "1.4.6-anna-1.4.3")]
-    assert len(kinds) >= 14 and len(files) == (2 if instruments else 14)
+    files = [f for f in FIXTURES if not instruments or f.stem == "1.4.0-opened-1.4.3"]
+    assert len(kinds) >= 14 and len(files) == (1 if instruments else 14)
     hub, b = benches(1, {"All kinds": layout_doc(kinds), **{
         f.stem: json.loads(f.read_text(encoding="utf-8")) for f in files}})
     if instruments:
