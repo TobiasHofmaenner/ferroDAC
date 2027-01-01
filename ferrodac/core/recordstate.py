@@ -955,15 +955,16 @@ class ProjectRecords:
         PC had not seen ours has merged it now. It stands there then, with our value in it, and
         whoever answers decides about it. So it is not gone, and will not be."""
         kept = self.store.note("gone") or []
-        rows = [(rel, tuple(e["field"])) for rel, e, _at in kept if isinstance(e.get("field"), list)]
+        rows = [(rel, tuple(e["field"]), (e.get("here"), e.get("now")))
+                for rel, e, _at in kept if isinstance(e.get("field"), list)]
         if not rows:
             return
         noted = {(rel, where) for rel, where, _key in self.store.note("asked") or ()}
         ours = [(rel, entry) for rel, entry in merging.open_questions(files)
                 if (rel, entry["field"]) in noted
                 or any(v.get("bench") == self.me.bench for v in entry["values"])]
-        done.in_question = [(rel, path) for rel, path in rows if any(
-            where == rel and merging.is_about(rel, files[rel], entry, path)
+        done.in_question = [(rel, path) for rel, path, pair in rows if any(
+            where == rel and merging.is_about(rel, files[rel], entry, path, pair)
             for where, entry in ours)]
         if done.in_question:
             asked = {*done.in_question}

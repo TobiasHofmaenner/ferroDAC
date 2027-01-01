@@ -416,13 +416,14 @@ def _undone(here: Here, words: Words, files: dict, entries: list, open_now: set)
             else:
                 yield place, f"{name} is there again", "you had deleted it"
         elif (placed := _placed(words, path)) is not None:
-            parts.setdefault(placed[0], []).append((placed[1], ours))
+            for place, below, said in _by_input(words, path, *placed, ours, there):
+                parts.setdefault(place, []).append((below, said))
     for where, changed in parts.items():
         at = words.at(where)
         if at is None or _asked_above(rel, where, open_now):
             continue
         is_now = at.values[0]
-        ours = _with(is_now, changed)
+        ours = _with(is_now, sorted(changed, key=lambda c: c[1] is not None))
         if not equal(ours, is_now):
             was, now = map(one_line, words.pair(at, ours, is_now))
             yield where, words.called(at), f"yours was {was}, now it is {now}"
@@ -510,6 +511,31 @@ def _placed(words: Words, path: tuple) -> "tuple | None":
         else:
             return out[1:], path[i:]
     return out.removeprefix("/"), ()
+
+
+def _by_input(words: Words, path: tuple, where: str, below: tuple, ours: "str | None",
+              there: "str | None") -> Iterator:
+    """A gauge shows one channel. So which one is a line of the gauge, as it is a question of the
+    gauge (``Map.single``), and not one of the channel with all that it goes into."""
+    at = words.at(where)
+    alone = at.node.single if at is not None and isinstance(at.node, Map) else None
+    if alone is None:
+        yield where, below, ours
+        return
+    had, has = ([m for m in (_json(t, None) for t in _list(_json(text, None))) if isinstance(m, str)]
+                for text in (ours, there))
+    rest = [m for m in had if not alone(m)]
+    if {*rest} != {m for m in has if not alone(m)}:
+        yield where, below, loose([loose(m) for m in rest]) if rest else None
+    for m in sorted(filter(alone, {*had} ^ {*has})):
+        item = words.at(conflicts.place(("layout", "panels"), m))
+        if item is not None and item.values[0] is not MISSING:
+            yield where.removesuffix(conflicts.entry_step(path[-1])) + conflicts.entry_step((m,)), \
+                (), loose(path[-1]) if m in had else None
+
+
+def _list(value: Any) -> list:
+    return value if isinstance(value, list) else []
 
 
 def _with(value: Any, changed: "Iterable[tuple[tuple, str | None]]") -> Any:

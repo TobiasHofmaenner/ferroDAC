@@ -544,6 +544,23 @@ def test_what_belongs_together_is_one_line(folder):
          "Bars “Gas bars”, now it is Chart “Pressure” · today 14:59")]
 
 
+def test_the_channel_of_a_gauge_that_is_gone_again(folder):
+    """It is a line of the gauge, as the question would be. What else the channel goes into is a
+    line of the channel, and a gauge that is not there has none."""
+    ch1, ch2 = (("layout", "routes", f"{ION}/ch{n}") for n in (1, 2))
+    doc = rich()
+    doc["layout"]["routes"] = {f"{ION}/ch1": ["chart-1", "gauge-8"], f"{ION}/ch2": ["chart-1"]}
+    put(folder, MAIN, doc)
+    note_gone(folder, undone(ch1, ['"chart-1"'], ['"chart-1"', '"gauge-8"', '"gauge-99"']),
+              undone(ch2, ['"chart-1"', '"gauge-8"'], ['"chart-1"']))
+    assert rows_of(folder) == [
+        ("Gauge “Chamber” › channel", "Layout “Bakeout” · yours was CH2 · Ion gauge, now it is "
+         "CH1 · Ion gauge · today 14:59")]
+    note_gone(folder, undone(ch2, ['"gauge-8"'], ['"chart-1"']))
+    assert [title for title, _ in rows_of(folder)] == [
+        "Connections of “CH2 · Ion gauge”", "Gauge “Chamber” › channel"]
+
+
 def test_things_that_are_gone_again(folder):
     put(folder, MAIN, rich())
     put(folder, "sources.json", {"sources": []})

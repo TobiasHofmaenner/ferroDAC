@@ -605,6 +605,37 @@ def test_what_a_record_has_taken_back():
     assert R.taken_back(mine, docs, R.documents(record(layouts=now)))[1] == []
 
 
+def test_a_gauge_and_its_channel_are_one_change():
+    """Whoever deletes a gauge takes its channel off. When a record puts it back, or asks about
+    it, that is one thing for him and not two, with one that no question names."""
+    had = doc_of(gauge(), CHART, u_1=["chart-1", "gauge-1"], u_2=["chart-1"])
+    now = doc_of(CHART, u_1=["chart-1"])
+    a, b = ({X: json.dumps(d).encode()} for d in (had, now))
+    mine = [(rel, path, new, [old], T0) for (rel, path), (old, new) in R.changes(a, b).items()]
+    routes = {row[1]: row for row in mine if row[1][1] == "routes"}
+    item, own, other = (("layout", "panels", "0 gauge-1"), ("layout", "routes", "u/1"),
+                        ("layout", "routes", "u/2"))
+    assert {row[1] for row in mine} == {item, own, other}
+    left, undone = R.taken_back(mine, a, a)
+    assert (left, [u[1] for u in undone]) == ([], [item, other])
+
+    raw, (entry,) = nameless(X, had, now, doc_of(gauge(max=5.0), CHART, u_1=["chart-1", "gauge-1"],
+                                                 u_2=["chart-1"]))
+    assert entry["field"] == "layout/panels[gauge-1]"
+    about = {path for path, (_r, _p, new, (old,), _t) in routes.items()
+             if R.is_about(X, raw, entry, path, (new, old))}
+    assert about == {own} and not R.is_about(X, raw, entry, own)
+
+    # two have given the gauge another channel: a question about that, and about no other channel
+    raw, (entry,) = nameless(X, had, *(
+        doc_of(gauge(), CHART, u_1=["chart-1"], u_2=["chart-1"], **{u: ["gauge-1"]})
+        for u in ("u_3", "u_4")))
+    assert entry["field"] == "layout/routes[~>gauge-1]"
+    assert {path for path, (_r, _p, new, (old,), _t) in routes.items()
+            if R.is_about(X, raw, entry, path, (new, old))} == {own}
+
+
+
 def test_the_same_input_gives_the_same_bytes():
     """On every bench: this is why two that merge the same things have the same after it."""
     rng = random.Random(3)

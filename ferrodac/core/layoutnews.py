@@ -66,7 +66,7 @@ def _counted(found: dict, screen: dict, filed: dict, apart: set) -> str:
     words = [Words(REL, {"layout": layout}) for layout in (filed, screen)]
     values = set()
     for path, pair in found.items():
-        if R.is_item(path) or path[:2] == ("layout", "routes") and _same_without(pair, moved):
+        if R.is_item(path) or R.only_connects(path, pair, moved):
             continue                            # (the connections of a new chart are part of it)
         placed = _placed(words[0], path) or _placed(words[1], path)
         where = placed[0] if placed else str(path)
@@ -93,17 +93,6 @@ def _items(found: Mapping, layout: dict, missing: int) -> dict:
                          if isinstance(i, dict) and i.get("id") == key), {})
             out[path] = _NOUNS.get(str(item.get("kind")), _OTHERS.get(part, "entry"))
     return out
-
-
-def _same_without(pair: tuple, items: set) -> bool:
-    """Whether a channel goes into the same things as before, apart from these items."""
-    try:                                        # (each entry of the list is a JSON text)
-        a, b = ({s for s in map(str, map(json.loads, json.loads(text or "[]")))
-                 if not items & {s, s.removeprefix("procin/"), s.partition("/")[0]}}
-                for text in pair)
-    except (ValueError, TypeError):             # no list of names: then it is a value
-        return False
-    return a == b
 
 
 def shows(seen: Seen, doc: dict, places: Iterable[str]) -> bool:

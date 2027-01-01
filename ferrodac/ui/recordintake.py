@@ -710,7 +710,7 @@ class RecordIntake(QObject):
             lines.append(f"{len(names)} projects: {what}: {_some(names)}" if len(names) > 1 else
                          f"Project “{names[0]}”: {'; '.join(*news[what].values())}")
         (self.notice if news.keys() & {_BACK, _ABSENT, _ASIDE} else self.status).emit(
-            ". ".join(lines))
+            ". ".join(lines).replace("…. ", "… "))
 
     def _hold_up(self, p: _Project, why: str) -> None:
         if not why:

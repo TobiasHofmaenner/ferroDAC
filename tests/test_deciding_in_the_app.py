@@ -597,6 +597,11 @@ def test_a_question_is_not_listed_as_gone_as_well(benches):
     not "a colleague's version has put back a change" on top, in the status bar or in the
     window; not either when somebody has decided against A."""
     a, b = benches("A", "B")
+    for sink in "chart-1", "gauge-1":                   # (that one goes with the gauge)
+        a.d.set_route("dev/ch1", sink, True)
+    a.save()
+    meet(a, b)
+    b.reopen()
     a.title("chart-1", "of A")
     a.delete("gauge-1")
     b.title("chart-1", "of B")
@@ -727,7 +732,9 @@ def test_git_alone(qapp, make_window, tmp_path, monkeypatch):
     assert signs(*pcs) == [None] * 3 and anna.raw() == ben.raw() == cara.raw()
     assert anna.filed()["chart-1"] == anna.shown()["chart-1"] == "of Anna"
     assert sign(ben) and sign(cara)             # (theirs is another one: "Show")
-    assert commits(cara).count("Decided: Chart “of Ben” › title") == 1
+    (said,) = [c for c in commits(cara) if c.startswith("Decided: ")]
+    assert said in ("Decided: Chart “of Ben” › title", "Decided: Chart “of Anna” › title"), \
+        "by the name it had then: within one second either of them counts"
 
 
 def test_a_folder_that_two_pcs_share(qapp, make_window, tmp_path, monkeypatch):

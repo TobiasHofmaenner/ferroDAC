@@ -14,7 +14,8 @@ record and a folder fit together.
     next_base(base, now, got)              the base of the merge after that one
     unanswered(before, after, theirs)      questions that an older version has dropped
     typed_here(rel, raw, entry, typed)     which of its nameless values are this bench's
-    is_about(rel, raw, entry, path)        whether a question is about that place, or what it is in
+    is_about(rel, raw, entry, path, pair)  whether a question is about that place, or what it is in
+    only_connects(path, pair, items)       whether just the connections of these items changed
     changes(before, after)                 what somebody did, one entry per value or thing
     taken_back(mine, docs, files)          what of our published changes a record has undone
 
@@ -29,6 +30,7 @@ which is why two benches that merge the same things do not publish at each other
 from __future__ import annotations
 
 import functools
+import json
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -40,6 +42,7 @@ from .projects import _safe, canonical_layout, span_time
 from .sharedstate import Side, answer, classify, conflicts, dump, follow_ids, merge_file, open_conflicts
 from .sharedstate.conflicts import KEPT
 from .sharedstate.merge3 import followed
+from .sharedstate.schema_layout import _made_by
 from .sharedstate.text import loose, read
 from .sharedstate.types import MISSING, Keyed, Map, Record, edited, essence
 
@@ -507,12 +510,38 @@ def typed_here(rel: str, raw: bytes, entry: dict, typed: list) -> list:
     return [c.key for c in nameless if ours(c)]
 
 
-def is_about(rel: str, raw: bytes, entry: dict, path: tuple) -> bool:
+def is_about(rel: str, raw: bytes, entry: dict, path: tuple, pair: tuple = ()) -> bool:
     """Whether the question ``entry`` is about the place ``path``, as ``changes`` has it, or
-    about something that is in."""
+    about something that is in. ``pair``: the two texts of it, for a channel that goes into the
+    gauge that is asked about; without it a channel is about nothing else."""
     doc = _doc(raw)
     found = _asked_place(_schema(rel), doc, entry) if doc is not None else None
-    return found is not None and _is_in(path, *found[1:])
+    if found is None:
+        return False
+    at, above, group = found
+    one_input = isinstance(at.node, Map) and isinstance(at.key, tuple)      # a gauge's channel
+    if pair and (one_input or isinstance(at.node, Keyed)) \
+            and only_connects(path, pair, {at.key[0]}):
+        return True
+    return not one_input and _is_in(path, above, group)
+
+
+def only_connects(path: tuple, pair: tuple, items: set) -> bool:
+    """Whether a difference of ``changes`` is only that a channel goes into one of these
+    ``items`` (ids) or does not, or comes out of one. Whoever deletes a gauge takes its channel
+    off, and that is one thing for him. ``pair``: the two texts, None for nothing."""
+    if path[:2] != ("layout", "routes") or len(path) != 3:
+        return False
+    made = _made_by(path[2])
+    if made is not None and made[1] in items:
+        return True
+    try:                                    # (each entry of the list is a JSON text)
+        a, b = ({s for s in map(str, map(json.loads, json.loads(text or "[]")))
+                 if not items & {s, s.removeprefix("procin/"), s.partition("/")[0]}}
+                for text in pair)
+    except (ValueError, TypeError):         # no list of names: then it is a value
+        return False
+    return a == b
 
 
 def _asked_place(schema: Any, doc: Any, entry: dict) -> "tuple | None":
@@ -597,7 +626,8 @@ def taken_back(mine: list, docs: Files, files: Files) -> "tuple[list, list]":
     say which, so nothing is repaired: the bench only notes it down.
 
     -> (the rows still in force, the undone ones as (file, path, value, what is there now)).
-    A row whose value is simply another one by now, an ordinary next edit, is in neither."""
+    A row whose value is simply another one by now, an ordinary next edit, is in neither. Nor
+    is the channel of a gauge that is there again itself: that is one change to a person."""
     left, undone = [], []
     for row in mine:
         rel, path, new, was, _at = row
@@ -609,4 +639,7 @@ def taken_back(mine: list, docs: Files, files: Files) -> "tuple[list, list]":
             left.append(row)
         elif (is_item(path) or said in was) and value(files, rel, path) == said:
             undone.append((rel, path, new, said))
-    return left, undone
+    things: dict = {}
+    for rel, path, *_ in filter(lambda u: is_item(u[1]), undone):
+        things.setdefault(rel, set()).add(path[-1].partition(" ")[2])
+    return left, [u for u in undone if not only_connects(u[1], u[2:], things.get(u[0], set()))]

@@ -5032,7 +5032,8 @@ open any more.
 - *A change that has become a question is not gone.* Somebody deletes a gauge and a colleague
   changes it: it is there again, with a question. The bench took the record also for one that
   had put a change of it back, said so, and had a second row for it in the window.
-  (`Done.in_question`)
+  (`Done.in_question`) Nor are a gauge and the channel that went with it two changes
+  (`recordmerge.only_connects`).
 - *An item that somebody has kept is an old one.* A chart was deleted, one bench had answered that
   it stays, and another typed into it offline. The record did not have it, so the merge took the
   two for new charts that had got one number by accident, and made two of them. The question "kept
