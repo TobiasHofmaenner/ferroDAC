@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 import pytest
@@ -371,26 +372,35 @@ def test_after_three_changes_nothing_is_written(tmp_path):
     assert ls.file_bytes(path) == b"2"
 
 
-def test_the_lock_is_waited_for_once(tmp_path):
-    """``put_layout`` would wait for it a second time."""
+def test_the_lock_is_waited_for_once(tmp_path, monkeypatch):
+    """``put_layout`` would wait for it a second time. Counted, not timed: a busy machine takes
+    longer for one wait and one write than two waits are long."""
     import threading
-    import time
     path = str(tmp_path / "layouts" / "Main.json")
-    held, done = threading.Event(), threading.Event()
+    lock = project_lock(str(tmp_path))
+    held, done, waits = threading.Event(), threading.Event(), []
+    brief = type(lock).brief
+
+    @contextmanager
+    def counted(self):
+        with brief(self) as got:
+            waits.append((self.path, got))
+            yield got
+    monkeypatch.setattr(type(lock), "brief", counted)
 
     def worker():
-        with project_lock(str(tmp_path)).hold("a record"):
+        with lock.hold("a record"):
             held.set()
-            done.wait(5)
+            done.wait(30)
     t = threading.Thread(target=worker)
     t.start()
-    held.wait(5)
-    began = time.monotonic()
-    ls.replace_file(path, lambda: (b"mine", None))
-    took = time.monotonic() - began
-    done.set()
-    t.join()
-    assert ls.file_bytes(path) == b"mine" and took < 0.09
+    try:
+        assert held.wait(30)
+        ls.replace_file(path, lambda: (b"mine", None))
+    finally:
+        done.set()
+        t.join()
+    assert ls.file_bytes(path) == b"mine" and waits == [(lock.path, False)]
 
 
 # --- the note in the working session --------------------------------------------------------------
