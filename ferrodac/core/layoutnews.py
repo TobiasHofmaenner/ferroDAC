@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from typing import Any
 
 from . import recordmerge as R
 from .decisions import _asked_above, _placed, place_of

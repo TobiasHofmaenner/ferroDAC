@@ -383,7 +383,7 @@ def your_name() -> str:
     somebody else has changed as well, at the cursor in a shared document. "" when nobody has
     said so. (``collab/name`` is where an installation could have it before.)"""
     s = app_settings()
-    return next(filter(None, ((s.value(key, "", type=str) or "").strip()
+    return next(filter(None, (str(s.value(key, "", type=str) or "").strip()
                               for key in ("git/name", "collab/name"))), "")
 
 

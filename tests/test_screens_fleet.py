@@ -5,7 +5,7 @@ nothing, and a question that was answered by somebody who had it on the screen i
 In the second half people also answer in "Changes to decide" (``Answers``): then no value may
 count that nobody has chosen, and nobody is asked again about what was decided.
 
-The same hunt with a fault planted in the code must find it. Opt-in: ``-m fleet``, under a
+The same hunt with a fault planted in the code must find it. Opt-in: ``-m fleet``, about a
 minute."""
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import pytest
 from ferrodac.core import decisions, layoutsave
 from ferrodac.core import recordmerge as R
 from ferrodac.core.recordstate import ProjectRecords
+from ferrodac.core.sharedstate import classify, conflicts, dump
 from ferrodac.ui.deciding import Deciding
 from tests.fleet.contents import charts, layout_doc, open_marks, panel, tokens_of
 from tests.fleet.ledger import Ledger
@@ -174,12 +175,14 @@ class Hunt:
         self.count["asked"] = len(asked)
         # (an alternative that was answered can stay in a question, when somebody has added one
         # to it in the same moment: then there is something to ask all the same)
-        for_nothing = [q for q in asked if len(q) > 1 and all(
-            map(self.book.false_question, combinations(q, 2)))]
+        for_nothing = [q for q in asked if len(q) > 1 and self.needless(q)]
         self.count["asked for nothing"] = len(for_nothing)
         for q in for_nothing:
             print("  ? asked for nothing:", q)
         self.count["differ"] = sum(bool(R.news(f, self.hub.record)) for f in all_files)
+
+    def needless(self, question: tuple) -> bool:
+        return all(map(self.book.false_question, combinations(question, 2)))
 
 
 class Answers(Hunt):
@@ -194,6 +197,7 @@ class Answers(Hunt):
         #: (place, its alternatives, the one that was chosen, by whom, the question), the last
         #: of each PC
         self.chosen: list = []
+        self.picked: set = set()                        # all that was ever chosen
         self.rows: dict = {}
 
     def step(self) -> None:
@@ -265,6 +269,7 @@ class Answers(Hunt):
         self.answered[b.name].clear()                   # (they were saved with it)
         self.count["refused"] += not picks
         for q, n in picks:
+            assert places[q.id], "a chart that is not there any more has been decided about"
             self.chose(b, q, n, places[q.id])
         b.idle()
         if not d.busy:
@@ -272,15 +277,18 @@ class Answers(Hunt):
         return len(picks)
 
     def place(self, b, q) -> tuple:
-        """Which chart's what. (Two PCs can have given one name to two charts.)"""
+        """Which chart's what. (Two PCs can have given one name to two charts.) (): a row that is
+        a moment old is about a chart that has gone since."""
         pid = q.entry["field"].split("[")[1].split("]")[0]
-        birth = next(p["state"]["ylabel"] for p in charts(json.loads(b.raw())) if p["id"] == pid)
-        return ("title" if q.entry["field"].endswith("/title") else "panel", "Main", birth)
+        birth = next((p["state"]["ylabel"] for p in charts(json.loads(b.raw())) if p["id"] == pid), "")
+        return ("title" if q.entry["field"].endswith("/title") else "panel", "Main", birth) \
+            if birth else ()
 
     def chose(self, b, q, n: int, slot: tuple) -> None:
         names = {c.n: {decisions.DELETE: "DEL", decisions.KEEP: "KEPT"}.get(
             c.does, c.text.strip("“”")) for c in q.choices}
         pick = names[n]
+        self.picked.add(pick)
         self.chosen = [c for c in self.chosen if (c[0], c[3]) != (slot, b.name)] + [
             (slot, {*names.values()}, pick, b.name, self.claims(q.entry))]
         for t in names.values():
@@ -333,6 +341,10 @@ class Answers(Hunt):
         self.count["still open"] += sum(len(self.marks(x)) for x in self.benches)
         self.signs()
         return super().end()
+
+    def needless(self, question: tuple) -> bool:
+        """A value that somebody has typed over, and somebody else has chosen since: both count."""
+        return super().needless(question) and not self.book.older(question) <= self.picked
 
     def judge(self) -> None:
         was = self.count.copy()
@@ -451,3 +463,31 @@ def test_the_hunt_finds(world, monkeypatch, fault, seed):
     fault(monkeypatch)
     got = hunt(world, [seed])
     assert [k for k in WRONG if got[k]], got
+
+
+def an_answered_question_is_open(monkeypatch):
+    """Whoever goes on from an answer has not seen the other value."""
+    monkeypatch.setattr(conflicts, "asks", lambda mark: mark)
+
+
+def the_base_forgets_questions(monkeypatch):
+    """While this PC has anything unsent: what is answered elsewhere looks like news from here."""
+    real = R.next_base
+
+    def next_base(base, now, got):
+        out = real(base, now, got)
+        for rel in filter(R.is_layout, out):
+            if R.entries(out[rel]) and R.differences({rel: got[rel]}, {rel: now.get(rel)}):
+                out[rel] = dump(classify(rel), {**json.loads(out[rel]), "_conflicts": [
+                    m for m in R.entries(out[rel]) if not any("kept" in v for v in m["values"])]})
+        return out
+    monkeypatch.setattr(R, "next_base", next_base)
+
+
+@pytest.mark.parametrize("fault, seed, what", [
+    (an_answered_question_is_open, 14, "asked for nothing"),
+    (the_base_forgets_questions, 107, "asked again")])
+def test_the_hunt_with_answers_finds(world, monkeypatch, fault, seed, what):
+    fault(monkeypatch)
+    got = hunt(world, [seed], 60, 3, Answers)
+    assert got[what], got

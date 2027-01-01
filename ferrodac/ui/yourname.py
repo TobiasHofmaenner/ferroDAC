@@ -26,7 +26,7 @@ class YourNameDialog(QDialog):
         text.setWordWrap(True)
         box.addWidget(text)
         self.name = QLineEdit(your_name())
-        self.email = QLineEdit(app_settings().value("git/email", "", type=str) or "")
+        self.email = QLineEdit(str(app_settings().value("git/email", "", type=str) or ""))
         self.email.setPlaceholderText("optional, for the history")
         form = QFormLayout()
         form.addRow("Name", self.name)

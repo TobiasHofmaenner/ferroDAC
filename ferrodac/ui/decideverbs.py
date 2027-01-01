@@ -11,7 +11,7 @@ from typing import Any
 
 from ..core import decisions
 from ..core.control import ControlError, ControlSurface, ScopeError, scope_rank
-from ..core.decisions import (BACK, COPY, DELETE, GONE, PROCEDURES, WAITING, Cache, Decided, Lists,
+from ..core.decisions import (COPY, DELETE, GONE, PROCEDURES, WAITING, Cache, Decided, Lists,
                               Question, Row)
 
 KEEP_IT = "keep"                # the ``choice`` for what is in use now

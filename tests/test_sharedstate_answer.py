@@ -213,6 +213,25 @@ def test_an_answered_question_is_none_for_whoever_goes_on_from_there():
         p["id"] for p in got["layout"]["panels"]}
 
 
+@pytest.mark.parametrize("answers", ["Anna", "Ben"])
+def test_a_gauge_that_was_kept_is_not_taken_for_another_of_its_number(answers):
+    """Somebody deletes a gauge. One PC had changed it and has answered that it stays; the
+    other goes on changing it and is asked about it only now. The record does not have it,
+    but that makes it no new gauge on either of them, and never two."""
+    kind, gone = classify(LAYOUT), changed(layout(), without("gauge-1"))
+    edits = {"Anna": [sets("gauge-1", title="Load lock"), shows("gauge-1", f"{U1}/ch2")],
+             "Ben": [sets("gauge-1", title="Door")]}
+    docs = {who: asked(LAYOUT, layout(), gone, changed(layout(), *what))
+            for who, what in edits.items()}
+    docs[answers] = decide(LAYOUT, docs[answers], "layout/panels[gauge-1]", KEPT)
+    by = {"Anna": side("Anna", T0 + 900), "Ben": side("Ben", T0 + 1000)}
+    for first, then in (("Anna", "Ben"), ("Ben", "Anna")):
+        got = merge3(kind.schema, gone, docs[first], docs[then], (by[first], by[then])).value
+        assert {p["id"] for p in got["layout"]["panels"]} == {
+            p["id"] for p in layout()["layout"]["panels"]}
+        assert len(source_of(got, "gauge-1")) == 1
+
+
 def test_only_the_question_that_was_seen_is_answered():
     before = two_titles()
     entry, n = nth(LAYOUT, before, TITLE, "Chamber")

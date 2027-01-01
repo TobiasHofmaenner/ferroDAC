@@ -259,11 +259,11 @@ def _added(node: Keyed, path: tuple, side: Any) -> dict:
 
 def _is_older(item_id: str, marks: dict, place: str, side: Any, added: list) -> bool:
     """Whether an item that is not in the base is older than the base all the same: a
-    third side deleted it, and this one asks whether to keep it, or never added it. (One
-    with a new id was added under another.)"""
+    third side deleted it, and this one asks whether to keep it, or has answered that, or
+    never added it. (One with a new id was added under another.)"""
     return (bool(side.changes) and not added and not is_unique(item_id)) or \
         place in marks and any(
-        c.value is MISSING for c in marks[place].claims.values())
+        c.value in (MISSING, conflicts.KEPT) for c in marks[place].claims.values())
 
 
 def renumbered(schema: Node, docs: tuple, sides: tuple) -> "tuple[dict, dict, dict]":

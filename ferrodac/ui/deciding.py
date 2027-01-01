@@ -101,7 +101,8 @@ class Deciding(QObject):
         for timer, what in ((self._look_timer, self._look_now), (self._show_timer, self._show)):
             timer.setSingleShot(True)
             timer.timeout.connect(what)
-        QApplication.instance().focusWindowChanged.connect(self._focus)
+        gui: Any = QApplication.instance()
+        gui.focusWindowChanged.connect(self._focus)
 
     def stop(self) -> None:
         """The app is closing."""
