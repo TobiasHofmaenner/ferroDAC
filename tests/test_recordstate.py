@@ -20,7 +20,7 @@ from ferrodac.core import gitnotes
 from ferrodac.core import recordmerge as R
 from ferrodac.core import recordstate as S
 from ferrodac.core.projectlock import LockTimeout, project_lock
-from ferrodac.core.sharedstate import Side
+from ferrodac.core.sharedstate import Side, conflicts
 from tests.fleet.contents import PID, T0, first_record, iso, layout_doc, open_marks, panel
 from tests.fleet.disk import Disk
 from tests.fleet.sim import wire
@@ -1220,3 +1220,94 @@ def test_closed_with_nothing_on_its_way(pc):
     pc.records.taking = {"half": "of a merge"}
     pc.records.closing(6)
     assert pc.store.note("applied") == before and pc.records.sent
+
+
+# --- which value of a question is ours ---------------------------------------------------------------
+# (What happens when nothing goes wrong is in test_record_exchange.py.)
+
+class Cleo:
+    """A colleague with an edit from before, who merges what the hub has."""
+
+    def __init__(self, rec, change):
+        self.base = R.documents(rec)
+        doc = json.loads(self.base[MAIN])
+        change(doc["layout"]["panels"])
+        self.files = {**self.base, MAIN: json.dumps(doc, indent=2).encode()}
+
+    def takes(self, rec):
+        got = R.take_in(self.files, self.base, rec, Side(at=T0 + 100, by="Cleo", bench="CLEO-PC"))
+        self.files, self.base = got.files, R.next_base(self.base, R.documents(rec), got.files)
+        return wire(R.record_of(self.files, rec, rec["version"] + 1, iso(T0 + 200)))
+
+
+def ours_in_question(pc):
+    """(Whether each value of the one question has a name, the one that is noted as ours)"""
+    [(rel, entry)] = open_marks(pc.files())
+    claims = conflicts.read({conflicts.KEY: [entry]})[entry["field"]].claims
+    return {key: c.bench for key, c in claims.items()}, [
+        key for r, field, key in pc.store.note("asked") or [] if (r, field) == (rel, entry["field"])]
+
+
+def test_our_deletion_that_an_older_version_had_undone_first(pc):
+    """We delete a chart, an older ferroDAC saves it back, and only then comes the question from
+    a colleague who had changed it. By then ours is not in force and not watched any more."""
+    chart = json.loads(pc.hub["layouts"]["Main"])["layout"]["panels"][0]
+    pc.start()
+    pc.connect()
+    cleo = Cleo(pc.hub, retitled(0, "of Cleo"))
+    pc.layout(lambda panels: panels.pop(0))
+    pc.records.edited()
+    pc.settle()
+    cleo.takes(pc.hub)
+    pc.hub = by_colleague(pc.hub, lambda panels: panels.insert(0, chart))
+    pc.records.heard(pc.hub)
+    pc.settle()
+    assert not pc.store.note("mine") and len(pc.store.note("gone")) == 1
+    pc.hub = cleo.takes(pc.hub)
+    pc.records.heard(pc.hub)
+    pc.settle()
+    assert ours_in_question(pc) == ({"Deleted": "", "Kept": "CLEO-PC"}, ["Deleted"])
+
+
+def test_our_edit_that_the_hub_has_taken_without_our_hearing_of_it(pc):
+    """The link broke before the answer, so we do not know that the value the colleague has merged
+    is ours. The hub's stamp on it is later than our edit, and the record names nobody."""
+    pc.start()
+    pc.connect()
+    cleo = Cleo(pc.hub, lambda panels: panels.pop(0))
+    pc.layout(retitled(0, "ours"))
+    pc.records.edited()
+    sent = pc.records.work().send
+    pc.hub = cleo.takes(wire({**sent, "modified": iso(pc.now + 30)}))
+    pc.records.link(False)
+    pc.connect()
+    assert ours_in_question(pc) == ({"Deleted": "CLEO-PC", "Kept": ""}, ["Kept"])
+
+
+def test_our_name_for_the_project_when_only_git_brings_the_question(pc):
+    """A record has one name for the project and no question about it. The PC that merged the two
+    names has one in its project.json, and that comes by git, after ours was replaced."""
+    def named(files, name):
+        return {**files, "project.json": json.dumps(
+            {**json.loads(files["project.json"]), "name": name}).encode()}
+    pc.start()
+    pc.connect()
+    cleo = Cleo(pc.hub, lambda panels: None)
+    cleo.files = named(cleo.files, "of Cleo")
+    pc.write(named(pc.files(), "ours"))
+    pc.records.edited()
+    pc.settle()
+    pc.hub = cleo.takes(pc.hub)
+    pc.records.heard(pc.hub)
+    pc.settle()
+    assert json.loads(pc.files()["project.json"])["name"] == "of Cleo"
+    assert not open_marks(pc.files()) and not pc.store.note("gone")
+    for k in range(3):                      # (and it may take a while)
+        pc.hub = by_colleague(pc.hub, retitled(1, f"something else {k}"))
+        pc.records.heard(pc.hub)
+        pc.settle()
+    pc.write({"project.json": cleo.files["project.json"]})
+    pc.records.synced()
+    pc.settle()
+    names, ours = ours_in_question(pc)
+    assert sorted(names.values()) == ["", "CLEO-PC"] and [names[key] for key in ours] == [""]

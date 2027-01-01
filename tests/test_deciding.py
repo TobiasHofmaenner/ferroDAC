@@ -6,6 +6,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from test_decisions import (
 
 from ferrodac.core import decisions as D
 from ferrodac.core import gitnotes, layoutsave, projects
+from ferrodac.core.projectlock import LockTimeout, project_lock
 from ferrodac.core.projects import Project
 from ferrodac.core.sharedstate import CONFLICTS, classify, dump
 from ferrodac.core.sharedstate.text import read
@@ -512,6 +514,33 @@ def test_change_file(project):
     put(Path(project.path), "sources.json", b"[1]")
     with pytest.raises(ValueError):
         project.change_file("sources.json", lambda d: d)
+
+
+@pytest.mark.parametrize("rel", ["project.json", "sources.json", "procedures/instances.json"])
+def test_change_file_keeps_everybody_else_out_of_the_project(project, rel):
+    """A colleague's record goes into the folder under the lock of the project, wherever in it
+    the file is."""
+    path = project.file_path(rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if not os.path.exists(path):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+    held = []
+
+    def another():
+        try:
+            with project_lock(project.path).hold("a record", timeout=0):
+                held.append(False)
+        except LockTimeout:
+            held.append(True)
+
+    def change(doc):
+        t = threading.Thread(target=another)
+        t.start()
+        t.join()
+        return None
+    project.change_file(rel, change)
+    assert held == [True]
 
 
 def test_change_file_begins_again_when_somebody_else_has_written(project):

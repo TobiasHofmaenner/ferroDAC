@@ -488,8 +488,16 @@ def test_closed_before_the_record_of_the_last_edit_came_back(qapp, pc, hub, monk
 
 @pytest.mark.parametrize("at", ["busy", "no link", "no answer"])
 def test_closed_before_an_edit_could_go_up(qapp, pc, hub, monkeypatch, at):
-    """It is noted, the close does not take longer than it may, and the next start sends it."""
+    """It is noted, the close does not take longer than it may, and the next start sends it.
+    What the hub has answered is only noted where no worker can still be writing."""
     it = connected(qapp, hub, pc())
+    told: list = []
+    closing = ProjectRecords.closing
+
+    def tells(self, taken):
+        told.append(self.store.folder)
+        closing(self, taken)
+    monkeypatch.setattr(ProjectRecords, "closing", tells)
     if at == "busy":
         gate = Gate(monkeypatch, RecordStore, "put")
         hub.colleague(PID, retitle(0, "by a colleague"))
@@ -503,6 +511,7 @@ def test_closed_before_an_edit_could_go_up(qapp, pc, hub, monkeypatch, at):
     it.r.close()
     assert time.monotonic() - t0 < 1.3
     assert "the last moment" not in bookmarks(hub.record(PID))
+    assert (it.folder in told) is (at == "no answer")
     if at == "busy":
         assert os.path.exists(note(it, "offline"))
         gate.open.set()                 # (else the worker is waited for)

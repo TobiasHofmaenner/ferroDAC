@@ -427,9 +427,11 @@ def test_an_edit_from_before_a_question_is_no_answer_to_it(ours, theirs):
                 assert titles(again.files)[ours.index("mine")] == "mine"
 
 
-def test_an_answer_stands_however_often_somebody_else_is_faster():
-    """We have answered that a chart stays. Two records in a row come before ours, both with the
-    question: their PCs have not heard of the answer. It is not asked again."""
+@pytest.mark.parametrize("then", ["kept", "and typed into"])
+def test_an_answer_stands_however_often_somebody_else_is_faster(then):
+    """We have answered that a chart stays, and may have gone on to work in it. Two records in a
+    row come before ours, both with the question: their PCs have not heard of the answer. It is
+    not asked again."""
     base, gone = (record(v, layouts={"X": text(*t)}) for v, t in ((5, ["a", "b"]), (6, ["a"])))
     kept = R.take_in({**R.documents(base), X: text("a", "kept").encode()},
                      R.documents(base), gone, ME)
@@ -439,12 +441,16 @@ def test_an_answer_stands_however_often_somebody_else_is_faster():
     who = Claim(None, iso(T0 + 50), "", "Ada", "ADA-PC")
     files = {**kept.files, X: json.dumps(keep(classify(X).schema, doc, [mark], who)).encode()}
     assert open_marks(kept.files) and not open_marks(files)
+    if then != "kept":
+        doc = json.loads(files[X])
+        doc["layout"]["panels"][1]["title"] = then
+        files[X] = json.dumps(doc).encode()
     last = R.documents(asks)
     for version in (8, 9):
         sent = R.record_of(files, asks, version)
         faster = {**asks, "version": version, "description": f"by somebody else {version}"}
         got = R.take_in(files, last, faster, ME, sent)
-        assert not open_marks(got.files) and titles(got.files) == ["a", "kept"]
+        assert not open_marks(got.files) and titles(got.files) == ["a", then]
         last, files = R.next_base(last, R.documents(faster), got.files), got.files
 
 
