@@ -1633,11 +1633,12 @@ where the rules are; `ui/recordintake.py` is the Qt part around it.
   open. While a record waits, edits of ours wait too: they would go up over a record that
   they do not contain. The chip says so.
 - *What the user reads.* Nothing for a merge without a question. Once in the status bar:
-  how many changes meet a colleague's and need a decision, and how many changes made here a
-  record has put back (both are listed in "Changes to decide", §8.6.8). A notice for a damaged file that was set aside,
-  with its path, for a layout this PC cannot store, and for a hub that is back at an older
-  state. That the hub had another record when ours came is no news any more: it is merged,
-  and goes up again. The status bar has room for one line, so what comes within a moment
+  how many changes meet a colleague's and need a decision, and how many changes made here are
+  gone again (both are listed in "Changes to decide", §8.6.8). It does not say that somebody
+  has put them back: the record does not tell an older version from a person who has chosen
+  otherwise. A notice for a damaged file that was set aside, with its path, for a layout this
+  PC cannot store, and for a hub that is back at an older state. That the hub had another
+  record when ours came is no news any more: it is merged, and goes up again. The status bar has room for one line, so what comes within a moment
   is said together, and of several projects their number and names.
 - *Closing* gives the last edits one second to go up. Else they are noted as unsent. When
   the hub answers within that second, the answer counts although its record is not read any
@@ -1671,7 +1672,7 @@ merges"; `tests/test_screens_fleet.py` simulates that with real windows. The lim
 - *Old screens of 1.4.x.* 1.4.0 and 1.4.1 write their whole screen over a layout when they
   open it, and any 1.4.x whose screen is older than the file does it with its next edit.
   That puts old values back over what came meanwhile, for everybody. The benches of this
-  version then say that a colleague's version has put changes back, and "Changes to decide"
+  version then say that changes made here are gone again, and "Changes to decide"
   lists them (`.gone` beside the folder); about three of four are noticed. They are not
   put in again by themselves: tried, and it also undid every second change that somebody
   had taken back on purpose. It ends with the last 1.4.x, so all benches of a project
@@ -4931,31 +4932,48 @@ removes what refers to it, as the app does, and questions inside it go too; an a
 another question that names it goes from that question. What the schema does not know cannot be
 answered ("This needs a newer ferroDAC.").
 
-**The trace.** The answered question stays in the file with the chosen value alone, who chose
-it and when. One value asks nothing. It is there so that a second person who chooses otherwise
-at the same time is asked about it, instead of one of the two answers getting lost in the
-merge. It lives until the next merge that works through the file, or the next save by a 1.4.x:
-**nothing may depend on it.** The window uses it for one thing, "Ben · CRYO-PC has chosen …", and
-says "Decided meanwhile." where it is gone. The answer's time is at least one second after
-every alternative, so a PC with a slow clock can answer too.
+**The trace.** The answered question stays in the file with the chosen value alone, who chose it and
+when. One value asks nothing. It is there so that a second person who chooses otherwise at the same
+time is asked about it, instead of one of the two answers getting lost in the merge. It lives until
+the next merge that works through the file, or the next save by a 1.4.x: **nothing may depend on
+it.** The window uses it for one thing, "Ben · CRYO-PC has chosen …", and says "Decided meanwhile."
+where it is gone. Of a question that went with its layout or its chart it says that this is not
+there any more: nobody has decided it, and in a layout that only has another name it is asked as
+before. The answer's time is at least one second after every alternative, so a PC with a slow clock
+can answer too.
 
 **Only what the person saw can be answered.** The entry travels with the row, and `answer`
 refuses when exactly this one is not open any more (`token`): another value, another one in
 force, already answered. "Choose again" is a new answer to the question as it was before the
-first, as long as the place still holds what was chosen. There is none after a deletion: what
-referred to the item is gone from the file as well. A procedure is the exception, as its deletion
-counts while it is asked about (8.6.6).
+first, as long as the place still holds what was chosen here. When somebody has set anything else
+there since, also if it is another value of the same question, it stays, and the card says so:
+whoever presses the button sees what he chose himself, and not that. There is none after a
+deletion: what referred to the item is gone from the file as well. A procedure is the exception, as
+its deletion counts while it is asked about (8.6.6).
 
 **Whose question it is.** The chip in the status bar counts only questions with a value that was
-typed on this PC. Else five PCs would show a sign for what two people did. Git and a save name
-both sides, or at least this PC. A hub record does not say who made it. So when a colleague's PC
-merges our record with an edit of his, our value comes back to us without a name. This bench can
-tell it, as it knows what it published (`.mine`) until a record has undone it. So the values of
-ours are looked up in that moment and kept in `.asked` beside the folder, as (file, field, key of
-the value), until the question is closed. Without a hub there are no such notes, and every value
-of this PC has its name. A question that was there before the update is looked up once, with what
-the notes still know; if they know nothing it stands under "changed on other PCs". The PC
-that merges is always named, so at least one of two PCs has the chip.
+typed on this PC. Else five PCs would show a sign for what two people did. Git and a save name both
+sides, or at least this PC. A hub record does not say who made it. So when a colleague's PC merges
+our record with an edit of his, our value comes back to us without a name. This bench can tell it,
+as it knows what it published (`.mine`) until a record has undone it. So the values of ours are
+looked up in that moment and kept in `.asked` beside the folder, as (file, field, key of the value),
+until the question is closed. Two more places can tell what was typed here: `.gone`, when an older
+version had put our value back before the question came, and our last publish, when the link broke
+before the hub's answer and the colleague has merged it all the same. Without a hub there are no
+such notes, and every value of this PC has its name. A question that was there before the update is
+looked up once, with what the notes still know; if they know nothing it stands under "changed on
+other PCs". The PC that merges is always named, so at least one of two PCs has the chip.
+
+Questions about the name of a project, its campaign or its sources are in no record. They are in
+the file of the PC that has merged, and come to the others by git, after the record has replaced
+their value. So in these files a value of ours stays in `.mine` when another one takes its place.
+
+One case is known in which the wrong PC has the chip. A hub record reaches a PC, and its git sync
+commits it. A third PC has changed the same value, has no link to the hub, and pulls by hand in
+the History window. Git then names the PC that made the commit, not the one whose value it is, and
+"You, on this PC" stands there for something nobody has typed there. To leave the name out is no
+cure: such a commit can have edits of that PC as well. Any PC can answer, so nothing is lost by
+it.
 
 **The rows** (`look`) are made on a worker, from whole files: every writer replaces a file at
 once, so this needs no lock and holds nobody up. Only what has changed since the last look is
@@ -4965,9 +4983,10 @@ largest layout takes 9 ms on the window's thread, and "Keep all" for the 33 ques
 - *The title* has the name that the thing has now, not the one it had when it was asked.
 - *Words:* settings are called as in the panel's own dialog, a channel as on the chart. Two values
   that would read the same get their JSON beside them, so nobody chooses blindly.
-- *Changes of yours that are gone again* come from `.gone`: a value that an old PC has put back, a
-  question that one has dropped. A line goes away when the value is in again, when the file or the
-  item is gone, or after 14 days. Of one file and moment there are five at most.
+- *Changes of yours that are gone again* come from `.gone`: a value that an old PC has put back, or
+  that somebody has chosen or typed again, and a question that an old PC has dropped. A line goes
+  away when the value is in again, when the file or the item is gone, or after 14 days. Of one file
+  and moment there are five at most.
 - *Versions.* Who works here with less than 1.5.0 is read from the commits of the last 90 days and
   from the hub, and not asked again until `HEAD` has changed.
 
@@ -5010,6 +5029,12 @@ open any more.
   *use this one* when that is a deletion. A choice about a procedure needs admin as well, as
   `procedure.*` does. An id is good for one question as it is, and a call with one that has
   changed is refused.
+- *The lines in the status bar* that lead to the window ("Layout “Main” has values to decide", and
+  what a save says about a value that others had changed as well) come back after other messages
+  until they were on for their time. They are over as soon as the window is opened or something is
+  decided, and the first one also when nothing in this layout waits for this PC any more. Else the
+  line that is there last would say that there is something to decide when there is not.
+- *The two signs* stand left of the hub's state, so that it does not move when they come and go.
 - *Your name.* **Project ▸ Your name…** is one question for what three places had: the history,
   the value beside somebody else's and the cursor in a shared document. Up to 1.4.6 it was "Git
   identity…", and who gave no address was nobody in all three. It is stored where it was

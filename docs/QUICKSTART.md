@@ -547,12 +547,12 @@ well, until the cause is gone. ferroDAC tries again on its own.
 
 **When you both changed the same thing**, for example the title of one chart, both versions are
 kept. Everybody has the newer one, and at the bottom right it says **1 to decide**. Click on it, or
-choose **Project ▸ Changes to decide…**: the window shows who set what and when, and the one in
-use is blue. Click the other one if you want that. It then counts on every PC, and the window
-says so. **Keep all as they are** closes all questions at once, and everything stays as it is now.
-You do not have to decide anything, and not at once: if nobody does, the blue one stays and
-nothing is lost. To change your mind, click again while the window is open. It can stay open
-while you work.
+choose **Project ▸ Changes to decide…**: the window shows who set what and when, and the one in use
+is blue. Click the other one if you want that. It then counts on every PC, and the window says so.
+**Keep all as they are** closes all questions at once, and everything stays as it is now. You do not
+have to decide anything, and not at once: if nobody does, the blue one stays and nothing is lost. To
+change your mind, click *Choose again* while the window is open. That works until somebody else has
+changed the value; theirs then stays. It can stay open while you work.
 
 - The sign comes on the PCs whose own change is in question. In the window you also find what
   was changed on other PCs only. Everybody can decide, and if two do so at the same moment and
@@ -565,8 +565,8 @@ while you work.
 - A procedure that comes back or gets another script by your choice is switched off on your PC.
   Look at it, and switch it on again.
 - The window also lists the copies in `conflicts` (see above), files that were missing and are
-  there again, changes of yours that an older ferroDAC has replaced, and which PCs still run
-  such a version.
+  there again, changes of yours that are gone again (because somebody has chosen or set the
+  earlier value, or an older ferroDAC has replaced yours), and which PCs still run such a version.
 
 **Project ▸ Your name…** is what the others see beside your changes, in the project's history and at
 your cursor in a shared document. Without it they see the name of your computer.
@@ -587,7 +587,7 @@ and the status bar names it. **File ▸ Open Layout…** opens that file as a la
 
 This needs git on your computer and ferroDAC 1.5 on **every** computer of the project. A
 colleague's 1.4 still loses some of their own changes, and now and then puts an old title or panel
-back over yours. The status bar then says that a colleague's version has put changes back, and
+back over yours. The status bar then says that changes made here are gone again, and
 **Changes to decide** lists what they were, so you can set them again. At its lower end it names
 the computers that still have such a version. If you both write into the same place of a document,
 only the 1.4 computer's text is left, and yours is to be found in the project's history only. So

@@ -911,7 +911,7 @@ def test_a_1_4_x_bench_is_no_worse_off_beside_this_version(world, fleet_cache, t
         here.close()
     for i, (n, t) in enumerate(zip(now, then, strict=True), 1):
         assert n["a"] or old == "1.4.0" and any(
-            "has put back" in m for m in n["told_a"]), (
+            "gone again" in m for m in n["told_a"]), (
                 i, "an edit of this version is gone", n)
         assert n["b"] >= t["b"] or i == 5, (i, "B lost more than beside a 1.4.6", n, t)
         assert bool(n["told"]) <= bool(n["came"]), (i, "told of a change nobody made", n)
@@ -1027,7 +1027,7 @@ def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache)
         assert not _asked(doc)
         assert fleet.titles({"session": doc})["chart-1"] == "P for good"
     for x in (a, b):
-        assert not [m for m in x.state()["messages"] if "closed" in m or "put back" in m]
+        assert not [m for m in x.state()["messages"] if "closed" in m or "gone again" in m]
 
     d.quit()
     for x in (a, b):

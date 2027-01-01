@@ -1294,6 +1294,7 @@ def test_our_name_for_the_project_when_only_git_brings_the_question(pc):
     pc.connect()
     cleo = Cleo(pc.hub, lambda panels: None)
     cleo.files = named(cleo.files, "of Cleo")
+    first = pc.hub["name"]
     pc.write(named(pc.files(), "ours"))
     pc.records.edited()
     pc.settle()
@@ -1302,10 +1303,11 @@ def test_our_name_for_the_project_when_only_git_brings_the_question(pc):
     pc.settle()
     assert json.loads(pc.files()["project.json"])["name"] == "of Cleo"
     assert not open_marks(pc.files()) and not pc.store.note("gone")
-    for k in range(3):                      # (and it may take a while)
-        pc.hub = by_colleague(pc.hub, retitled(1, f"something else {k}"))
+    for name in ("another", first, "of Cleo"):      # (and it may take a while)
+        pc.hub = by_colleague(pc.hub, name=name)
         pc.records.heard(pc.hub)
         pc.settle()
+        assert not pc.store.note("gone")            # (ours was replaced before that)
     pc.write({"project.json": cleo.files["project.json"]})
     pc.records.synced()
     pc.settle()

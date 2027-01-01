@@ -1077,7 +1077,7 @@ def test_a_change_of_ours_that_a_colleague_put_back(qapp, pc, hub, caplog):
     assert pump(qapp, lambda: hub.came and it.settled()
                 and not os.path.exists(note(it, "offline")))
     hub.colleague(PID, retitle(0, "tMain1"))
-    assert pump(qapp, lambda: any("has put back 1 change made here" in m for m in it.said))
+    assert pump(qapp, lambda: any("1 change made here is gone again" in m for m in it.said))
     assert "a record has put back" in caplog.text and "Main.json" in caplog.text
 
 

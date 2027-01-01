@@ -400,6 +400,22 @@ def test_somebody_else_was_faster(benches):
     assert "This layout is not there any more." in says(w)
 
 
+@pytest.mark.parametrize("then", ["another name", "deleted"])
+def test_a_layout_that_goes_while_its_card_is_open(benches, then):
+    """Nobody has decided anything. In a layout with another name it is asked there."""
+    (a,) = benches("A")
+    ask(a, "layouts/Other.json", titled("chart-9", "mine"), titled("chart-9", "theirs"))
+    w = window(a)
+    if then == "deleted":
+        a.project.delete_layout("Other")
+    else:
+        a.project.rename_layout("Other", "Survey")
+    looked(a)
+    first, *others = w._cards
+    assert "This layout is not there any more." in says(first) and "Decided" not in says(w)
+    assert ["Layout “Survey”" in says(c) for c in others] == ([] if then == "deleted" else [True])
+
+
 # --- more than a title --------------------------------------------------------------------------------
 
 def test_a_chart_that_one_deleted_and_the_other_changed(benches):
@@ -577,6 +593,31 @@ def test_three_pcs_at_one_hub(benches):
     assert a.raw() == b.raw() == c.raw()
 
 
+def test_choosing_again_when_somebody_else_has_chosen_since(benches):
+    """A has chosen one of three titles, and then C has set another. The card of A still says what
+    A has chosen; whoever chooses again there has not seen what C did, and does not replace it."""
+    a, b, c = benches("A", "B", "C")
+    for x in (a, b, c):
+        x.title("chart-1", f"of {x.name}")
+    meet(a, b, c)
+    window(a)
+    click(a, "", "of A")
+    still(a)
+    meet(a, b, c)
+    c.reopen()
+    c.title("chart-1", "of C")
+    meet(a, b, c)
+    looked(a)
+    press(card(a, ""), "Choose again")
+    click(a, "", "of B")
+    still(a)
+    meet(a, b, c)
+    assert {x.filed()["chart-1"] for x in (a, b, c)} == {"of C"} and signs(a, b, c) == [None] * 3
+    shown = says(card(a, ""))
+    assert "This was changed after your choice. It stays as it is now." in shown
+    assert "Choose again" not in shown and "“of B”" not in shown
+
+
 def test_a_pc_that_was_away(benches):
     """Who comes back with a change of his own merges it, and has the chip; also when the others
     are older versions, which do not say who they are."""
@@ -594,8 +635,8 @@ def test_a_pc_that_was_away(benches):
 
 def test_a_question_is_not_listed_as_gone_as_well(benches):
     """A has deleted what B has changed, so it is there again at A, with a question. That is
-    not "a colleague's version has put back a change" on top, in the status bar or in the
-    window; not either when somebody has decided against A."""
+    not "1 change made here is gone again" on top, in the status bar or in the window; not
+    either when somebody has decided against A."""
     a, b = benches("A", "B")
     for sink in "chart-1", "gauge-1":                   # (that one goes with the gauge)
         a.d.set_route("dev/ch1", sink, True)
@@ -611,7 +652,7 @@ def test_a_question_is_not_listed_as_gone_as_well(benches):
     meet(a, b)
     assert [*a.asked()] == ["[chart-1]/title", "[gauge-1]"] and a.raw() == b.raw()
     assert pump(a.qapp, cond=lambda: any("2 changes meet" in t for t in a.told))
-    assert not any("put back" in t for t in a.told)
+    assert not any("gone again" in t for t in a.told)
     assert (looked(a).count, looked(a).gone) == (2, ())
     window(a)
     next(h for h in a.w._deciding.window._heads if h.all is not None).all.click()
@@ -652,6 +693,60 @@ def test_the_line_when_a_layout_is_opened(benches):
         looked(x)
         still(x)
     assert [len([m for m in x.told if m == line]) for x in (a, b, c)] == [1, 1, 0]
+
+
+@pytest.mark.parametrize("where", ["opened", "saved"])
+def test_a_line_that_was_read_does_not_come_back(benches, where):
+    """Both lines lead to the window. Once somebody has been there, and has decided, they are
+    wrong: they say that there is something to decide, or which value counts now."""
+    a, b = benches("A", "B")
+    if where == "opened":
+        ask(a, MAIN, titled("chart-1", "mine 1"), titled("chart-1", "theirs 1"))
+        a.w._deciding.switched()
+        a.reopen()
+        looked(a)
+        line = "Layout “Main” has values to decide"
+    else:
+        b.title("chart-1", "theirs 1")
+        b.idle()
+        a.deliver()
+        a.title("chart-1", "mine 1")
+        line = "In layout “Main” others had changed the same"
+    bar = a.w.statusBar()
+    bar.clearMessage()
+    still(a, 0.1)
+    assert line in bar.currentMessage()             # (so it does come back until then)
+    window(a)
+    assert line not in bar.currentMessage()
+    click(a, "", "theirs 1" if where == "saved" else "mine 1")
+    a.idle()
+    a.w._deciding.window.close()
+    a.told.clear()
+    for _ in range(3):
+        bar.showMessage("a commit")
+        bar.clearMessage()
+        still(a, 0.1)
+    assert not [t for t in a.told if line in t] and line not in bar.currentMessage()
+
+
+def test_the_line_goes_when_another_pc_has_decided(benches):
+    a, b = benches("A", "B")
+    both_title(a, b)
+    a.w._deciding.switched()
+    a.reopen()
+    looked(a)
+    bar, line = a.w.statusBar(), "Layout “Main” has values to decide"
+    bar.clearMessage()
+    still(a, 0.1)
+    assert line in bar.currentMessage()
+    window(b)
+    click(b, "", "of A")
+    b.idle()
+    meet(a, b)
+    looked(a)
+    bar.clearMessage()
+    still(a, 0.1)
+    assert not a.asked() and line not in bar.currentMessage()
 
 
 class Solo(Bench):
@@ -792,6 +887,23 @@ def test_the_sign_says_what_others_have_changed(benches):
     assert a.shown() == a.filed() == {
         "chart-1": "mine", "chart-2": "theirs", "chart-3": "being typed", "chart-7": "t7",
         "gauge-1": "Load lock"}
+
+
+def test_the_signs_do_not_move_what_stands_there_always(benches):
+    """They stand left of the hub's state, so that it stays where it is when they come and go."""
+    a, b = benches("A", "B")
+    a.w.show()
+    still(a, 0.05)
+    at = a.w.sync_status.geometry().right()
+    both_title(a, b)
+    a.hub.colleague(titled("chart-2", "theirs"))
+    a.deliver()
+    assert sign(a) and signs(a) == ["1 to decide"]
+    still(a, 0.05)
+    d = a.w._deciding
+    left = [w.geometry().left() for w in (d.changed, d.chip, a.w.sync_status)]
+    assert left == sorted(left)
+    assert a.w.sync_status.geometry().right() == at
 
 
 def test_the_sign_goes_by_itself(benches):

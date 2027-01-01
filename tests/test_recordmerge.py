@@ -640,6 +640,23 @@ def test_what_a_record_has_taken_back():
     assert R.taken_back(mine, docs, R.documents(record(layouts=now)))[1] == []
 
 
+def test_what_is_known_of_our_name_after_another_one():
+    """A question about the name of the project only comes by git, later: ours has to be known then.
+    But it is replaced, so that the name of before is there once more is no news about it."""
+    path = next(p for (rel, p) in R.changes(*(R.documents(record(name=n)) for n in "ab"))
+                if rel == "project.json")
+    mine = [["project.json", path, '"ours"', ['"before"'], 1.0]]
+
+    def after(name, mine):
+        docs = R.documents(record(name=name))
+        return R.taken_back(mine, docs, docs)
+    assert after("ours", mine) == (mine, [])
+    assert after("before", mine) == ([], [("project.json", path, '"ours"', '"before"')])
+    left, undone = after("another", mine)
+    assert [row[2] for row in left] == ['"ours"'] and not undone
+    assert after("before", left) == (left, [])
+
+
 def test_a_gauge_and_its_channel_are_one_change():
     """Whoever deletes a gauge takes its channel off. When a record puts it back, or asks about
     it, that is one thing for him and not two, with one that no question names."""

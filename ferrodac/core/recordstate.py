@@ -924,7 +924,7 @@ class ProjectRecords:
         left, undone = merging.taken_back(mine, docs, files)
         self._note_gone((rel, {"field": list(path), "here": ours, "now": now})
                         for rel, path, ours, now in undone)
-        if len(left) != len(mine):
+        if left != mine:
             self._try(self.store.write, "mine", left)
         return undone
 
