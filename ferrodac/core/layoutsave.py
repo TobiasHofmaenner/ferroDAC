@@ -36,7 +36,7 @@ from .sharedstate import CONFLICTS, Side, classify, merge3, open_conflicts
 from .sharedstate.merge3 import followed
 
 log = logging.getLogger("ferrodac")
-KIND = classify("layouts/x.json")
+KIND = classify("layouts/*.json")
 SCHEMA: Any = KIND.schema
 #: how often a save begins again because somebody else has just written the file
 TRIES = 3
