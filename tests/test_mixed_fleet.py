@@ -979,9 +979,12 @@ def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache)
     the title answers it, for everybody.
 
     A 1.4.0 drops the questions of a layout it opens. That counts as an answer, but both
-    benches say so and keep the other value where it can be found."""
+    benches say so and keep the other value where it can be found. (They know it by the order
+    of the channels, which a 1.4.0 drops as well.)"""
     _need(fleet_cache, "1.4.0", "1.4.6")
-    world.seed({"Main": SEED})
+    routes = {"u/ch1": ["chart-1"], "u/ch2": ["chart-1"]}
+    world.seed({"Main": {**SEED, "layout": {**CONTENT, "routes": routes},
+                         "panel_order": {"chart-1": ["u/ch2", "u/ch1"]}}})
     a, b, d = (_start(world, n, v)[0] for n, v in (
         ("A", fleet.CURRENT), ("B", fleet.CURRENT), ("D", "1.4.6")))
     _meet(a, b, d)

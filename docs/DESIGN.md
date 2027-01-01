@@ -4894,9 +4894,12 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   value in the Log and in `.gone` (`recordmerge.unanswered`). The git sync does the same
   (`SyncResult.gone`, `ProjectRecords.closed`). Since 2027-01-01 it is only said when the
   version that arrived shows that one of these wrote it: no `_conflicts` at all, and the
-  arrangement or the order of a panel's channels has gone as well, which no other version
-  ever drops. Before, a person who kept the value in force was reported as well. What is not
-  noticed now: a layout that had neither of the two.
+  arrangement or the order of the channels has gone as well. (A later version drops the order
+  only when its panel has gone or has fewer than two of these channels left.) Before, a person
+  who kept the value in force was reported as well. What is not noticed now: a layout that had
+  neither of the two. There the question is gone and the value in force stays, but nobody is
+  told, and the other value is in no list. With git, an older version of the file has it, if a
+  sync ran while the question was open.
 - **An edit by 1.4.0 to 1.4.2 that meets no other** comes through byte for byte, and so
   without the arrangement. The app deals with that as before (8.5).
 - **A save** (built 2026-12-31, `core/layoutsave.py`, §8.5.4) is a merge as well, of the screen

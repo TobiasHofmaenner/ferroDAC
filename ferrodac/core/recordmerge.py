@@ -485,8 +485,8 @@ def unanswered(before: Files, after: Files, theirs: Files) -> list:
 def _dropped(rel: str, was: dict, arrived: "dict | None") -> bool:
     """Whether a 1.4.0-1.4.2 wrote the version of a layout that arrived. It drops all that
     these do not know: not only the questions, but the arrangement and the order of the
-    channels as well, and nobody else ever clears those. (Of a panel that was deleted the
-    order goes anyway.)"""
+    channels as well. Nobody else clears those; only the order of a panel goes with the panel,
+    or with the last but one of its channels."""
     if not is_layout(rel) or arrived is None or "_conflicts" in arrived:
         return False
     there = {str(p.get("id")) for p in _list(_part(arrived, "panels")) if isinstance(p, dict)}

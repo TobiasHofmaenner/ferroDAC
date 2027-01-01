@@ -13,14 +13,18 @@ from types import SimpleNamespace
 import pytest
 
 import ferrodac
-from ferrodac.core import gitnotes
+from ferrodac.core import decisions, gitnotes
 from ferrodac.core.projects import Project
+from ferrodac.core.sharedstate import Side
 from ferrodac.procedures.loader import remove_copy
 
 
 def files_of(folder) -> set:
     return {os.path.relpath(os.path.join(d, n), folder).replace(os.sep, "/")
             for d, dirs, names in os.walk(folder) for n in names if ".git" not in d}
+
+
+COPY = "conflicts/docs/notes (Ben 2026-12-31 a1b2c3d4).md"
 
 
 @pytest.fixture
@@ -30,7 +34,7 @@ def project(tmp_path):
                 "reports/run_1/manifest.json", "reports/run_1/plots/a b.png",
                 "reports/run_2/manifest.json", "media/a.mp4", "media/b.mp4",
                 "procedures/bake.py", "procedures/bake.md", "procedures/templates/bake.txt",
-                "procedures/other.py"):
+                "procedures/other.py", COPY):
         path = os.path.join(p.path, *rel.split("/"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
@@ -50,6 +54,13 @@ def clips(p):
         window, p.path, ["media/a.mp4", "media/b.mp4", "../x"]) == ["media/a.mp4"]
 
 
+def kept_copy(p):
+    """Somebody has looked at the version that was kept aside, and deletes it."""
+    here = decisions.Here(p.path, Side(ref="a", by="Anna", bench="LAB-1", version="1.5.0"))
+    [row] = decisions.look(here).copies
+    assert row.rel == COPY and decisions.delete_copy(p, here, row) == ""
+
+
 WAYS = {
     "delete a layout": (lambda p: p.delete_layout("Second"), ["layouts/Second.json"]),
     "rename a layout": (lambda p: p.rename_layout("Second", "Third"), ["layouts/Second.json"]),
@@ -63,6 +74,7 @@ WAYS = {
     "a clip nobody shows": (clips, ["media/a.mp4"]),
     "a procedure": (lambda p: remove_copy(os.path.join(p.path, "procedures", "bake.py")),
                     ["procedures/bake.md", "procedures/bake.py", "procedures/templates/bake.txt"]),
+    "a kept copy": (kept_copy, [COPY]),
 }
 
 
@@ -99,6 +111,7 @@ PLACES = {
     "core/recordstate.py": {"remove": 3, "rmtree": 2},      # (one: a layout; else its own notes)
     "procedures/loader.py": {"remove": 1, "rmtree": 1},     # (the folder is empty then)
     "ui/app.py": {"remove": 1},                             # clips
+    "core/decisions.py": {"remove": 1},                     # a kept copy
     # what never was a file of a project: temporary ones, and the app's own
     "procedures/_files.py": {"remove": 1}, "ui/docwrite.py": {"remove": 1},
     "store/exportcheck.py": {"rmtree": 2, "rmdir": 1},      # *.tmp, which git does not take
