@@ -304,6 +304,22 @@ def test_a_question_is_still_said_after_what_the_same_action_says(benches, monke
         assert not bar.currentMessage()
 
 
+def test_a_question_that_comes_just_after_the_start_is_known(benches):
+    """The app shows this PC's session, and a moment later the first record has a question about
+    it. What is on screen counts, so there is nothing to show anew."""
+    hub, b = benches(1)
+    b.disconnect()
+    b.title("chart-1", "B1")
+    hub.colleague(lambda doc: doc["layout"]["panels"][0].update(title="A1"))
+    b.restart()
+    assert b.filed()["chart-1"] == b.shown()["chart-1"] == "B1"
+    assert b.asked() == {"[chart-1]/title": ["A1", "B1"]}
+    b.title("chart-2", "B2")
+    assert b.asked()
+    b.title("chart-1", "B3")
+    assert not b.asked() and b.filed()["chart-1"] == "B3"
+
+
 def test_an_answer_over_a_detour(benches):
     """B opens the question, types something else and then the value that counted before."""
     hub, a, b = benches()

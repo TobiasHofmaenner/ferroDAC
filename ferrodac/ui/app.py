@@ -7440,6 +7440,9 @@ class MainWindow(QMainWindow):
         data = self._read_session_data(path)
         now = safe_canonical(data.get("layout")) if data is not None else None
         if (data is not None and now is None) or now == disk[1]:
+            if now is not None and self._seen is not None and now == self._seen.key:
+                # the value on screen counts, and the record has brought the question
+                self._seen = replace(self._seen, marks=layoutsave.marks_of(data))
             return                                 # nothing new (or not readable)
         log = logging.getLogger("ferrodac")
         self._autosave_timer.stop()

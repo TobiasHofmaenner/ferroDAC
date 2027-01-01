@@ -1696,6 +1696,11 @@ merges"; `tests/test_screens_fleet.py` simulates that with real windows. The lim
 - *The screen does not follow* what colleagues change while a layout is open. It is shown when
   the layout is opened again. In a project without colleagues whose folder a sync program shares,
   a start shows this machine's session, as before: there it takes *Open again* in the navigator.
+- *A link that breaks between a publish and the hub's answer*, or an app that is closed in that
+  moment: nobody can tell later whether the hub has taken the record (`sent`). When a colleague
+  has changed the same value after seeing ours, it is asked although there is nothing to ask. And
+  a panel with a counted id that was deleted and restored in just that record can come out twice.
+  Nothing is lost.
 - *Taking back one's own edit is an edit.* Somebody changes a title that a colleague has changed
   too, without having seen that, and types the old one again: now the old one counts, the
   colleague's is kept beside it, and it is asked.
@@ -2681,7 +2686,8 @@ rest (`core/layoutsave.py`, without Qt; the merge is §8.6's).
   is answered by whoever sets that value having seen it: on a screen that was opened with it,
   and only as long as it is open in the file as well. The base therefore has the questions, too,
   from the very bytes that were shown. Somebody who types on without having opened the layout
-  again answers nothing. *Open again*, or a double-click, on the open layout's row in the
+  again answers nothing. (A question that the first record brings just after the start counts as
+  one the screen was opened with: `_catch_up_open`.) *Open again*, or a double-click, on the open layout's row in the
   navigator does that; window and devices stay (Q-A3 is about other layouts). When the file
   has nothing that the screen does not show, nothing is built anew (`_shows_all_of`): a stray
   double-click must not take the charts away in the middle of a measurement.
@@ -2747,11 +2753,11 @@ as a layout of the project, in any project, and is never written to.
 
 | Panels | Routes | File | nothing edited | an edit | an edit, and the file has others' |
 |---|---|---|---|---|---|
-| 10 | 120 | 10 KB | 1 ms (1) | 6 ms (2) | 5 ms (3) |
-| 30 | 360 | 30 KB | 2 ms (2) | 12 ms (5) | 12 ms (5) |
-| 100 | 1200 | 102 KB | 9 ms (9) | 43 ms (19) | 41 ms (18) |
+| 10 | 120 | 10 KB | 1 ms (1) | 5 ms (2) | 4 ms (3) |
+| 30 | 360 | 30 KB | 2 ms (2) | 11 ms (5) | 11 ms (5) |
+| 100 | 1200 | 102 KB | 8 ms (9) | 38 ms (19) | 38 ms (18) |
 
-The longest was 51 ms.
+The longest was 40 ms.
 
 *Tests*: `test_layoutsave.py` (the merge and the note, without a window),
 `test_layout_merging_save.py` (two real windows, case by case), `test_sync_in_the_app.py` (a save

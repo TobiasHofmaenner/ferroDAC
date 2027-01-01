@@ -38,8 +38,8 @@ class Hunt:
         meet(*self.benches)
         self.book = Ledger(R.documents(self.hub.record))
         self.tokens = iter(range(1, 10 ** 6))
-        #: per bench: the questions in the file its screen was built from, and of those that
-        #: were edited on the screen since and are not saved yet {field: its alternatives}
+        #: per bench: the questions in the file its screen was built from, and of those the
+        #: ones that were answered on the screen since and are not saved yet, {field: question}
         self.saw: dict = {b.name: [] for b in self.benches}
         self.answered: dict = {b.name: {} for b in self.benches}
 
@@ -63,7 +63,7 @@ class Hunt:
     # -- what happens
     def edit(self, b) -> None:
         rng, token, now = self.rng, f"T{next(self.tokens)}", time.time()
-        have, filed = self.shown(b), slots(self.files(b))[0]
+        have = self.shown(b)
         what = rng.choices(["title", "add", "delete"], [8, 2, 1.2])[0] if have else "add"
         if what == "add":
             pid = b.d.add_panel("chart", title="t" + token)
@@ -75,8 +75,7 @@ class Hunt:
             pid, p = have[birth]
             title, slot = (("title", "Main", birth),
                            ("title" if what == "title" else "panel", "Main", birth))
-            if filed.get(title) == p.title:         # the question is about what he sees
-                self.answer(b, slot, pid, what)
+            self.answer(b, slot, pid, what)
             if what == "title":
                 self.book.edit(slot, [p.title], token, b.name, now)
                 b.d.retitle_panel(p, token)
@@ -89,23 +88,29 @@ class Hunt:
         self.count["edits"] += 1
 
     def answer(self, b, slot, pid, what) -> None:
-        there = self.marks(b)
-        known = [m for m in self.saw[b.name] if m in there]
+        """An edit of something answers the question about it that was on the screen: its
+        alternatives, and not one that has come into the file since."""
+        now = self.marks(b)
+        there = {m["field"]: tokens_of(m) for m in now}
+        known = [{**m, "values": left} for m in self.saw[b.name] if (left := [
+            v for v, t in zip(m["values"], tokens_of(m), strict=True)
+            if t in there.get(m["field"], ())])]
         if known:
             doc = b.doc()
             doc["_conflicts"] = known
             self.book.answer({**self.files(b), MAIN: json.dumps(doc).encode()}, slot)
             field = f"layout/panels[{pid}]" + ("/title" if what == "title" else "")
-            self.answered[b.name].update({m["field"]: set(tokens_of(m)) for m in known
-                                          if m["field"] == field})
+            self.answered[b.name].update({m["field"]: m for m in known
+                                          if m["field"] == field and m in now})
 
     def save(self, b) -> None:
-        before = {m["field"]: set(tokens_of(m)) for m in self.marks(b)}
+        before = {m["field"]: m for m in self.marks(b)}
         b.save()
-        after = {m["field"]: set(tokens_of(m)) for m in self.marks(b)}
+        after = {m["field"]: tokens_of(m) for m in self.marks(b)}
         for field, known in self.answered[b.name].items():
-            if before.get(field) == known and known & after.get(field, set()):
-                self.count["answered and still open"] += 1      # (and nothing new is in it)
+            # (when the file has the very same question: nothing new to ask about)
+            if before.get(field) == known and {*tokens_of(known)} & {*after.get(field, ())}:
+                self.count["answered and still open"] += 1
         self.answered[b.name].clear()
 
     def opened(self, b) -> None:
