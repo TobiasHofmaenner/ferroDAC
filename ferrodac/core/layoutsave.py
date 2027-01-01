@@ -216,9 +216,9 @@ def replace_file(path: str, make: Callable[[], tuple]) -> Any:
     it out is not waited for longer than ``brief()`` does."""
     with layout_lock(path).brief():
         for _ in range(TRIES):
-            before = _bytes(path)
+            before = file_bytes(path)
             raw, got = make()
-            if _bytes(path) != before:
+            if file_bytes(path) != before:
                 continue
             if raw is not None:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -227,7 +227,8 @@ def replace_file(path: str, make: Callable[[], tuple]) -> Any:
     raise StillChanging(f"{os.path.basename(path)} is being changed by somebody else")
 
 
-def _bytes(path: str) -> "bytes | None":
+def file_bytes(path: str) -> "bytes | None":
+    """What the file holds, or None when it cannot be read."""
     try:
         with open(path, "rb") as fh:
             return fh.read()

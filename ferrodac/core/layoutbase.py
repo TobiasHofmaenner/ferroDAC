@@ -118,19 +118,22 @@ class Reopen:
     "shared" (the bound file's layout, inside this machine's session: its devices,
     window and panel arrangement stay). ``keep_aside``: keep a copy of the working
     session before it is replaced (it holds content nobody else has, or might).
-    ``publish``: the session holds a change made here that the shared file does
-    not have yet: the next autosave writes and publishes it. ``why`` names the case
-    (for the log and the tests)."""
+    ``why`` names the case."""
     show: str
     keep_aside: bool = False
-    publish: bool = False
     why: str = ""
 
 
 def reopen_choice(working, shared, base) -> Reopen:
     """Which layout a reopen shows, from the working session's layout
     (``working``), the bound shared file's (``shared``) and the session's note
-    (``base``, ``read_base``). Never raises (``safe_canonical``):
+    (``base``, ``read_base``). Never raises (``safe_canonical``).
+
+    The rule of 1.4.2 to 1.4.6, which have no more than the note's signatures. Where the
+    caller knows what the session held when it last met the file (core.layoutsave), it
+    still shows what this says, but merges a change made here into the file before it is
+    shown, and decides by itself whether a copy is kept ("changed elsewhere", "both
+    changed"; ``ui/app.py``, ``_reopen_bound``).
 
     - the shared file unreadable → the session ("shared unreadable"; the caller
       leaves that file alone);
@@ -165,7 +168,7 @@ def reopen_choice(working, shared, base) -> Reopen:
     changed_here = here_sig is None or signature(w) != here_sig
     if signature(s) == shared_sig:
         if changed_here:
-            return Reopen("working", publish=True, why="changed here")
+            return Reopen("working", why="changed here")
         return Reopen("working", why="unchanged")
     if not changed_here:
         return Reopen("shared", keep_aside=bool(wrote), why="changed elsewhere")

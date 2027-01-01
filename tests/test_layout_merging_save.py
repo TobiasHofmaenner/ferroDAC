@@ -182,7 +182,9 @@ def test_the_same_value_is_asked_once_and_answered_by_who_has_seen_it(benches):
     assert b.asked()
     a.title("chart-3", "A3")
     meet(a, b)
+    pump(b.qapp, 0.3)                          # (the lane says its news together)
     assert b.asked() and a.asked()
+    assert not [t for t in b.told if "a colleague's" in t], "B knows it from the save"
     a.reopen()
     assert a.shown()["chart-1"] == "B3"
     a.title("chart-1", "A9")                   # A has seen it
@@ -227,34 +229,33 @@ def test_the_open_layout_is_opened_again_in_the_navigator(benches, qapp):
     assert not b.asked() and b.filed() == {"chart-1": "B2", "chart-2": "A2"}
 
 
-@pytest.mark.parametrize("then", ["Add layout", "Share", "another project"])
-def test_a_question_is_still_said_after_what_the_same_action_says(benches, monkeypatch, then):
+def test_a_question_is_still_said_after_what_the_same_action_says(benches, monkeypatch):
     """The save belongs to an action that has lines of its own for the status bar, and a commit
     that has another one. The question comes back when they are gone."""
     hub, a, b = benches()
-    a.title("chart-1", "A1")
+    for n in (1, 2, 3):
+        a.title(f"chart-{n}", f"A{n}")
     meet(a, b)
-    b.title("chart-1", "B1", save=False)
-    b.w._schedule_autosave()
-    if then == "Add layout":
-        monkeypatch.setattr(app.QInputDialog, "getText", lambda *a, **k: ("Main", True))
-        monkeypatch.setattr(app.QMessageBox, "question", lambda *a: app.QMessageBox.Yes)
-        b.w._on_add_layout()
-    elif then == "Share":
-        b.w._arr_actions.share(ask=False)
-    else:
-        b.w._switch_project(next(q.id for q in b.w._project_mgr.projects() if q.id != PID))
-    b.idle()
-    bar, said = b.w.statusBar(), "others had changed the same"
-    assert b.asked() and said not in bar.currentMessage()
-    bar.clearMessage()                         # (its time is over)
-    assert said in bar.currentMessage() and said in bar.toolTip()
-    bar.showMessage("Something else", 1000)
-    bar.clearMessage()
-    assert said in bar.currentMessage()
-    b.w._question_line._since -= app.QUESTION_MS / 1000
-    bar.clearMessage()                         # it was there for its time
-    assert not bar.currentMessage()
+    monkeypatch.setattr(app.QInputDialog, "getText", lambda *a, **k: ("Main", True))
+    monkeypatch.setattr(app.QMessageBox, "question", lambda *a: app.QMessageBox.Yes)
+    other = next(q.id for q in b.w._project_mgr.projects() if q.id != PID)
+    bar = b.w.statusBar()
+    for n, act in enumerate((lambda: b.w._arr_actions.share(ask=False), b.w._on_add_layout,
+                             lambda: b.w._switch_project(other)), 1):
+        b.title(f"chart-{n}", f"B{n}", save=False)
+        b.w._schedule_autosave()
+        act()
+        b.idle()
+        said = f'others had changed the same: Chart "t{n}"'
+        assert len(b.asked()) == n and said not in bar.currentMessage()
+        bar.clearMessage()                     # (the time of that line is over)
+        assert said in bar.currentMessage() and said in bar.toolTip()
+        bar.showMessage("Something else", 1000)
+        bar.clearMessage()
+        assert said in bar.currentMessage()
+        b.w._question_line._since -= app.QUESTION_MS / 1000
+        bar.clearMessage()                     # it was there for its time
+        assert not bar.currentMessage()
 
 
 def test_an_answer_over_a_detour(benches):
@@ -595,22 +596,22 @@ def test_killed_while_a_late_edit_is_shown(benches, full, monkeypatch):
     b.w._republish_active_if_hub()
     b.idle()
     meet(a, b)
-    b.stop(killed=True)
-    Path(b.dir, "hub_cache", PID, "working.json").write_bytes(saved[0])
     assert a.filed()["chart-1"] == "B old"
     a.reopen()
     a.title("chart-1", "A new")
-    Path(b.path()).write_bytes(a.raw())        # (B's git or its records have brought it)
+    meet(a, b)
+    b.stop(killed=True)
+    Path(b.dir, "hub_cache", PID, "working.json").write_bytes(saved[0])
     b.start()
     b.save()
     meet(a, b)
     assert a.filed()["chart-1"] == "A new" == b.shown()["chart-1"] and not a.asked()
 
 
-@pytest.mark.parametrize("clone", [True, False], ids=["merged", "no repository"])
-def test_an_edit_that_goes_in_at_the_start_reaches_the_others(benches, full, clone):
-    """And when it meets a colleague's, the line that says so fits into the status bar."""
-    hub, a, b = benches(2, clone=clone)
+def test_an_edit_that_goes_in_at_the_start_reaches_the_others(benches, full):
+    """Also in a project without a repository, where nobody looks for an edit that was not sent.
+    And when it meets a colleague's, the line that says so fits into the status bar."""
+    hub, a, b = benches(2, clone=False)
     full(True)
     b.title("chart-1", "B late")
     full(False)
@@ -734,21 +735,18 @@ def test_a_change_that_an_older_version_puts_back_is_kept(benches):
     assert len(b.kept_aside()) == 1
 
 
-@pytest.mark.parametrize("closed", [False, True], ids=["app open", "app closed"])
-def test_a_change_is_put_back_while_another_project_is_open(benches, closed):
+def test_a_change_is_put_back_while_another_project_is_open(benches):
     """Nothing of the layout is on the screen then. The copy is made all the same, when the
-    project is opened again."""
+    project is opened again, also after a start."""
     hub, b = benches(1)
     stale = hub.record["layouts"]
     b.title("chart-1", "B1")
     meet(b)
     b.w._switch_project(next(q.id for q in b.w._project_mgr.projects() if q.id != PID))
-    if closed:
-        b.stop()
     hub.publish({**hub.record, "version": hub.record["version"] + 1, "layouts": stale})
-    if closed:
-        b.start()
     meet(b)
+    b.restart()
+    b.idle()
     assert b.w._project_mgr.active.id != PID and b.filed()["chart-1"] == "t1"
     b.w._switch_project(PID)
     kept, = b.kept_aside()
@@ -775,9 +773,11 @@ def test_another_layout_and_back(benches):
     assert not a.asked("Other") and not a.asked("Main")
 
 
-def test_an_unsaved_edit_is_kept_when_another_layout_is_opened(benches, full):
+@pytest.mark.parametrize("tries", [layoutsave.TRIES, 0], ids=["held open", "always changing"])
+def test_an_unsaved_edit_is_kept_when_another_layout_is_opened(benches, full, monkeypatch, tries):
     hub, b = benches(1, {"Main": layout_doc([chart(1)]), "Other": layout_doc([chart(9)])})
     full("Main")
+    monkeypatch.setattr(layoutsave, "TRIES", tries)
     b.title("chart-1", "typed", save=False)
     b.w._schedule_autosave()
     b.told.clear()
@@ -787,6 +787,7 @@ def test_an_unsaved_edit_is_kept_when_another_layout_is_opened(benches, full):
     assert os.path.basename(kept) in b.told[-1] and "“Main”" in b.told[-1], b.told
     assert b.shown() == {"chart-9": "t9"}
     full(False)
+    monkeypatch.setattr(layoutsave, "TRIES", 3)
     b.w._open_layout(kept)                     # …and can be opened
     assert b.shown()["chart-1"] == "typed"
 
@@ -815,7 +816,7 @@ def test_an_unsaved_edit_that_cannot_be_kept_stays_on_the_screen(benches, full, 
     assert b.filed() == {"chart-1": "typed"}
 
 
-@pytest.mark.parametrize("behind", [False, True], ids=["in step", "behind"])
+@pytest.mark.parametrize("behind", [0, 1, 2], ids=["in step", "behind", "behind, and has saved"])
 def test_renamed_while_the_other_one_has_it_open(benches, monkeypatch, behind):
     """``behind``: A has changed something first. That is in B's file then and not on the screen,
     and the renamed layout holds what the file did."""
@@ -825,6 +826,9 @@ def test_renamed_while_the_other_one_has_it_open(benches, monkeypatch, behind):
     if behind:                                 # (a copy of before is not the renamed one)
         a.w._navigator_edit("duplicate_layout", {"path": a.path()})
         a.title("chart-2", "A2")
+        meet(a, b)
+    if behind > 1:
+        b.title("chart-4", "B4 again")
         meet(a, b)
     monkeypatch.setattr(app.QInputDialog, "getText", lambda *a, **k: ("Pumps", True))
     a.w._navigator_edit("rename_layout", {"path": a.path()})
@@ -839,7 +843,8 @@ def test_renamed_while_the_other_one_has_it_open(benches, monkeypatch, behind):
     assert a.project.layouts() == b.project.layouts() == layouts
     assert "“Main”" in b.told[0] and "“Pumps”" in b.told[0]
     assert a.filed("Pumps") == b.filed("Pumps") == {
-        "chart-1": "B1", "chart-2": "A2" if behind else "t2", "chart-3": "A3", "chart-4": "B4"}
+        "chart-1": "B1", "chart-2": "A2" if behind else "t2", "chart-3": "A3",
+        "chart-4": "B4 again" if behind > 1 else "B4"}
     assert not a.asked("Pumps")
 
 

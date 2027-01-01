@@ -477,7 +477,7 @@ hub. The rule now (`DeviceManager.request_devices`):
   log line also has the uuid. No later start says it again (the next autosave drops the
   device from the session), so the line is kept on for 15 s in all: the hub client's
   lines stand behind it, and it comes back after any other message
-  (`MainWindow._keep_left_off`).
+  (`LastingLine`).
 - **So is an id the session itself shows to be shared.** When it holds an id and its
   port-scoped form (AVD-12: `TPG256A:0001` and `TPG256A:0001#tpg:/dev/ttyUSB1`), the
   bench that saved it had two instruments with that id, and the plain one fits either:

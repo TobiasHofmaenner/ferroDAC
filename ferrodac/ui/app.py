@@ -550,7 +550,8 @@ class MainWindow(QMainWindow):
         # replaced it, or put it back. The next open keeps this bench's version aside
         self._layout_put_back = False
         # what the dashboard held when it last met the open layout's file: a save writes
-        # what was changed since then (core.layoutsave; None: unknown)
+        # what was changed since then (core.layoutsave). Its content is _layout_baseline,
+        # which alone is known (None here) after a version up to 1.4.6 wrote the session
         self._seen: "layoutsave.Seen | None" = None
         self._save_again = False           # the last save met a file that kept changing
         # the open named layout whose record could not be published (bump_hub raised:
@@ -7466,14 +7467,7 @@ class MainWindow(QMainWindow):
         elif notice:
             self.statusBar().showMessage(notice, 15000)
 
-    @staticmethod
-    def _file_bytes(path: str):
-        """The file's bytes, or None when it cannot be read."""
-        try:
-            with open(path, "rb") as fh:
-                return fh.read()
-        except OSError:
-            return None
+    _file_bytes = staticmethod(layoutsave.file_bytes)
 
     @staticmethod
     def _read_session_data(path: str):

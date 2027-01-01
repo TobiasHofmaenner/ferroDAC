@@ -347,7 +347,7 @@ def test_a_change_that_arrives_during_the_merge_is_merged_too(tmp_path):
     seen = []
 
     def make():
-        seen.append(ls._bytes(path))
+        seen.append(ls.file_bytes(path))
         for raw in writes:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as fh:
@@ -355,7 +355,7 @@ def test_a_change_that_arrives_during_the_merge_is_merged_too(tmp_path):
             break
         return b"made of " + (seen[-1] or b"nothing"), len(seen)
     assert ls.replace_file(path, make) == 3
-    assert ls._bytes(path) == b"made of by a worker again"
+    assert ls.file_bytes(path) == b"made of by a worker again"
 
 
 def test_after_three_changes_nothing_is_written(tmp_path):
@@ -368,7 +368,7 @@ def test_after_three_changes_nothing_is_written(tmp_path):
         return b"mine", None
     with pytest.raises(ls.StillChanging):
         ls.replace_file(path, make)
-    assert ls._bytes(path) == b"2"
+    assert ls.file_bytes(path) == b"2"
 
 
 def test_the_lock_is_waited_for_once(tmp_path):
@@ -390,7 +390,7 @@ def test_the_lock_is_waited_for_once(tmp_path):
     took = time.monotonic() - began
     done.set()
     t.join()
-    assert ls._bytes(path) == b"mine" and took < 0.09
+    assert ls.file_bytes(path) == b"mine" and took < 0.09
 
 
 # --- the note in the working session --------------------------------------------------------------
@@ -521,6 +521,6 @@ def test_a_file_as_the_app_writes_it_goes_in_and_out(file, tmp_path):
     path = str(tmp_path / "layouts" / "Main.json")
     raw = json_bytes(file["doc"])
     assert ls.replace_file(path, lambda: (raw, "x")) == "x"
-    assert json.loads(ls._bytes(path)) == file["doc"]
+    assert json.loads(ls.file_bytes(path)) == file["doc"]
     assert ls.replace_file(path, lambda: (None, "left alone")) == "left alone"
-    assert ls._bytes(path) == raw
+    assert ls.file_bytes(path) == raw
