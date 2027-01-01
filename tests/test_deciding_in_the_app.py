@@ -11,22 +11,21 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import time
 from collections import Counter
 
 import pytest
+from qtpy.QtWidgets import QDockWidget
 
 pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
 
-from ferrodac.core import decisions, projects
-from ferrodac.core.projectgit import ProjectRepo
+from ferrodac.core import projects
 from ferrodac.core.recordstate import ProjectRecords
-from ferrodac.core.sharedstate import Side, classify, dump, merge_file
-from ferrodac.ui.decide import SETTLE_S, Actions
-from ferrodac.ui.decidecards import Text
+from ferrodac.ui.decide import Actions
 from ferrodac.ui.deciding import Deciding
+from tests.harness.deciding import (ask, card, click, dropped, looked, panel, press, ranged, says,
+                                    still, titled, window)
 from tests.harness.two_windows import PID, Bench, Hub, chart, layout_doc, meet, pump
 
 pytestmark = pytest.mark.ui
@@ -66,95 +65,11 @@ def benches(qapp, make_window, tmp_path):
     return make
 
 
-def looked(b) -> "decisions.Lists":
-    """What the chip and the window know when nothing is under way any more."""
-    d = b.w._deciding
-    d.look()
-    assert pump(b.qapp, cond=lambda: not (d._look_timer.isActive() or d._looking)
-                and d.lists is not None)
-    return d.lists
-
-
 def both_title(a, b, panel="chart-1", *others) -> None:
     """A and B give a chart another title, and have not heard of each other."""
     a.title(panel, f"{panel} of A")
     b.title(panel, f"{panel} of B")
     meet(a, b, *others)
-
-
-def window(b):
-    """The window, open, with all that is to decide."""
-    d = b.w._deciding
-    d.open_window()
-    looked(b)
-    pump(b.qapp, SETTLE_S + 0.01)               # (a click too soon after it was filled is none)
-    return d.window
-
-
-def card(b, title: str):
-    return next(c for c in b.w._deciding.window._cards if title in c.q.title)
-
-
-def click(b, title: str, text: str) -> None:
-    """The choice that says ``text`` on the card about ``title``."""
-    c = card(b, title)
-    (n,) = [x.n for x in c.q.choices if text in x.text]
-    c._rows[n][2].click()
-
-
-def press(c, text: str) -> None:
-    """Another button of the card ``c``."""
-    next(x for x in c.buttons() if x.text() == text).click()
-
-
-def still(b, secs=0.3) -> None:
-    pump(b.qapp, secs)
-
-
-def says(holder) -> str:
-    """All that can be read on a card, a row, a window."""
-    return " | ".join(t.text().replace("\u2028", " ").replace("\u00a0", " ")
-                      for t in holder.findChildren(Text) if t.isVisible() and t.text())
-
-
-def ask(b, rel: str, mine, theirs, mine_later=False) -> None:
-    """A merge puts a question into the file ``rel``: ``mine(doc)`` was changed on this PC,
-    ``theirs(doc)`` on another one, which was later (its value is in use); None for a deletion."""
-    path, kind = b.project.file_path(rel), classify(rel)
-    with open(path, "rb") as fh:
-        raw = fh.read()
-
-    def after(edit):
-        if edit is None:
-            return None
-        doc = json.loads(raw)
-        edit(doc)
-        return dump(kind, doc)
-    now = time.time()
-    got = merge_file(rel, raw, after(mine), after(theirs), (
-        Side(at=now - (10 if mine_later else 60), by=b.name, bench=b.name, version="1.5.0"),
-        Side(at=now - 30, by="Ben", bench="CRYO-PC", version="1.5.0")))
-    assert got.merged
-    projects.put_file(path, got.data)
-    b.w._on_project_files(PID, [rel])
-    looked(b)
-
-
-def panel(doc: dict, pid: str) -> dict:
-    return next(p for p in doc["layout"]["panels"] if p["id"] == pid)
-
-
-def titled(pid: str, text: str):
-    return lambda doc: panel(doc, pid).update(title=text)
-
-
-def ranged(top: float):
-    return lambda doc: panel(doc, "gauge-1")["state"].update(max=top)
-
-
-def dropped(pid: str):
-    return lambda doc: doc["layout"].update(
-        panels=[p for p in doc["layout"]["panels"] if p["id"] != pid])
 
 
 def commits(b) -> list:
@@ -629,3 +544,205 @@ def test_a_procedure_that_was_switched_on(benches, mine, theirs, pick, stays_on,
         if not (stays_on or comes_back):
             assert "Changes to decide" in host.state(pid).disabled_reason
     assert not looked(a).count
+
+
+# --- several PCs ------------------------------------------------------------------------------------------
+
+def signs(*benches) -> list:
+    """What the chip of each says."""
+    for b in benches:
+        looked(b)
+    return [None if b.w._deciding.chip.isHidden() else b.w._deciding.chip.text() for b in benches]
+
+
+def test_three_pcs_at_one_hub(benches):
+    """Who has typed one of the values has the chip, and the third one finds the question in the
+    window. Any of them may answer it."""
+    a, b, c = benches("A", "B", "C")
+    a.title("chart-1", "of A")
+    b.title("chart-1", "of B")
+    meet(a, b, c)
+    assert signs(a, b, c) == ["1 to decide", "1 to decide", None]
+    window(c)
+    assert "1 more, changed on other PCs" in says(c.w._deciding.window)
+    click(c, "of ", "of A")
+    c.idle()
+    meet(a, b, c)
+    assert sign(a) == "" and sign(b) == "1 value"   # (what B has typed is not in use any more)
+    for x in (a, b, c):
+        x.reopen()
+    assert signs(a, b, c) == [None] * 3
+    assert all(x.shown()["chart-1"] == "of A" and not x.asked() for x in (a, b, c))
+    assert a.raw() == b.raw() == c.raw()
+
+
+def test_a_pc_that_was_away(benches):
+    """Who comes back with a change of his own merges it, and has the chip; also when the others
+    are older versions, which do not say who they are."""
+    a, b, c = benches("A", "B", "C")
+    a.disconnect()
+    a.title("chart-1", "of A")
+    b.title("chart-1", "of B")
+    a.hub.colleague(titled("chart-2", "of a 1.4"))
+    a.title("chart-2", "two of A")
+    a.connect()
+    a.save()
+    meet(a, b, c)
+    assert signs(a, b, c) == ["2 to decide", "1 to decide", None]
+
+
+def test_two_answer_at_once(benches):
+    """Each has pressed his own before he heard of the other. That is a question again, and not
+    a value that is lost; and the same answer from both is none."""
+    a, b = benches("A", "B")
+    both_title(a, b)
+    both_title(a, b, "chart-2")
+    for x, one, two in ((a, "chart-1 of A", "chart-2 of A"), (b, "chart-1 of B", "chart-2 of A")):
+        window(x)
+        for text in (one, two):
+            (c,) = [c for c in x.w._deciding.window._cards if text in says(c)]
+            c._rows[next(y.n for y in c.q.choices if text in y.text)][2].click()
+        assert pump(x.qapp, cond=lambda x=x: x.shown() == x.filed())
+        x.idle()
+    meet(a, b)
+    assert signs(a, b) == ["1 to decide"] * 2
+    assert a.asked() == b.asked() and list(a.asked().values()) == [["chart-1 of A", "chart-1 of B"]]
+    assert a.filed()["chart-2"] == b.filed()["chart-2"] == "chart-2 of A"
+
+
+def test_the_line_when_a_layout_is_opened(benches):
+    """Once, and only to somebody who is asked himself."""
+    line = "Layout “Main” has values to decide (click “to decide”, below right)"
+    a, b, c = benches("A", "B", "C")
+    both_title(a, b, "chart-1", c)
+    for x in (a, b, c):
+        looked(x)
+        x.told.clear()
+        x.w._deciding.switched()
+        x.reopen()
+        looked(x)
+        looked(x)
+        still(x)
+    assert [len([m for m in x.told if m == line]) for x in (a, b, c)] == [1, 1, 0]
+
+
+# --- the sign --------------------------------------------------------------------------------------------------
+
+def sign(b) -> str:
+    """"" or what it says has changed."""
+    looked(b)
+    chip = b.w._deciding.changed
+    assert chip.isHidden() == (not b.w._deciding.news)
+    return "" if chip.isHidden() else chip.toolTip().split(" by colleagues")[0]
+
+
+def test_the_sign_says_what_others_have_changed(benches):
+    (a,) = benches("A")
+    assert sign(a) == ""
+    a.hub.colleague(titled("chart-2", "theirs"))
+    a.hub.colleague(lambda d: d["layout"]["panels"].append(chart(7)))
+    a.deliver()
+    assert sign(a) == "1 value and 1 new chart"
+    assert a.w._deciding.changed.text() == "Changed since you opened it · Show"
+    a.title("chart-1", "mine")                      # (the same after a save of ours)
+    assert sign(a) == "1 value and 1 new chart"
+    a.title("chart-3", "being typed", save=False)
+    a.built.clear()
+    a.w._deciding.changed.click()
+    assert pump(a.qapp, cond=lambda: a.built)
+    a.idle()
+    assert sign(a) == "" and a.built == [1]
+    assert a.shown() == a.filed() == {
+        "chart-1": "mine", "chart-2": "theirs", "chart-3": "being typed", "chart-7": "t7",
+        "gauge-1": "Load lock"}
+
+
+def test_the_sign_goes_by_itself(benches):
+    (a,) = benches("A")
+    for end in (lambda: a.hub.colleague(titled("chart-2", "t2")),       # (he takes it back)
+                lambda: a.title("chart-2", "theirs"),                   # (typed here as well)
+                a.reopen):
+        a.title("chart-2", "t2")
+        a.hub.colleague(titled("chart-2", "theirs"))
+        a.deliver()
+        assert sign(a) == "1 value"
+        end()
+        a.deliver()
+        assert sign(a) == ""
+
+
+def test_the_sign_is_not_lit_by_what_was_done_here(benches):
+    (a,) = benches("A")
+    d = a.w.dashboard
+    steps = {
+        "a title": lambda: a.title("chart-1", "x", save=False),
+        "a new chart": lambda: d.add_panel("chart"),
+        "a deleted one": lambda: a.delete("chart-3", save=False),
+        "a new slider": lambda: d.add_panel("slider"),
+        "a slider that is moved": lambda: next(
+            p for p in d._panels.values() if p.kind == "slider").set_state({"value": 0.7}),
+        "a gauge's range": lambda: d.panel("gauge-1").set_state(gauge(max=5.0)["state"]),
+        "another arrangement": lambda: next(iter(a.w.findChildren(QDockWidget))).setFloating(True),
+    }
+    for name, step in steps.items():
+        step()
+        d._emit_ports()
+        assert sign(a) == "", name
+        a.save()
+        assert sign(a) == "", name
+        a.deliver()
+        assert sign(a) == "", name
+
+
+def test_the_sign_leaves_questions_to_the_other_chip(benches):
+    a, b = benches("A", "B")
+    both_title(a, b)
+    assert signs(a, b) == ["1 to decide"] * 2 and sign(a) == sign(b) == ""
+    for x in (a, b):                                # also while the choice is not shown yet
+        x.w._deciding.SHOW_MS = 60_000
+    window(a)
+    c = a.w._deciding.window._cards[0]
+    c._rows[next(x.n for x in c.q.choices if x.text not in (a.shown()["chart-1"],))][2].click()
+    assert sign(a) == "" and a.shown()["chart-1"] != a.filed()["chart-1"]
+    meet(a, b)                                      # B did not do that: he is told
+    assert sign(b) == ("" if b.shown()["chart-1"] == b.filed()["chart-1"] else "1 value")
+
+
+def test_the_sign_ignores_what_this_version_cannot_show(benches):
+    """A panel of a newer version is in the file and stays there. Nothing is to be seen of it
+    here, also after a restart."""
+    (a,) = benches("A")
+    a.hub.colleague(lambda d: (
+        d["layout"]["panels"].append({"id": "hologram-1", "kind": "hologram", "title": "New",
+                                      "state": {}}),
+        d["layout"]["routes"].update({"dev/a": ["hologram-1", "chart-1"]}),
+        panel(d, "chart-2").update(state={"not_known_here": 5}, title="theirs")))
+    a.deliver()
+    a.reopen()
+    assert "hologram-1" not in a.shown() and a.shown()["chart-2"] == "theirs"
+    assert sign(a) == ""
+    a.title("chart-1", "mine")
+    assert sign(a) == ""
+    a.restart()
+    assert sign(a) == "" and "hologram-1" in a.filed()
+    a.hub.colleague(titled("chart-2", "theirs again"))
+    a.deliver()
+    assert sign(a) == "1 value"
+
+
+def test_the_sign_waits_for_a_measurement(benches):
+    """And says how to see it all the same."""
+    (a,) = benches("A")
+    a.hub.colleague(titled("chart-2", "theirs"))
+    a.deliver()
+    assert sign(a) == "1 value"
+    a.w._recording._open_mid = "rec"
+    a.told.clear()
+    a.w._deciding.changed.click()
+    still(a)
+    assert a.shown()["chart-2"] == "t2" and sign(a) == "1 value"
+    assert [m for m in a.told if "A recording is running. The layout is shown anew when it has "
+                                 "ended; to do it now, double-click it in the navigator." in m]
+    a.w._recording._open_mid = None
+    assert pump(a.qapp, cond=lambda: a.shown()["chart-2"] == "theirs")
+    assert sign(a) == ""
