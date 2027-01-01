@@ -82,18 +82,13 @@ def test_the_colours_file_has_the_same_bytes_on_every_system(tmp_path, monkeypat
     """Written with LF line ends on every system (a Windows bench wrote CRLF): a
     Windows and a Linux bench then change only the lines they mean to, and git
     merges them."""
-    import builtins
     from ferrodac.core import channelcolors as cc
-    seen = []
-
-    def spy(path, mode="r", *a, **kw):
-        if "w" in mode:
-            seen.append(kw.get("newline"))
-        return builtins.open(path, mode, *a, **kw)
-    monkeypatch.setattr(cc, "open", spy, raising=False)
+    seen, put = [], cc.put_file
+    monkeypatch.setattr(cc, "put_file", lambda path, raw: seen.append(raw) or put(path, raw))
+    monkeypatch.setattr(os, "linesep", "\r\n")          # (a Windows bench)
     assert cc.write(str(tmp_path), {"dev/a": "#ff0000"}).wrote
-    assert seen == ["\n"]
-    assert b"\r" not in (tmp_path / "source_colors.json").read_bytes()
+    assert (tmp_path / "source_colors.json").read_bytes() == seen[0]    # bytes, not text
+    assert b"\r" not in seen[0]
 
 
 def test_merge3_takes_each_key_from_the_side_that_changed_it():
@@ -127,15 +122,18 @@ def test_an_unreadable_colours_file_is_never_rewritten(tmp_path, text):
     assert path.read_bytes() == before
 
 
-def test_a_refused_write_returns_none_and_is_reported_once(tmp_path, caplog):
+def test_a_refused_write_returns_none_and_is_reported_once(tmp_path, caplog, monkeypatch):
     from ferrodac.core import channelcolors as cc
-    (tmp_path / "source_colors.json.tmp").mkdir()       # the folder refuses the write
+
+    def refused(path, raw):
+        raise PermissionError(13, "refused", path)
+    monkeypatch.setattr(cc, "put_file", refused)
     with caplog.at_level("WARNING", logger="ferrodac"):
         assert cc.write(str(tmp_path), {"dev/a": "#ff0000"}) is None
         assert cc.write(str(tmp_path), {"dev/a": "#ff0000"}) is None
     assert len([r for r in caplog.records if "could not save" in r.getMessage()]) == 1
     assert not (tmp_path / "source_colors.json").exists()
-    (tmp_path / "source_colors.json.tmp").rmdir()
+    monkeypatch.undo()
     assert cc.write(str(tmp_path), {"dev/a": "#ff0000"}).colors == {"dev/a": "#ff0000"}
 
 

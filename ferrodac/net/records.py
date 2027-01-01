@@ -189,6 +189,11 @@ class RecordSync(ReconnectingClient):
             self._taken.pop(wire.id, None)     # …and replaces what was taken before
         self._schedule(self._send_one(wire, live))
 
+    def unanswered(self) -> bool:
+        """Whether something published is still without the hub's answer."""
+        with self._lock:
+            return bool(self._pending)
+
     def refused(self) -> dict:
         """``{id: (version, reason)}`` — the edits the hub did not keep (said)."""
         with self._lock:

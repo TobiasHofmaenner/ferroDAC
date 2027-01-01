@@ -19,10 +19,7 @@ What it does, per hub project (shared on the hub, with a provisioned git remote)
   the active project's record (an edit on another machine, the repo URL
   arriving), and every ``PERIOD_MS`` while the link is up: a sync of the ACTIVE
   project. The others catch up when activated: the hub re-sends every record at
-  each (re)connect, and while a re-sent version is no longer applied
-  (``ProjectManager.apply_hub_record``), applying a newer one rewrites the
-  cache's project.json and layouts, so syncing projects nobody has open would
-  publish those rewrites over a collaborator's git-only edits from every bench.
+  each (re)connect, and what a newer one changes here every other bench has too.
   A nudge inside the ``TOUCH_COOLDOWN_S`` cooldown is not dropped: it re-arms ONE
   deferred sync for when the cooldown ends. At most ``MAX_PARALLEL`` syncs run at
   once (the rest wait their turn, the active project first).
@@ -46,8 +43,9 @@ Never silent: ``eligible(pid)`` says WHY a project does not sync (git missing �
 probed once at startup, see ``set_git`` —, not a hub project, no repo yet, no hub
 link, the Lab — a newer ferroDAC's repo, never synced by this version); a project's last failure stays on record until a sync succeeds; and
 ``describe`` / ``attention`` turn both into the History dialog's line and the
-status-bar chip (``ProjectSyncChip``), which stays up while git is missing or the
-active project's sync is failing. A repo the hub provisioned is private, so it is
+status-bar chip (``ProjectSyncChip``), which stays up while git is missing, the
+active project's sync is failing, or the hub's records of a project cannot be merged
+(``records``: ui/recordintake.py). A repo the hub provisioned is private, so it is
 never synced without the credential the hub hands out: when the hub does not hand
 it out, the sync is skipped and says so (git without it only failed with a
 misleading "could not read Username").
@@ -79,6 +77,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from qtpy.QtCore import QObject, QTimer
 from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — qtpy re-export
@@ -89,7 +88,9 @@ from ..core.channelcolors import FILE_NAME as COLOURS_FILE
 from ..core.gitbin import GIT_MISSING
 from ..core.proc import run_hidden
 from ..core.projectgit import SyncResult, keep_ours
+from ..core.projectlock import project_lock
 from ..core.reserved import is_reserved_project_id, lab_refusal
+from .recordintake import WAITING
 
 log = logging.getLogger("ferrodac.projectsync")
 
@@ -206,9 +207,10 @@ def sync_project(repo, cred=None, **kw) -> SyncResult:
     for _ in range(2):
         if not (noted.seen and getattr(res, "ok", False)):
             break
-        cur = channelcolors.read(repo.path)
-        done = (channelcolors.replace_entries(repo.path, noted.merged(cur.entries))
-                if cur.writable else None)
+        with project_lock(repo.path).hold("the channel colours"):
+            cur = channelcolors.read(repo.path)
+            done = (channelcolors.replace_entries(repo.path, noted.merged(cur.entries))
+                    if cur.writable else None)
         if done is None or not done.wrote:
             break
         pulled = list(dict.fromkeys([*res.pulled, COLOURS_FILE]))
@@ -287,6 +289,12 @@ def _sentence(msg: str) -> str:
     return msg if msg.endswith(("…", "?", "!")) else msg.rstrip(".") + "."
 
 
+def _short(msg: str) -> str:
+    """The first line of a failure, for the chip."""
+    first = (msg.strip().splitlines() or [""])[0].removeprefix("Not synced: ")
+    return first if len(first) <= 70 else first[:69].rstrip(" ,;:") + "…"
+
+
 class ProjectSyncService(QObject):
     synced = Signal(str, list)      # (project id, paths origin's commits changed here)
     status = Signal(str)            # one line for the status bar: changes + failures only
@@ -327,6 +335,7 @@ class ProjectSyncService(QObject):
         self._ok_at: dict = {}                 # pid -> wall time of its last good sync
         self._ok_msg: dict = {}                # pid -> what that sync said
         self._git = None                       # GitProbe once probed (None: assume git runs)
+        self.records: Any = None               # RecordIntake: the hub's records (the app)
         self._period = QTimer(self)
         self._period.setInterval(self.PERIOD_MS)
         self._period.timeout.connect(self._tick)
@@ -356,6 +365,9 @@ class ProjectSyncService(QObject):
             return self._git.error or GIT_MISSING
         if not self._connected:
             return "not connected to the hub"
+        if self.records is not None and self.records.busy(pid):
+            return ("a change from the hub is only half in the folder (another program "
+                    "has one of the files open)")
         return ""
 
     @property
@@ -423,8 +435,9 @@ class ProjectSyncService(QObject):
 
     def attention(self, pid: str) -> tuple:
         """``(text, tooltip)`` for the status-bar chip while project file sync needs
-        the user's eye — git does not run (whatever project is open), or project
-        ``pid``'s automatic sync is failing (until one succeeds) — else
+        the user's eye — git does not run (whatever project is open), project ``pid``'s
+        records from the hub cannot be merged, or its automatic sync is failing (until
+        one succeeds), or the records of a project that is not open wait — else
         ``("", "")``."""
         if self.git_problem:
             path = getattr(self._git, "path", "")
@@ -432,14 +445,25 @@ class ProjectSyncService(QObject):
             return (f"Project file sync is off: {self.git_problem}",
                     f"{_GIT_HELP}{where}")
         msg = self._failed_msg.get(pid, "") if pid else ""
+        failing = ("", "")
         if msg and self.eligible(pid):
-            first = (msg.strip().splitlines() or [""])[0].removeprefix("Not synced: ")
-            short = first if len(first) <= 70 else first[:69].rstrip(" ,;:") + "…"
-            return (f"Project sync failing: {short}",
-                    f"{msg}\n\nThis project's files are not reaching the hub's repo "
-                    "(and the others' are not arriving). ferroDAC retries on its "
-                    "own; Project ▸ History… shows the details.")
+            failing = (f"Project sync failing: {_short(msg)}",
+                       f"{msg}\n\nThis project's files are not reaching the hub's repo "
+                       "(and the others' are not arriving). ferroDAC retries on its "
+                       "own; Project ▸ History… shows the details.")
+        for tell in (pid and self._held_up(pid), failing, self._held_up("")):
+            if tell and tell[0]:
+                return tell
         return ("", "")
+
+    def _held_up(self, pid: str) -> tuple:
+        """``attention`` for the records of ``pid``, or of any project without one."""
+        name, why = self.records.problem(pid) if self.records is not None else ("", "")
+        return (f"Project “{name}”: {WAITING}: {_short(why)}",
+                f"{why}\n\nWhat colleagues changed in this project is not merged into it "
+                "here yet. Nothing is lost, but what you change in it waits too: it reaches "
+                "them as soon as this works. ferroDAC tries again on its own."
+                ) if why else ("", "")
 
     # -- triggers --------------------------------------------------------------
     def set_connected(self, on: bool) -> None:
@@ -745,8 +769,9 @@ class ProjectSyncService(QObject):
 
 class ProjectSyncChip(QLabel):
     """A status-bar chip that keeps a project-sync problem on screen until it is
-    gone — git does not run here, or the active project's automatic sync is
-    failing (``ProjectSyncService.attention``). Hidden while there is none."""
+    gone — git does not run here, the active project's automatic sync is failing, or
+    the hub's records of a project wait (``ProjectSyncService.attention``). Hidden
+    while there is none."""
 
     def __init__(self, service: ProjectSyncService, active_id, parent=None):
         super().__init__(parent)

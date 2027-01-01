@@ -112,6 +112,7 @@ def test_an_echo_of_an_earlier_publish_does_not_republish(qapp, make_window):
     w = make_window()
     sent = []
     sync = types.SimpleNamespace(publish=lambda rec: sent.append(dict(rec)),
+                                 unanswered=lambda: False,
                                  request_stop=lambda: None,
                                  join_worker=lambda timeout=None: True)
     w.hub._projsync = sync
@@ -148,6 +149,7 @@ def _pump(qapp, cond, timeout=10.0) -> bool:
 def _recording_sync(sent):
     """A project channel that records what is published (and looks connected)."""
     return types.SimpleNamespace(publish=lambda rec: sent.append(dict(rec)),
+                                 unanswered=lambda: False,
                                  request_stop=lambda: None,
                                  join_worker=lambda timeout=None: True)
 

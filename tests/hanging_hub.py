@@ -229,16 +229,23 @@ _WAIT_LINE = re.compile(r"\.acquire\(|\bsleep\(|^with\b.*lock")   # caller of a 
 @dataclass
 class Stall:
     """One GUI-thread stall: how long, the main thread's stack when it began, and
-    from the samples taken through it whether the thread WAITED (its innermost
-    frame a blocking call) or was in hub code at any of them."""
+    from the samples taken through it for how long the thread waited (its innermost
+    frame a blocking call), and whether it was in hub code at any of them."""
     seconds: float
     stack: str
-    waited: bool = False
+    watched: float = 0.0        # of ``seconds``: from the threshold on
+    waiting: float = 0.0        # of ``watched``
     hub: bool = False
     where: list = field(default_factory=list)   # the distinct innermost frames
 
     def __iter__(self):                         # (seconds, stack), as before
         return iter((self.seconds, self.stack))
+
+    @property
+    def waited(self) -> bool:
+        """Whether the wait is what made it long. (To start a thread is a wait as well, of
+        some 20 ms on a busy machine, in a stall that is all computing.)"""
+        return self.waiting >= 0.1 or self.waiting > self.watched / 2
 
 
 def _is_wait(top) -> bool:
@@ -282,9 +289,10 @@ class StallProbe:
     def _watch(self) -> None:
         # never holds a main-thread frame itself: main_thread_stack hands them to
         # _tick, so their locals (GUI objects) are never freed on this thread
-        since, cur, prev = None, None, None
+        since, cur, prev, at = None, None, None, time.monotonic()
         while not self._quit.wait(0.01):
-            gap = time.monotonic() - self._beat
+            now, before = time.monotonic(), at
+            at, gap = now, now - self._beat
             if self._armed and gap > self.threshold:
                 summary = main_thread_stack(self._release)
                 stack = "".join(summary.format()) if summary else "?"
@@ -292,10 +300,11 @@ class StallProbe:
                     since = self._beat
                     cur, prev = Stall(0.0, stack), None
                 if summary and cur is not None:
+                    cur.watched += now - before
                     top = summary[-1]
                     here = f"{top.filename}:{top.lineno} {top.name}: {top.line}"
                     if here == prev:                 # held there: not passing through
-                        cur.waited |= _is_wait(top)
+                        cur.waiting += now - before if _is_wait(top) else 0.0
                         cur.hub |= any(f in stack for f in HUB_FRAMES)
                     prev = here
                     if not cur.where or cur.where[-1] != here:
@@ -320,6 +329,7 @@ class StallProbe:
 
     def report(self, stalls=None) -> str:
         return "\n".join(
-            f"--- stall {s.seconds * 1000:.0f} ms (waited={s.waited}, hub={s.hub}):\n"
+            f"--- stall {s.seconds * 1000:.0f} ms (waited {s.waiting * 1000:.0f} of the last "
+            f"{s.watched * 1000:.0f} ms, hub={s.hub}):\n"
             + "\n".join(f"  at {w}" for w in s.where[-6:]) + "\n" + s.stack
             for s in (self.stalls if stalls is None else stalls))

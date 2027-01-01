@@ -336,7 +336,8 @@ def test_a_failed_backup_stops_the_sync_and_the_next_sync_retries(tmp_path,
 
     def bad_bundle(*args, **kw):
         if args[:2] == ("bundle", "create"):
-            open(args[2], "wb").close()                   # a partial file
+            if args[2] != "-":                            # (that is stdout)
+                open(args[2], "wb").close()               # a partial file
             return subprocess.CompletedProcess(args, 128, "", "fatal: write error")
         return real(*args, **kw)
     ra._git = bad_bundle

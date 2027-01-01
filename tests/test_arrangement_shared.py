@@ -21,6 +21,7 @@ pytest.importorskip("qtpy")
 pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
 
 from ferrodac.core import arrangement as A  # noqa: E402
+from ferrodac.core.projects import json_bytes, put_layout  # noqa: E402
 
 pytestmark = pytest.mark.ui
 
@@ -85,6 +86,9 @@ class _Hub:
         from ferrodac.net import convert
         from tests.test_shared_layout_binding import _inert
         w.hub._viewer = _inert()
+        w.hub._intake = None        # A record is in the folder when deliver() returns: the
+        #                             way without git. (Else the project went over to the
+        #                             worker with its first commit, whenever that was done.)
         self.benches.append(w)
         self.published[w] = []
 
@@ -1168,7 +1172,8 @@ def test_a_layout_write_uses_this_systems_line_endings_as_142_did(
     assert b"\r\n" in raw and raw.count(b"\n") == raw.count(b"\r\n")
     assert _read(p.layout_path("Main"))["layout"]["panels"][0]["title"] == \
         "Pressure (calibrated)"
-    assert w._atomic_json(p.layout_path("Main"), _read(p.layout_path("Main"))) is False
+    assert put_layout(p.layout_path("Main"),
+                      json_bytes(_read(p.layout_path("Main")))) is False
 
 
 @pytest.mark.parametrize("kind", ["hub", "git-remote"])
@@ -1272,3 +1277,55 @@ def test_the_pre_143_copy_is_made_while_the_store_cannot_be_read(
     _autosave(w)                                   # the store is readable again
     assert json.loads(dest.read_text(encoding="utf-8"))["written_by"] == "1.4.2"
     assert _read(store_path)["pre_1_4_3"] == str(dest)
+
+
+# -- the folder's lock ------------------------------------------------------------------
+
+def _content(w):
+    _rename(w, "Mine")
+    _autosave(w)
+
+
+def _new_file(w):
+    w._write_session(w._active_layout_path)
+
+
+def _shared_again(w):
+    """The one retry of a Share that a record undid."""
+    w._arr_actions._put_back(w._project_mgr.active, w._active_layout_path, {
+        "stem": "Main", "key": _key(w._intent_now(), at=A.stamp([]), by="HERE"),
+        "blobs": w._arr_actions._live_blobs()})
+
+
+@pytest.mark.parametrize("write", [
+    _content, _new_file, _shared_again,
+    lambda w: w._arr_actions.share(replace=True, ask=False)],
+    ids=["autosave", "whole", "retry", "share"])
+def test_a_layout_write_keeps_what_was_written_while_it_waited(
+        qapp, make_window, tmp_path, monkeypatch, write):
+    """Every write of a layout keeps a part of the file. So it reads the file with the
+    folder's lock held, and what a sync or a record puts there is before that read or
+    after the write, never between them."""
+    import threading
+    from ferrodac.core import projectlock
+    monkeypatch.setattr(projectlock.ProjectLock, "PATIENCE", 20)
+    w, _hub, p = _hub_bench(qapp, make_window, tmp_path, {"Main": _file()})
+    path, held = p.layout_path("Main"), threading.Event()
+    assert w._active_layout_path == path
+    before = open(path, "rb").read()
+
+    def colleague():
+        with projectlock.project_lock(p.path).hold("a record"):
+            doc = {**_read(path), "later": 1}
+            held.set()
+            time.sleep(0.2)
+            _write(path, doc)
+
+    t = threading.Thread(target=colleague)
+    t.start()
+    assert held.wait(5)
+    write(w)
+    t.join()
+    now = _read(path)
+    assert now.pop("later") == 1
+    assert now != json.loads(before)

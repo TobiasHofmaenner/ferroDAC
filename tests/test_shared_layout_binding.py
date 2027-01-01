@@ -80,6 +80,8 @@ class _ProjectsHub:
     def attach(self, w):
         from ferrodac.net import convert
         w.hub._viewer = _inert()                 # the hub looks connected
+        w.hub._intake = None                     # records are taken in at once: the way
+        #                                          without git, whenever a commit is done
         self.benches.append(w)
         self.published[w] = []
 

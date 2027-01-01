@@ -28,10 +28,12 @@ of the two files git does not hold). And every ``sync`` and ``pull`` first remov
 ``.git/info/attributes`` (``drop_attributes_block``), so a bench rolled back to this
 version merges as this version again.
 
-Files may be written while a ``sync`` runs (hub records are applied on the GUI thread,
-git runs on a worker): what is written before the merge is committed too and the merge
-done again (``_merge_settled``), and a commit never takes a file half read
-(``_stage``); DESIGN §8.2, "Written during a sync".
+Files may be written while a ``sync`` runs (git runs on a worker). ``git merge`` itself
+is not safe against that: it overwrites what is written in its first milliseconds. So
+every merge holds the folder's lock (``core/projectlock``), and whoever takes that lock
+to write is before the merge or after it. The user does not wait for git: what the GUI
+writes beside a merge is committed too and the merge done again (``_merge_settled``), and
+a commit never takes a file half read (``_stage``); DESIGN §8.2, "Written during a sync".
 
 Everything is defensive: git missing or a failure never raises into the app — a commit
 just doesn't happen.
@@ -52,6 +54,7 @@ import uuid
 
 from .gitbin import GIT_MISSING
 from .proc import run_hidden
+from .projectlock import project_lock
 from .wirecheck import check_remote_url
 
 log = logging.getLogger(__name__)
@@ -1181,13 +1184,38 @@ class ProjectRepo:
         except OSError as exc:
             return False, ("Not pulled: cannot remove the merge rules of a newer "
                            f"ferroDAC from .git/info/attributes ({exc}).")
-        # --no-commit: a merge that needs a commit stops before it, so the commit
-        # below carries the trailers (a fast-forward makes no commit at all)
-        ok, msg = self._remote_op("pull", "--no-rebase", "--ff", "--no-edit",
-                                  "--no-commit", "origin", self.current_branch(),
-                                  ok_msg="Up to date.", cred=cred, extra_env=_ENGLISH)
-        if not ok and recommit and _CHANGED_HERE.search(msg) and not self.in_conflict():
-            ok, msg = self._pull_again(msg, recommit, author)
+        # not `git pull`: the folder's lock is for the merge, not for the network before it
+        ok, fetched = self._remote_op("fetch", "origin", self.current_branch(),
+                                      ok_msg="Up to date.", cred=cred, extra_env=_ENGLISH)
+        if not ok:
+            return False, fetched
+        with project_lock(self.path).hold("git merge", slow=True):
+            return self._merge_pulled(fetched, recommit, author)
+
+    def _merge_pulled(self, fetched: str, recommit: str, author):
+        """The second half of ``pull``: merge what it fetched, or leave everything as it
+        was. ``fetched``: git's lines about the fetch, which the user is shown as well."""
+        met = _Merge()
+
+        def merge():
+            # --no-commit: a merge that needs a commit stops before it, so the commit
+            # below carries the trailers (a fast-forward makes no commit at all)
+            return self._merge_or_stop("--ff", "--no-edit", "--no-commit")
+
+        try:
+            r = merge() if not recommit else self._merge_settled(
+                merge, lambda: self.commit(recommit, author=author), met,
+                self._incoming(self._merge_base()))
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("pull's merge failed in %s: %s", self.path, exc)
+            ok, msg = False, f"Not pulled: {exc}"
+        else:
+            if r is None:
+                return False, (f"Not pulled: {met.error}" if met.error else
+                               self._raced_message("pulled", met.raced))
+            ok = r.returncode == 0
+            said = (r.stderr or ("" if ok else r.stdout) or "").strip()
+            msg = "\n".join(part for part in (fetched, said) if part)
         if ok and self._merge_pending() and not self.conflicted_files():
             return self._commit_pending_merge(msg)
         if ok or not self.in_conflict():
@@ -1207,29 +1235,18 @@ class ProjectRepo:
         return False, (f"Not pulled: the merge did not complete ({last}). "
                        "Nothing was changed.")
 
-    def _pull_again(self, refused: str, message: str, author):
-        """A pull git refused (its words: ``refused``) because files changed here after
-        the caller's commit: commit them and merge what it fetched again
-        (``_merge_settled``). Returns (ok, message) as ``git pull`` would have."""
-        met = _Merge()
-        first = [subprocess.CompletedProcess([], 1, "", refused)]    # the pull's own try
-
-        def merge():
-            return first.pop() if first else self._git(
-                "merge", "--ff", "--no-edit", "--no-commit", "FETCH_HEAD", check=False,
-                timeout=120, extra_env=_ENGLISH)
-
+    def _merge_or_stop(self, *args):
+        """``git merge <args> FETCH_HEAD`` with the time a big project needs. One that is
+        stopped all the same leaves no index.lock behind: until that counts as stale,
+        neither the undo nor a commit would work."""
+        t0 = time.time()
         try:
-            r = self._merge_settled(
-                merge, lambda: self.commit(message, author=author), met)
-        except (OSError, subprocess.SubprocessError) as exc:
-            log.warning("pull's second merge failed in %s: %s", self.path, exc)
-            return False, f"Not pulled: {exc}"
-        if r is None:
-            return False, (f"Not pulled: {met.error}" if met.error else
-                           self._raced_message("pulled", met.raced))
-        out = (r.stderr or r.stdout or "").strip()
-        return r.returncode == 0, out or "Up to date."
+            return self._git("merge", *args, "FETCH_HEAD", check=False, timeout=120,
+                             extra_env=_ENGLISH)
+        except subprocess.TimeoutExpired as exc:
+            self._drop_own_lock(t0)
+            return subprocess.CompletedProcess(
+                exc.cmd, 128, "", f"fatal: git timed out after {exc.timeout:g} s")
 
     # -- files written during a sync (DESIGN §8.2, "Written during a sync") ----------
     def _settle(self) -> list:
@@ -1261,19 +1278,22 @@ class ProjectRepo:
                 else ("ls-tree", "-r", "--name-only", "-z", "FETCH_HEAD"))
         return set(self._names(*args))
 
-    def _merge_settled(self, merge, commit, met: _Merge, incoming=None):
+    def _merge_settled(self, merge, commit, met: _Merge, incoming: set):
         """``merge()`` — one git merge of FETCH_HEAD, returning its CompletedProcess —
         done again when git refuses it because files changed here since the last
         commit: once the folder is quiet (``_settle``) they are committed
         (``commit()``: a sha, or None) and it runs again, up to ``RACE_TRIES`` times.
-        ``incoming`` (the paths the merge writes) makes the first try look for such
-        files itself; without it git is asked first.
+        Files among ``incoming`` (the paths the merge writes) that changed are looked
+        for before git is asked at all.
 
         Looking first is not only quicker. A real merge that a newer git (seen with
         2.53) refuses is not without effect: git resets the folder to HEAD and puts
         back what its own stash held, so a file written after that stash was made is
         lost. Whatever was written during the fetch, the long part of a sync, is
         committed before any merge starts.
+
+        The caller holds the folder's lock, from the look at the files to the end of
+        the merge. It is let go only to wait for quiet, when no merge is in progress.
 
         A refusal is told by git's words (asked for in English) or, should a git word
         it differently, by a file it had to write that differs from the last commit
@@ -1297,8 +1317,6 @@ class ProjectRepo:
                 r = merge()
                 if r.returncode == 0 or self.in_conflict():
                     return r
-                if incoming is None:
-                    incoming = self._incoming(self._merge_base())
                 names = sorted(incoming.intersection(p for _xy, p in self._status()))
                 if not self._refused_for_changes(r, names) or (idle and not names):
                     return r
@@ -1314,7 +1332,8 @@ class ProjectRepo:
             log.info("sync of %s: %s written here during the sync; committing and "
                      "merging again (%d of %d)", self.path, what or "files",
                      met.retried, RACE_TRIES)
-            writing = self._settle()
+            with project_lock(self.path).let_go():
+                writing = self._settle()
             if writing:
                 met.raced = writing
                 log.info("sync of %s: still being written after %g s: %s", self.path,
@@ -1530,14 +1549,20 @@ class ProjectRepo:
             if _NO_REMOTE_REF.search(msg):
                 return True, "Remote is empty.", ""
             return False, f"Not synced: {msg}", ""
+        with project_lock(self.path).hold("git merge", slow=True):
+            return self._merge_fetched(keep, author, message, met)
+
+    def _merge_fetched(self, keep, author, message: str, met: _Merge):
+        """The second half of ``_integrate``, with the same results: merge what it
+        fetched. Alone in the folder, from the first look at its files to the commit."""
         remote_head = self._git("rev-parse", "-q", "--verify", "FETCH_HEAD",
                                 check=False).stdout.strip()
-        if not self.head():                              # nothing committed here yet:
-            ok, msg = self._remote_op("pull", "--ff-only", "--no-rebase", "origin", branch,
-                                      ok_msg="Up to date.", cred=cred,  # git fills the branch
-                                      extra_env=_UNATTENDED_ENV)
-            met.pulled += self._changed_since("") if ok else []
-            return ok, (msg if ok else f"Not synced: {msg}"), remote_head
+        if not self.head():                     # nothing committed here yet: the branch
+            r = self._merge_or_stop("--ff-only")         # becomes origin's
+            if r.returncode != 0:
+                return False, f"Not synced: {(r.stderr or r.stdout).strip()}", remote_head
+            met.pulled += self._changed_since("")
+            return True, "Up to date.", remote_head
         pre = []
         if author and author[0] and author[1]:
             pre = ["-c", f"user.name={author[0]}", "-c", f"user.email={author[1]}"]
@@ -1663,7 +1688,9 @@ class ProjectRepo:
         files and the ones written since are staged as they are, what was written is
         remembered, and it is put back once the merge is undone. A write after the
         staging makes the file differ from what is staged: git refuses, and once the
-        folder is quiet (``_settle``) the same is done again, ``RACE_TRIES`` times.
+        folder is quiet (``_settle``) the same is done again, ``RACE_TRIES`` times. The
+        folder's lock stays held while it waits here: nobody who takes it may find the
+        files of half a merge.
 
         Never raises; the caller asks ``in_conflict()`` whether the merge is gone (a
         file another program holds open can still keep it)."""
@@ -1828,18 +1855,17 @@ class ProjectRepo:
                              else ("ls-files", "-z")))
 
     def _remote_op(self, *args, ok_msg="", cred=None, extra_env=None):
+        """One git command that talks to origin (fetch, push): ``(ok, what it said)``. It
+        can take minutes, so never with the folder's lock held."""
         if not self.remote_url():
             return False, "No remote set — add one first."
         cargs, cenv = _credential_helper(cred)
-        t0 = time.time()
         try:
             r = self._git(*cargs, *args, check=False, timeout=120, stoppable=True,
                           extra_env={**(extra_env or {}), **cenv})
         except FileNotFoundError:
             return False, GIT_MISSING
         except subprocess.TimeoutExpired:
-            if args[0] == "pull":               # it may have been at its merge already:
-                self._drop_own_lock(t0)         # pull() can undo that without the lock
             return False, "Timed out (network or credentials?)."
         out = (r.stderr or r.stdout or "").strip()
         return (r.returncode == 0, out or ok_msg)

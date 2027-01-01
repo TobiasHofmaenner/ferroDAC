@@ -64,9 +64,11 @@ def test_project_save_is_atomic():
     assert on_disk["description"] == "hardened" and on_disk["id"] == p.id
 
 
-def test_project_save_crash_keeps_old_file(monkeypatch):
-    """A crash mid-write (json.dump writes half the document, then the disk fails)
-    must leave the PREVIOUS project.json intact — the save raises, nothing is
+@pytest.mark.parametrize("write", [lambda p: p.set_meta(description="second"), Project.save],
+                         ids=["set_meta", "save"])
+def test_project_save_crash_keeps_old_file(monkeypatch, write):
+    """A crash mid-write (half the document is written, then the disk fails) must
+    leave the PREVIOUS project.json intact — the save raises, nothing is
     truncated, and a reload still sees the first save."""
     d = tempfile.mkdtemp()
     p = Project.create(os.path.join(d, "p"), "P")
@@ -75,15 +77,24 @@ def test_project_save_crash_keeps_old_file(monkeypatch):
     with open(meta_path, encoding="utf-8") as fh:
         first = fh.read()
 
-    def half_dump(obj, fh, **kw):
-        text = json.dumps(obj, **kw)
-        fh.write(text[: len(text) // 2])                 # a partial document hits the disk …
-        fh.flush()
-        raise OSError("disk full")                       # … then the write fails
+    class HalfDisk:
+        def __init__(self, *args, **kw):
+            self.fh = open(*args, **kw)
 
-    monkeypatch.setattr(projects_mod.json, "dump", half_dump)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.fh.close()
+
+        def write(self, text):
+            self.fh.write(text[: len(text) // 2])        # a partial document hits the disk …
+            raise OSError("disk full")                   # … then the write fails
+
+    monkeypatch.setattr(projects_mod, "open", lambda path, mode="r", **kw: (
+        open if "r" in mode else HalfDisk)(path, mode, **kw), raising=False)
     with pytest.raises(OSError):
-        p.set_meta(description="second")
+        write(p)
     monkeypatch.undo()
 
     with open(meta_path, encoding="utf-8") as fh:

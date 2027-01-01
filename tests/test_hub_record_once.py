@@ -527,6 +527,16 @@ def test_a_reconnect_no_longer_reverts_a_colleagues_chart_name(
         assert _pump(qapp, lambda: not (sync.in_flight(pid) or sync.deferred(pid)))
         assert not sync.last_error(pid), sync.last_error(pid)
 
+    published = []
+
+    def publish(rec):                                      # …and the hub's echo
+        from ferrodac.net.convert import project_to_proto
+        published.append(rec)
+        if hub.publish_project(project_to_proto(rec)):
+            for r in _hub_records(hub):
+                w.hub._on_project_gui(r)
+    monkeypatch.setattr(w.hub, "publish_project", publish)
+
     for rec in _hub_records(hub):                          # B connects
         w.hub._on_project_gui(rec)
     w._switch_project(pid)
@@ -554,12 +564,13 @@ def test_a_reconnect_no_longer_reverts_a_colleagues_chart_name(
     assert _read(hp.layout_path("Overview")) == EDITED
     assert origin("show", "main:layouts/Overview.json") == EDITED
 
-    published = []                                         # B's next edit publishes
-    monkeypatch.setattr(w.hub, "publish_project", published.append)   # A's name
+    # B's next edit publishes A's name, and nothing of B's own is lost on the way
     hp.add_window("leak test", 10.0, 20.0)
     w._republish_if_hub(hp)
-    assert [r["name"] for r in published] == ["Bakeout (A)"]
-    assert published[0]["layouts"]["Overview"] == EDITED
+    assert _pump(qapp, lambda: published and published[-1]["windows"])
+    assert {r["name"] for r in published} == {"Bakeout (A)"}
+    assert published[-1]["layouts"]["Overview"] == EDITED
+    assert [r["windows"] for r in _hub_records(hub)] == [published[-1]["windows"]]
     assert json.loads(_read(os.path.join(hp.path, "project.json")))["name"] == \
         "Bakeout (A)"
 

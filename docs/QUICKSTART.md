@@ -510,6 +510,25 @@ one copy), and reports anything else in the status bar — **Project ▸ History
 colleague in the middle of a sync goes up with it, or a few seconds later. Only a file that some
 program keeps writing for longer holds the sync up; the status bar then names it.
 
+A project's name, channels, bookmarks and layouts also come over the hub itself, within
+a moment. When you and a colleague change different things at the same time, both changes stay,
+also when one of you was offline. If you both changed the same thing, the status bar says that
+it needs a decision, and the **Log** what it is about; until then everybody shows the newer one.
+Whoever sets it again decides for all. If a message in the status bar says that changes from the
+hub are waiting, it also says why. Nothing is lost then, but what you change in that project
+waits as well, until the cause is gone. ferroDAC tries again on its own.
+
+**A layout that is open is the exception.** It does not show a colleague's change until you open
+it again. If you change something in it before that, your screen is saved as it is, and what they
+changed in this layout since you opened it is undone for everybody. So when several people work
+on one layout, open it again before you change it.
+
+This needs git on your computer and ferroDAC 1.5 on **every** computer of the project. A
+colleague's 1.4 still loses some of their own changes, and now and then puts an old title or panel
+back over yours. The status bar then says that a colleague's version has put changes back, and
+the **Log** lists what they were, so you can set them again. So update all computers of a
+project within a few days, those with 1.4.0 to 1.4.2 first.
+
 In a hub project your dashboard is always kept in one of the project's shared
 **layouts** (the one marked as open in the Workspace tree), so a chart name or a
 new panel reaches everyone who has the same layout open: the others see it when

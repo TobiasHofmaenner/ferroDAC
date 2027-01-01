@@ -30,6 +30,9 @@ import os
 import re
 from dataclasses import dataclass, field
 
+from .projectlock import project_lock
+from .projects import put_file
+
 log = logging.getLogger("ferrodac")
 
 FILE_NAME = "source_colors.json"
@@ -126,48 +129,46 @@ def write(project_path: str, changes: dict, *, keep_existing: bool = False):
     Returns the file's ``Colours`` afterwards (``wrote`` says whether the file
     changed), or None when nothing could be written (the file is unreadable, or
     the folder refused the write: logged)."""
-    cur = read(project_path)
-    if cur.doc is None:
-        return None
-    raw = cur.entries
-    changed = False
-    for key, value in changes.items():
-        color = normalize(value)
-        old = raw.get(key, _GONE)
-        if not color or (old is not _GONE and (keep_existing or not normalize(old))):
-            continue
-        if old != color:
-            raw[key] = color
-            changed = True
-    if not changed:
-        return cur
-    return _save(project_path, cur.doc, raw)
+    with project_lock(project_path).brief():
+        cur = read(project_path)
+        if cur.doc is None:
+            return None
+        raw = cur.entries
+        changed = False
+        for key, value in changes.items():
+            color = normalize(value)
+            old = raw.get(key, _GONE)
+            if not color or (old is not _GONE and (keep_existing or not normalize(old))):
+                continue
+            if old != color:
+                raw[key] = color
+                changed = True
+        if not changed:
+            return cur
+        return _save(project_path, cur.doc, raw)
 
 
 def replace_entries(project_path: str, entries: dict):
     """Make ``entries`` (every entry, as ``merge3`` gives them) the file's whole
     ``colors`` map, keeping its other top-level keys: a key-by-key merge's
     result. Returns like ``write``."""
-    cur = read(project_path)
-    if cur.doc is None:
-        return None
-    if cur.entries == entries:
-        return cur
-    return _save(project_path, cur.doc, dict(entries))
+    with project_lock(project_path).brief():
+        cur = read(project_path)
+        if cur.doc is None:
+            return None
+        if cur.entries == entries:
+            return cur
+        return _save(project_path, cur.doc, dict(entries))
 
 
 def _save(project_path: str, doc: dict, raw: dict):
     doc = dict(doc)
     doc["colors"] = raw
     path = path_of(project_path)
-    tmp = path + ".tmp"
     try:
         # "\n" on every system: a Windows and a Linux bench rewrite only the lines
         # they change, so git merges their edits instead of conflicting on all
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            json.dump(doc, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp, path)                     # atomic
+        put_file(path, (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     except OSError as exc:
         if "save:" + path not in _warned:          # once, not at every route change
             _warned.add("save:" + path)

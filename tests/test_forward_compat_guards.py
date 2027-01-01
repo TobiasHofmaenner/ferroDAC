@@ -330,6 +330,7 @@ def test_a_lab_record_is_never_published_nor_its_copy_synced(qapp, make_window):
     sent = []
     w.hub._projsync = types.SimpleNamespace(      # a project channel (closeEvent's
         publish=sent.append,                       # hub.disconnect stops it too)
+        unanswered=lambda: False,
         request_stop=lambda: None, join_worker=lambda timeout=None: True)
     w.hub._on_project_gui(_lab_rec(version=5))
     # the hub lists it at an OLDER version: a 1.4.0 bench answers with its copy

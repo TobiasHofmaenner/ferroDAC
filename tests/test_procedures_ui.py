@@ -967,3 +967,58 @@ def test_a_procedure_plot_the_hub_could_not_deliver_fails_with_the_reason(
     assert err.startswith("the plot could not be rendered: could not read "), err
     assert KEY in err and "no plot was written" in err
     assert "value" not in box and not os.path.exists(dest)
+
+
+def test_saving_a_procedure_keeps_what_a_sync_brought(qapp, make_window):
+    """The instances are read once, when the project is opened. A save is what was
+    changed here since, in the file as it is now: a colleague's settings, procedures,
+    open questions and a later version's keys stay."""
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    gone = host.add("pumpdown", trust=True)
+    kept = host.add("pumpdown", trust=True)
+    path = host.instances_path()
+
+    def read():
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    doc = read()
+    mine, _gone, other = doc["instances"]
+    assert mine["bindings"] == {"pressure": KEY}
+    theirs = {"id": "theirs", "name": "Leak test", "later": [1]}
+    asked = [{"at": ["instances", pid, "heading"], "ours": "", "theirs": "Pump"}]
+    with open(path, "w", encoding="utf-8") as fh:                   # what a merge left
+        json.dump({**doc, "later": 1, "_conflicts": asked, "instances": [
+            theirs, {**mine, "heading": "Pump", "params": {"tau": 3}, "bindings": {
+                **mine["bindings"], "second": "gauge/p2"}, "later": {"a": 1}}, _gone]}, fh)
+    host.update(pid, name="Mine", params={"plot": False})
+    host.remove(gone)
+    assert read() == {"version": 1, "later": 1, "_conflicts": asked, "instances": [
+        theirs, {**mine, "name": "Mine", "heading": "Pump",
+                 "params": {"tau": 3, "plot": False},
+                 "bindings": {**mine["bindings"], "second": "gauge/p2"}, "later": {"a": 1}}]}
+    host.update(kept, name="Again")                  # removed there, changed here: it stays
+    assert [e["name"] for e in read()["instances"]] == ["Leak test", "Mine", "Again"]
+    assert read()["instances"][2] == {**other, "name": "Again"}
+
+
+def test_an_instances_file_that_cannot_be_read_now_is_not_written_over(
+        qapp, make_window, monkeypatch):
+    from ferrodac.ui import procedures_host as module
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    before = open(host.instances_path(), "rb").read()
+
+    def held(path, mode="r", **kw):
+        if str(path).endswith("instances.json"):
+            raise PermissionError(13, "held", path)
+        return open(path, mode, **kw)
+    monkeypatch.setattr(module, "open", held, raising=False)
+    host.update(pid, name="Mine")
+    monkeypatch.undo()
+    assert open(host.instances_path(), "rb").read() == before
+    host.update(pid, heading="Runs")                 # and both changes go with the next save
+    with open(host.instances_path(), encoding="utf-8") as fh:
+        e = json.load(fh)["instances"][0]
+    assert (e["name"], e["heading"]) == ("Mine", "Runs")

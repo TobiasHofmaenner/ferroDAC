@@ -299,7 +299,12 @@ def tag_from_proto(t: pb.Tag) -> Marker:
 # is already proto-shaped — so these are thin json_format wrappers. The hub stores
 # the record as a real folder; the client renders it into a cache folder.
 def project_to_proto(rec: dict) -> pb.Project:
-    return json_format.ParseDict(rec, pb.Project(), ignore_unknown_fields=True)
+    p = json_format.ParseDict({k: v for k, v in rec.items() if k != "layouts"},
+                              pb.Project(), ignore_unknown_fields=True)
+    # (json_format searches every text for broken characters, which takes 80 ms for the
+    # 2 MB a project can have; this refuses them as well)
+    p.layouts.update(rec.get("layouts") or {})
+    return p
 
 
 def project_from_proto(p: pb.Project) -> dict:

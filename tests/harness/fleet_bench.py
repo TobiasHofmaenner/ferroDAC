@@ -163,6 +163,19 @@ def hub_publish(bench, client):
     return publish
 
 
+def records_idle(w, soon: float = 4.0) -> bool:
+    """Whether window ``w`` is done with the hub's records: none is being merged, or
+    waits for that, and nothing is published within ``soon`` seconds. (The answer to a
+    publish may be longer in coming: ``op_deliver`` brings it.) Before 1.5 a record was
+    taken in at once."""
+    r = getattr(w, "_hub_records", None)
+    now = time.monotonic()
+    return r is None or not (
+        r._running or r._backing_up or r._tell or any(r._may_run(p) for p in r._line)
+        or any(p.again is not None and p.again - now < soon
+               for p in r._projects.values()))
+
+
 # -- the bench -------------------------------------------------------------------
 def _settle(app, secs: float = 0.0, cond=None, timeout: float = 20.0) -> bool:
     """Run the event loop for ``secs``; with ``cond``, until it holds (or
@@ -202,7 +215,9 @@ class Bench:
 
     def _idle(self) -> bool:
         """No git sync of the shared project queued, running, asked for again or
-        waiting for its debounce, and no git op."""
+        waiting for its debounce, no git op, and no hub record being merged."""
+        if not records_idle(self.w):
+            return False
         s = self._sync()
         if s is not None:
             deferred = getattr(s, "deferred", None)          # 1.4.0 has none
@@ -317,8 +332,17 @@ class Bench:
         self.hub.set_connected(self.name, True)
         self.hub.pop(self.name)              # the snapshot supersedes what was queued
         rec = self.hub.record()
+        records = getattr(self.w, "_hub_records", None)
+        if records is not None:
+            records.linked(True)
         if rec is not None:
             self.w.hub._on_project_gui(json.loads(json.dumps(rec)))
+        self.settle(0.2)
+        return self.op_state()
+
+    def op_attach(self):
+        """A bench that was started without a link (``hub=False``) gets one."""
+        self._attach_hub(git=True)
         self.settle(0.2)
         return self.op_state()
 
@@ -331,6 +355,9 @@ class Bench:
         sent = getattr(self.w.hub, "_project_sent", None)
         if isinstance(sent, dict):
             sent.clear()
+        records = getattr(self.w, "_hub_records", None)
+        if records is not None:
+            records.linked(False)
         s = self._sync()
         if s is not None:
             s.set_connected(False)
@@ -434,12 +461,24 @@ class Bench:
         s = self._sync()
         if s is None:
             return {"ok": False, "error": "no sync service"}
-        _settle(self.app, cond=self._idle, timeout=30.0)
-        started = s.sync(PID, "fleet")
-        self.settle(0.1)
         last_error = getattr(s, "last_error", None)          # 1.4.0 has none
+        if last_error is not None:
+            _settle(self.app, cond=self._idle, timeout=30.0)
+            started = s.sync(PID, "fleet")
+            self.settle(0.1)
+            return {"started": bool(started), "error": last_error(PID)}
+        # 1.4.0 gives up when a file is written while it merges, and then leaves the
+        # project alone for five minutes. So a sync of its own that failed a moment ago
+        # is no reason not to start this one, and it may take a second try.
+        for _ in range(3):
+            _settle(self.app, cond=self._idle, timeout=30.0)
+            s._fail_until.pop(PID, None)
+            started = s.sync(PID, "fleet")
+            self.settle(0.1)
+            if started and PID not in s._fail_until:
+                break
         return {"started": bool(started),
-                "error": last_error(PID) if last_error is not None else ""}
+                "error": "failed three times" if PID in s._fail_until else ""}
 
     def op_add_layout(self, name):
         """File ▸ Add Layout… with ``name`` typed into its dialog."""

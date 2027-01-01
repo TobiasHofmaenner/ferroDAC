@@ -26,7 +26,7 @@ from ferrodac_contract.v1 import data_plane_pb2 as _pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as _rpc
 
 from . import convert
-from .records import RecordSync
+from .records import REFUSED, RecordSync
 
 log = logging.getLogger("hub.projects")
 pb: Any = _pb                                  # generated without type stubs
@@ -56,7 +56,9 @@ class HubProjectSync(RecordSync):
     _volatile_fields = ("git_remote", "modified", "created", "origin_id")
 
     def __init__(self, addr: str, agent_id: str = "ferrodac",
-                 on_project=None, on_state=None, on_refused=None):
+                 on_project=None, on_state=None, on_refused=None, merges=None):
+        """``merges(project_id)``: whether the app merges what comes back for that project
+        (ui/recordintake.py). Called on the thread of the link."""
         super().__init__(
             addr, agent_id=agent_id, stub_factory=rpc.ProjectsStub,
             publish_rpc=_publish, delete_rpc=_delete, watch_rpc=_watch,
@@ -64,3 +66,14 @@ class HubProjectSync(RecordSync):
             on_record=on_project,              # (record dict) — an incoming project
             on_state=on_state, report_as="project", logger=log,
             on_refused=on_refused)             # (key, message) — an edit not kept
+        self._merges = merges or (lambda _pid: False)
+
+    def _not_kept(self, ours: Any, theirs: Any, reason: str, detail: str,
+                  live: bool = True) -> None:
+        """Where the records are merged, one that came too late is not lost: the hub's is
+        merged with it, and the result goes up. Only a refusal is still news."""
+        if reason != REFUSED and self._merges(ours.id):
+            log.info("project %s: the hub had another record when v%d came (%s); they are "
+                     "merged", ours.id, int(ours.version), reason)
+            return
+        super()._not_kept(ours, theirs, reason, detail, live)

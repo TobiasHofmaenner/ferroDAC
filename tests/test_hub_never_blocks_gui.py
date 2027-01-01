@@ -595,14 +595,15 @@ def test_a_hung_hub_never_blocks_the_gui(qapp, make_window, hung_hub, monkeypatc
     on_gui = sorted({m for m, _s in rec.on_gui})
     assert not on_gui, (f"RPCs on the GUI thread (after {done}): {on_gui}\n"
                         + rec.on_gui[0][1])
-    # no stall over 250 ms in which the GUI thread WAITED at all (a lock, an event,
+    # no stall over 250 ms that a wait of the GUI thread made that long (a lock, an event,
     # a sleep, a join: a hub wait need not show hub frames, e.g. a lock held by a
     # worker inside an RPC) or sat in hub code; one that only computed (building
     # the layout's charts on a loaded machine) is not the hub's, and none comes near
     # a hub deadline
     assert not probe.waits(), f"after {done}:\n{probe.report(probe.waits())}"
     assert probe.worst() < 1.0, f"after {done}:\n{probe.report()}"
-    assert switched < 0.5 and dropped < 0.25, (switched, dropped)
+    # (the switch computes for up to 0.55 s on a busy machine; it was 49 s)
+    assert switched < 1.0 and dropped < 0.25, (switched, dropped)
     assert sum(rec.off_gui.values()) > 0                             # the hub WAS asked
 
 
