@@ -527,35 +527,58 @@ has Push and Pull for when you want it at once.
 
 The status bar says so when there is a copy, and where it is. If a file is open in another
 program, for example a table in Excel, only this file waits: it follows within a minute after
-you close it. If a message is too long for the bar, rest the mouse on it to read all of it. When a colleague has changed a procedure so that it runs another script, it is switched
-off on your computer until you have looked at it and switch it on again.
+you close it. If a message is too long for the bar, rest the mouse on it to read all of it. When a
+colleague has changed a procedure so that it runs another script, it is switched off on your
+computer until you have looked at it and switch it on again.
 
 Delete a layout in ferroDAC, not in the file manager. In a project that you share, a layout or
 settings file that is just gone comes back with the next sync, because it was more likely lost
 than deleted. The same goes for your other files when many are gone at once: a whole folder with
-five or more of them, five or more that are over half of the project, or all there were. The
-button **missing file put back…** in the status bar deletes them for everybody, if that is what
-you wanted. Single documents and data files you can delete with any program. If `project.json`
-itself is missing, nothing is synced until it is there again: restart ferroDAC, and it is.
+five or more of them, five or more that are over half of the project, or all there were. If you
+did want them gone, **Project ▸ Changes to decide…** deletes them for everybody. Single documents
+and data files you can delete with any program. If `project.json` itself is missing, nothing is
+synced until it is there again: restart ferroDAC, and it is.
 
 A project's name, channels, bookmarks and layouts also come over the hub itself, within
 a moment. When you and a colleague change different things at the same time, both changes stay,
-also when one of you was offline. If you both changed the same thing, the status bar says that
-it needs a decision, and the **Log** what it is about; until then everybody has the newer one,
-and the older one is kept beside it. Whoever sets it again decides for all. If a message in the
-status bar says that changes from the hub are waiting, it also says why. Nothing is lost then,
-but what you change in that project waits as well, until the cause is gone. ferroDAC tries again
-on its own.
+also when one of you was offline. If a message in the status bar says that changes from the hub
+are waiting, it also says why. Nothing is lost then, but what you change in that project waits as
+well, until the cause is gone. ferroDAC tries again on its own.
+
+**When you both changed the same thing**, for example the title of one chart, both versions are
+kept. Everybody has the newer one, and at the bottom right it says **1 to decide**. Click on it, or
+choose **Project ▸ Changes to decide…**: the window shows who set what and when, and the one in
+use is blue. Click the other one if you want that. It then counts on every PC, and the window
+says so. **Keep all as they are** closes all questions at once, and everything stays as it is now.
+You do not have to decide anything, and not at once: if nobody does, the blue one stays and
+nothing is lost. To change your mind, click again while the window is open. It can stay open
+while you work.
+
+- The sign comes on the PCs whose own change is in question. In the window you also find what
+  was changed on other PCs only. Everybody can decide, and if two do so at the same moment and
+  differ, you are asked once more.
+- If the chart is on your screen, it changes there a second later. While a recording or a procedure
+  runs nothing on the screen is rebuilt: the decision counts at once for the others, and your
+  screen shows it when the recording has ended.
+- If one of you deleted something that the other one has changed, it stays until somebody decides.
+  *Delete the chart* takes it away for everybody and asks you first.
+- A procedure that comes back or gets another script by your choice is switched off on your PC.
+  Look at it, and switch it on again.
+- The window also lists the copies in `conflicts` (see above), files that were missing and are
+  there again, changes of yours that an older ferroDAC has replaced, and which PCs still run
+  such a version.
+
+**Project ▸ Your name…** is what the others see beside your changes, in the project's history and at
+your cursor in a shared document. Without it they see the name of your computer.
 
 **A layout that is open** does not show a colleague's change until you open it again, so nothing
-moves on your screen while you work. To see it, double-click the layout in the Workspace tree, or
-choose **Open again** there. You can go on changing things before you do: what they changed in
-the meantime stays, and everybody gets both. If you change the very thing that they have changed,
-yours counts for now, and the status bar says so; the **Log** has theirs. To decide it for
-everybody, open the layout again and set that title, route or setting. What you deleted and they
-changed stays; open the layout again, and delete it once more if you still want to. If they
-deleted the whole layout and you change it, it is back for everybody, and stays when one of you
-opens it again and goes on with it.
+moves on your screen while you work. The status bar then says **Changed since you opened it ·
+Show**, and under the mouse what it is, for example "2 values and 1 new chart by colleagues".
+*Show* opens the layout as it is now; so does a double-click on it in the Workspace tree. You can
+go on changing things before you do: what they changed in the meantime stays, and everybody gets
+both. If you change the very thing that they have changed, yours counts for now, and theirs is
+in *Changes to decide*. If they deleted the whole layout and you change it, it is back for
+everybody, and the window asks whether it is to stay.
 
 If a layout cannot be saved, for example because another program holds its file open, the status
 bar says **Layout NOT autosaved**. ferroDAC tries again with your next change, and when you open
@@ -565,10 +588,10 @@ and the status bar names it. **File ▸ Open Layout…** opens that file as a la
 This needs git on your computer and ferroDAC 1.5 on **every** computer of the project. A
 colleague's 1.4 still loses some of their own changes, and now and then puts an old title or panel
 back over yours. The status bar then says that a colleague's version has put changes back, and
-the **Log** lists what they were, so you can set them again. If you both write into the same
-place of a document, only the 1.4 computer's text is left, and yours is to be found in the
-project's history only. So update all computers of a project within a few days, those with 1.4.0
-to 1.4.2 first.
+**Changes to decide** lists what they were, so you can set them again. At its lower end it names
+the computers that still have such a version. If you both write into the same place of a document,
+only the 1.4 computer's text is left, and yours is to be found in the project's history only. So
+update all computers of a project within a few days, those with 1.4.0 to 1.4.2 first.
 
 In a hub project your dashboard is always kept in one of the project's shared
 **layouts** (the one marked as open in the Workspace tree), so a chart name or a

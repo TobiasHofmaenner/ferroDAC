@@ -233,6 +233,7 @@ class LocalApiServer:
                 "Run an experiment: record.start {label} -> drive the instruments -> record.stop (auto-exports a labelled bundle)",
                 "Use another client's instrument: hub.connect -> device.remote_list -> device.add_remote {agent_id, instance_id}; it then appears in device.list (location:'remote') and its channels in source.list",
                 "Control any device (local OR remote): sink.list to find the sink key -> sink.set {key, value}; a remote sink routes over the hub (confirm via source.read on its readback source)",
+                "Two people changed the same value: project.to_decide shows both and who set them -> project.decide {id, choice}. It then counts on every PC, so ask your user which one; to decide nothing loses nothing",
                 "Bring in external data: device.create a Python device that fetches/computes, then chart it like any source",
                 "Get results out: export.csv for a time window (returns the CSV), or export.window for a full reimportable bundle",
             ],
