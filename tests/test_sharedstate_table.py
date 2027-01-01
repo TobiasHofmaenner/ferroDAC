@@ -130,7 +130,7 @@ def test_every_file_the_app_leaves_in_a_project_has_a_row(qapp, control_surface,
 #: file is. A new one belongs here or in table.py.
 ELSEWHERE = {
     "*.json", "*.md", "*.txt",                              # filters of a file dialog
-    "backup.json", "behind.json", "merge.json",             # .git/ferrodac
+    "backup.json", "behind.json", "looked.json", "merge.json",      # .git/ferrodac
     "working.json", "local.json",                           # in a project, but git ignores them
     "benchmark.json", "export.csv", "export.json",          # where the user says
     "COPYING.GPLv2.txt", "LICENSE.txt", "SOURCE-OFFER.txt", "compounds.json",

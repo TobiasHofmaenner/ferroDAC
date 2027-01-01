@@ -14,7 +14,7 @@ from git_history import T0, History, layout, panels, project
 
 from ferrodac.core import gitbase, gitmerge
 from ferrodac.core import recordmerge as R
-from ferrodac.core.gitmerge import Git, GitMerge, Refused, copy_name
+from ferrodac.core.gitmerge import Git, GitMerge, Refused, copy_name, copy_of
 from ferrodac.core.sharedstate import answer, classify
 from ferrodac.core.sharedstate.conflicts import Claim
 
@@ -444,6 +444,14 @@ def test_the_name_of_a_copy_fits_on_every_disk(rel):
     name = copy_name(rel, "x" * 24 + " 2026-12-31 3dcbad9c")
     assert len(name.encode()) <= 150 and name.count("conflicts/") == 1
     assert all(p and p == p.strip(" ") and not p.endswith(".") for p in name.split("/"))
+
+
+@pytest.mark.parametrize("rel", ["docs/notes.md", "Makefile", "docs/.hidden", "notes (final) (2).md",
+                                 "data.tar.gz"])
+@pytest.mark.parametrize("whose", ["LAB-PC-2", "this bench", "merged"])
+def test_the_name_of_a_copy_is_read_back(rel, whose):
+    assert copy_of(copy_name(rel, f"{whose} 2026-12-31 3dcbad9c")) == (rel, whose, "2026-12-31")
+    assert copy_of(rel) is None and copy_of(f"conflicts/{rel}") is None
 
 
 def test_a_copy_is_changed_on_both_sides(h, start):

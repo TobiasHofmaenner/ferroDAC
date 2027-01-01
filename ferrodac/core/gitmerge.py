@@ -640,6 +640,19 @@ def copy_name(rel: str, mark: str) -> str:
     return "/".join((*path, (_short(stem, room) or "-") + tail))
 
 
+def copy_of(rel: str) -> "tuple | None":
+    """``copy_name`` read back: (the file it is a copy of, whose version it is, from which day
+    as 2026-12-31); None for another file. The first is a guess: a name that is too long, or
+    not possible everywhere, stands in the copy's name only in part."""
+    *folders, name = rel.rstrip("~").split("/")
+    found = list(_COPY.finditer(name))
+    if folders[:1] != [COPIES] or not found:
+        return None
+    last = found[-1]
+    whose, when, _id = last[0][2:-1].rsplit(" ", 2)
+    return "/".join((*folders[1:], name[:last.start()] + name[last.end():])), whose, when
+
+
 def _short(text: str, most: int) -> str:
     """A part of a name that is possible on every PC, ``most`` bytes long: a disk counts
     bytes, or characters."""
