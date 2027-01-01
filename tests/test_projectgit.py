@@ -59,7 +59,7 @@ def test_projectrepo_push_pull(tmp_path):
     assert rb.commit("second")
     assert rb.push()[0]
 
-    assert ra.pull()[0]                                   # A pulls B's commit
+    assert ra.pull().ok                                   # A pulls B's commit
     msgs = [h["message"] for h in ra.log()]
     assert "first" in msgs and "second" in msgs
 
@@ -207,67 +207,36 @@ def _diverged(tmp_path, a_edit, b_edit):
     return bare, a, ra
 
 
-def test_pull_divergent_non_conflicting_merges(tmp_path, git_isolated):
-    """Both sides committed different files: Pull merges (stock git refuses a
-    divergent pull that names no strategy)."""
-    _bare, _a, ra = _diverged(tmp_path, ("f.txt", "a\n", "from a"),
-                              ("g.txt", "b\n", "from b"))
-    ok, msg = ra.pull()
-    assert ok is True, msg
-    msgs = [h["message"] for h in ra.log()]
-    assert "from a" in msgs and "from b" in msgs
-    assert ra.in_conflict() is False
-
-
-def test_pull_policy_overrides_user_config(tmp_path, git_isolated):
-    """The explicit --no-rebase --ff flags win over a user's pull.rebase=true /
-    pull.ff=only: the pull still MERGES (a two-parent commit), it neither rebases
-    nor refuses."""
-    git_isolated.write_text("[pull]\n\trebase = true\n\tff = only\n")
+@pytest.mark.parametrize("user_cfg", ["", "[pull]\n\trebase = true\n\tff = only\n",
+                                      "[merge]\n\tff = only\n\tconflictStyle = diff3\n"])
+def test_pull_merges_two_sides_whatever_git_is_set_to(tmp_path, git_isolated, user_cfg):
+    """Both sides committed different files: Pull makes a commit with two parents. It neither
+    rebases nor refuses, as the user's git would."""
+    git_isolated.write_text(user_cfg)
     _bare, a, ra = _diverged(tmp_path, ("f.txt", "a\n", "from a"),
                              ("g.txt", "b\n", "from b"))
-    ok, msg = ra.pull()
-    assert ok is True, msg
+    res = ra.pull()
+    assert res.ok and res.message == "Merged." and not res.pushed, res
     msgs = [h["message"] for h in ra.log()]
     assert "from a" in msgs and "from b" in msgs
     assert len(_git_out(a, "log", "-1", "--format=%P").split()) == 2   # a merge
+    assert ra.in_conflict() is False
 
 
-@pytest.mark.parametrize("user_cfg", ["", "[pull]\n\trebase = false\n"],
-                         ids=["stock-git", "merge-configured-git"])
-def test_pull_conflict_aborts_cleanly(tmp_path, git_isolated, user_cfg):
-    """Both sides edit layout.json differently: the pull is undone (merge --abort),
-    the file is A's own version with no conflict markers, and the report names it."""
-    git_isolated.write_text(user_cfg)
+def test_pull_of_a_file_that_both_sides_changed(tmp_path, git_isolated):
+    """Pull never stops half way: A's version stays, with no conflict markers in it, and B's is
+    beside it. (It was undone, and the project could not be pulled until somebody used git.)"""
     _bare, a, ra = _diverged(tmp_path, ("layout.json", '{"view": "A"}\n', "from a"),
                              ("layout.json", '{"view": "B"}\n', "from b"))
-    head = _git_out(a, "rev-parse", "HEAD")
-    ok, msg = ra.pull()
-    assert ok is False
-    assert "layout.json" in msg, msg
-    text = (a / "layout.json").read_text()
-    assert text == '{"view": "A"}\n' and "<<<<<<<" not in text
-    assert ra.in_conflict() is False
+    res = ra.pull()
+    assert res.ok and not ra.in_conflict() and not ra.is_dirty(), res
+    [(rel, copy, _whose)] = res.copies
+    assert rel == "layout.json" and (a / rel).read_text() == '{"view": "A"}\n'
+    assert (a / copy).read_text() == '{"view": "B"}\n'
     assert not (a / ".git" / "MERGE_HEAD").exists()
-    assert _git_out(a, "rev-parse", "HEAD") == head           # nothing was changed
-
-
-def test_pull_reports_when_abort_fails(tmp_path, git_isolated, monkeypatch):
-    """If `merge --abort` cannot clean up, Pull says so instead of claiming nothing
-    changed."""
-    _bare, _a, ra = _diverged(tmp_path, ("layout.json", '{"view": "A"}\n', "from a"),
-                              ("layout.json", '{"view": "B"}\n', "from b"))
-    real = ra._git
-
-    def no_abort(*args, **kw):
-        if args[:2] == ("merge", "--abort"):
-            return subprocess.CompletedProcess(args, 1, "", "abort failed")
-        return real(*args, **kw)
-    monkeypatch.setattr(ra, "_git", no_abort)
-    ok, msg = ra.pull()
-    assert ok is False
-    assert "could not be undone" in msg and "layout.json" in msg, msg
-    assert ra.in_conflict() is True
+    # and it is all there is to say: another one has nothing to do
+    res = ra.pull()
+    assert res.ok and res.message == "Up to date." and not res.copies
 
 
 def _raw_conflict(p):
@@ -298,7 +267,6 @@ def test_commit_refuses_in_conflict_state(tmp_path, git_isolated):
     repo = _raw_conflict(p)
     repo.set_remote(str(bare))
     assert repo.in_conflict() is True
-    assert repo.conflicted_files() == ["layout.json"]
     head = _git_out(p, "rev-parse", "HEAD")
     (p / "notes.md").write_text("new\n")
     assert repo.commit("Recorded run") is None
@@ -307,8 +275,8 @@ def test_commit_refuses_in_conflict_state(tmp_path, git_isolated):
     ok, msg = repo.push()
     assert ok is False and "nothing pushed" in msg.lower()
     assert _git_out(bare, "rev-parse", "--verify", "-q", "refs/heads/main") == ""
-    ok, msg = repo.pull()
-    assert ok is False
+    for res in (repo.pull(), repo.sync()):
+        assert not res.ok and "unresolved merge" in res.message, res
     assert (p / ".git" / "MERGE_HEAD").exists()                # the user's merge is kept
 
 
@@ -601,11 +569,11 @@ def test_pull_after_remote_untrack_keeps_local_working_json(tmp_path, git_isolat
     assert "working.json" not in _tracked(b)
     assert rb.push()[0]
 
-    ok, msg = ra.pull()
-    assert ok is True, msg
+    res = ra.pull()
+    assert res.ok, res
     assert (a / "working.json").read_text() == '{"view": "A"}\n'
     assert "working.json" not in _tracked(a)
-    assert "Stop versioning per-machine files" in [h["message"] for h in ra.log()]
+    assert [h["message"] for h in ra.log()][1:] == ["Before pull", "Edited documents", "base"]
     assert ra.in_conflict() is False and not ra.is_dirty()
 
 
@@ -746,5 +714,5 @@ def test_a_fetch_that_is_stopped_touches_no_lock(tmp_path, monkeypatch):
         lock.write_text("")
         raise subprocess.TimeoutExpired(args, 5)
     monkeypatch.setattr(repo, "_git", stopped)
-    ok, msg = repo.pull()
-    assert not ok and "Timed out" in msg and lock.exists()
+    res = repo.pull()
+    assert not res.ok and "Timed out" in res.message and lock.exists()

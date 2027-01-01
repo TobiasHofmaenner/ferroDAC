@@ -1,6 +1,8 @@
 """What the deployed hub gets from ``core/projects.py``, ``core/projectgit.py`` and
 ``core/archive.py``: byte for byte what 1.4.6 gave it. Its image is built from this tree,
 so a change made for the app reaches the hub's folders as well, and nobody looks there.
+How two sides become one is not the hub's business: it never merges. Of a sync only that is
+compared where nothing meets.
 The same things are done with both versions, each in a process of its own."""
 
 import json
@@ -21,7 +23,7 @@ import ferrodac
 from ferrodac.core import archive, projectgit, projects
 assert os.path.realpath(ferrodac.__file__).startswith(os.path.realpath(root))
 assert not [m for m in sys.modules if "PySide" in m or m.startswith("qtpy")]
-ferrodac.__version__ = "x"
+ferrodac.__version__ = "9.9"
 clock = itertools.count(1_766_000_000)
 projects._now = lambda: f"now {next(clock)}"
 out = {}
@@ -77,52 +79,47 @@ archive.archive_project(types.SimpleNamespace(path="hub/p1"), "p1.zip")
 with zipfile.ZipFile("p1.zip") as z:
     out["archive"] = {n: hashlib.sha1(z.read(n)).hexdigest() for n in z.namelist()}
 
+# (nobody else has this project: what is gone is deleted, as always. And a commit starts no
+# more programs than before: on Windows each takes 30 ms and more)
+put("hub/p1", "layouts/A.json", "{}\n"), put("hub/p1", "layouts/B.json", "{}\n")
+started, real = [], projectgit.run_hidden
+projectgit.run_hidden = lambda cmd, **kw: started.append(1) or real(cmd, **kw)
+repo.commit("two layouts")
+projectgit.run_hidden = real
+out["git processes"] = len(started)
+for name in ("layouts/A.json", "project.json"):
+    os.remove("hub/p1/" + name)
+out["deleted"] = [bool(repo.commit("gone")), state(repo)]
+
 projectgit.run_hidden(["git", "init", "-q", "--bare", "-b", "main", "origin.git"], check=True)
-a, b, c = (projectgit.ProjectRepo(n) for n in "abc")
+a, b = (projectgit.ProjectRepo(n) for n in "ab")
 put("a", "layouts/Main.json", "base\n"), put("a", "notes.txt", "base\n")
 steps = []
 
 
 def did(what, r):
-    r = [r.ok, r.message, r.pulled, r.pushed] if hasattr(r, "ok") else list(r)
-    steps.append([what, r])
+    steps.append([what, r.ok, r.pulled, r.pushed])
 
 
 a.set_remote("origin.git")
 a.set_remote(os.path.abspath("origin.git"))
-did("first", a.sync())
+did("first", a.sync(keep_ours=lambda rel: True))            # (a rule for conflicts until 1.4.6)
 b.set_remote(os.path.abspath("origin.git"))
 did("into an empty folder", b.sync())
 put("b", "layouts/Main.json", "b\n"), put("b", "b.txt", "b\n")
-did("b", b.sync())
-did("fast-forward", a.pull())
-did("again", a.pull(recommit="Before pull"))
-put("b", "b.txt", "b2\n")
+did("b", b.sync(keep_ours=None, author=("Ada", "ada@example.com")))
+did("fast-forward", a.sync())
+did("again", a.sync())
+put("b", "b.txt", "b2\n"), os.remove("b/notes.txt")
 did("b", b.sync())
 put("a", "a.txt", "a\n")
 a.commit("mine")
-did("pull merges", a.pull(recommit="Before pull"))
-put("b", "layouts/Main.json", "b3\n")
+did("two sides", a.sync())
 did("b", b.sync())
-put("a", "layouts/Main.json", "a3\n")
-did("keeps ours", a.sync())
-put("b", "notes.txt", "b4\n")
-did("b", b.sync())
-put("a", "notes.txt", "a4\n")
-a.commit("mine")
-did("pull refuses", a.pull(recommit="Before pull"))
-did("sync refuses", a.sync())
-put("a", "notes.txt", "b4\n")
-put("a", "b.txt", "in the way\n")
-did("not committed", a.pull())
-put("c", "notes.txt", "c\n")
-c.set_remote(os.path.abspath("origin.git"))
-did("nothing in common, pull", c.pull())
-did("nothing in common", c.sync())
 b.set_remote(os.path.abspath("nowhere.git"))
 did("nobody there", b.sync())
-did("nobody there, pull", b.pull())
-out["steps"], out["repos"] = steps, [state(r) for r in (a, b, c)]
+out["steps"] = steps
+out["repos"] = [[r.is_dirty(), r.current_branch(), tree(r.path)] for r in (a, b)]
 print(json.dumps(out))
 '''
 
@@ -148,7 +145,8 @@ def test_the_hub_gets_what_1_4_6_gave_it(tmp_path):
     if why := fleet.available("1.4.6"):
         pytest.skip(why)
     was, now = _done("1.4.6", tmp_path), _done(fleet.CURRENT, tmp_path)
-    assert len(was["steps"]) == 17 and was["record 1"][0]["layouts/x_y.json"]
+    assert len(was["steps"]) == 9 and was["record 1"][0]["layouts/x_y.json"]
+    assert now.pop("git processes") <= was.pop("git processes")
     for what in was:
         assert was[what] == now[what], what
     assert was.keys() == now.keys()

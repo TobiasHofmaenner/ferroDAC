@@ -1,12 +1,10 @@
-"""In-app document view (slice 1: render-only).
+"""In-app document view: shows a document, edits it, alone or live with others.
 
-The **`.md` file is the source of truth**. This view never writes disk — it renders
-the file and re-renders whenever *anything* changes it (so editing the raw file in
-your own editor, e.g. Neovim, Just Works: the watcher notices the save). QtWebEngine
-hosts the bundled web renderer (``ferrodac/ui/web/dist``), built offline — no CDN.
-
-Later slices add in-app editing (CodeMirror), git history, and a live-collab overlay;
-all keep this same file-as-truth contract (the live layer materialises to the file).
+The **`.md` file is the source of truth**. The view follows whatever *anything* writes
+into it (so editing the raw file in your own editor, e.g. Neovim, Just Works: the
+watcher notices the save), and its own saves leave in it what came while somebody typed
+(``docwrite.save_text``). A live session lands in the file, too. QtWebEngine hosts the
+bundled web page (``ferrodac/ui/web/dist``), built offline — no CDN.
 """
 
 from __future__ import annotations
@@ -28,7 +26,16 @@ os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
 if getattr(os, "geteuid", lambda: 1)() == 0:
     os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
-from qtpy.QtCore import QFileSystemWatcher, QObject, Qt, QTimer, QUrl, Signal, Slot
+from qtpy.QtCore import (
+    QEventLoop,
+    QFileSystemWatcher,
+    QObject,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+    Slot,
+)
 from qtpy.QtGui import QDesktopServices
 from qtpy.QtWebChannel import QWebChannel
 from qtpy.QtWebEngineCore import QWebEnginePage
@@ -50,7 +57,7 @@ from qtpy.QtWidgets import (
 from ..core.errors import report
 from ..procedures import NOT_PLACED
 from ._common import app_settings
-from .docwrite import placed, write_doc_file
+from .docwrite import placed, read_lines, save_text, write_doc_file
 
 log = logging.getLogger(__name__)
 
@@ -112,13 +119,15 @@ class DocBridge(QObject):
     Every document carries a KEY (its absolute path): the editor takes a new key as
     another document, and names the key it holds in every save. A save can reach Qt
     after the view moved to another doc (a live session's final text, edits from
-    the autosave debounce), so "save" never means "into whatever is open now"."""
+    the autosave debounce), so "save" never means "into whatever is open now".
+
+    A save also carries the text it was made from (``base``), as the file can be changed
+    while somebody types, and it is answered with the file's text after it."""
 
     docChanged = Signal(str, str)        # (doc_key, text) — Qt → JS (load / external edit)
     docContext = Signal(str)             # (doc_dir) — Qt → JS, for resolving local images
     assetsChanged = Signal()             # Qt → JS: project files changed → reload local images
     imageMissingReported = Signal(str)   # (src) — JS → Qt: a local image failed to load
-    saveRequested = Signal(str, str)     # (doc_key, text) — JS → Qt (the editor's save)
     jsReady = Signal()                   # the JS bridge handshake completed (page ready)
 
     # Collaboration (Phase 2 relay). doc_id is IMPLICIT per DocView (Qt owns it);
@@ -182,6 +191,9 @@ class DocBridge(QObject):
         self._key = ""
         self._text = ""
         self._docdir = ""
+        self.saved = 0                                    # the saves this page has sent
+        #                 (key, base, text, joined) -> the file's text now, None: not saved
+        self.on_save: Callable = lambda key, base, text, joined: text
 
     def set_doc(self, key: str, text: str, docdir: str = "") -> None:
         """Show ``text`` as the document ``key`` (the same key again: an external
@@ -192,14 +204,18 @@ class DocBridge(QObject):
 
     @Slot()
     def ready(self) -> None:
+        self.saved = 0
         self.jsReady.emit()                               # JS bridge wired (collab-safe now)
         self.docContext.emit(self._docdir)                # (re)send to a just-loaded page
         self.docChanged.emit(self._key, self._text)
 
-    @Slot(str, str)
-    def save(self, key: str, text: str) -> None:
-        """The editor saves ``text`` as the document ``key`` it holds."""
-        self.saveRequested.emit(key, text)
+    @Slot(str, str, str, bool, result=str)
+    def save(self, key: str, base: str, text: str, joined: bool = False) -> str:
+        """The editor saves ``text`` as the document ``key`` it holds, made from ``base``
+        (``docwrite.save_text``). Answers, as JSON, with what the file holds now; null:
+        it could not be saved."""
+        self.saved += 1
+        return json.dumps(self.on_save(key, base, text, joined))
 
     @Slot(str)
     def imageMissing(self, src: str) -> None:
@@ -347,7 +363,13 @@ class DocView(QWidget):
         self._save_failed = False        # the last in-app save failed (header shows it)
         self._prev_failed = ""           # a late save of the doc shown before failed (its
         #                                  name; the header says so until the next open)
-        self._shown: dict = {}           # every doc this view showed (ordered, bounded)
+        self._shown: dict = {}           # every doc this view showed (ordered, bounded):
+        #                                  its path then, and where it is now
+        self._made_from: dict = {}       # path -> the save of it that failed: its text, and
+        #                                  what that was made from
+        self._loaded = False             # the page has (or gets) the open doc's text
+        self._trouble = ""               # what is wrong with the open doc's file
+        self._gave_way = ""              # the file's version went here: same lines changed
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -405,7 +427,7 @@ class DocView(QWidget):
         except Exception:                                # noqa: BLE001 — enum/binding variance
             pass
         self.bridge = DocBridge(self)
-        self.bridge.saveRequested.connect(self._on_save)  # in-app edits → their file
+        self.bridge.on_save = self._on_save               # in-app edits → their file
         self.bridge.imageMissingReported.connect(self._on_image_missing)
         self.bridge.jsReady.connect(self._on_js_ready)    # gate collab on the JS handshake
         # Collaboration: the bridge↔hub wiring is STATIC (connected once); the doc_id
@@ -465,12 +487,13 @@ class DocView(QWidget):
             self._watcher.removePath(w)
         self._path = os.path.abspath(path)
         self._shown.pop(self._path, None)         # most recent last
-        self._shown[self._path] = None
+        self._shown[self._path] = self._path
         while len(self._shown) > self._SHOWN_MAX:
             self._shown.pop(next(iter(self._shown)))
         self._dir = os.path.dirname(self._path)
         self._save_failed = False
         self._prev_failed = ""
+        self._loaded, self._trouble, self._gave_way = False, "", ""
         self._show_title()
         if os.path.exists(self._path):
             self._watcher.addPath(self._path)
@@ -483,15 +506,24 @@ class DocView(QWidget):
             self._reload()
 
     def _reload(self, _path=None) -> None:
-        text = ""
-        if self._path:
-            try:
-                with open(self._path, encoding="utf-8") as fh:
-                    text = fh.read()
-            except Exception:            # noqa: BLE001 — unreadable/just-removed
-                pass
+        """Hand the file to the page. A file that was deleted, or cannot be read just
+        now, leaves the page as it is: what it shows is all there is of the document
+        here, and it is whole again with the next save."""
+        there, trouble = None, ""
+        try:
+            there = read_lines(self._path) if self._path else None
+        except (OSError, ValueError):    # held by another program, or no text
+            report(log, "document read", key=self._path or "")
+            trouble = "⚠ cannot be read (see the log)"
+        if there is None and self._loaded:
+            trouble = trouble or "deleted"
+        else:
+            self.bridge.set_doc(self._path or "", there[0] if there else "", self._dir or "")
+            self._loaded = there is not None
         self._mtime_seen = self._file_mtime(self._path)
-        self.bridge.set_doc(self._path or "", text, self._dir or "")
+        if trouble != self._trouble:
+            self._trouble = trouble
+            self._show_title()
         # re-arm watches — an atomic save drops the file watch (the dir watch persists)
         if (self._path and os.path.exists(self._path)
                 and self._path not in self._watcher.files()):
@@ -515,26 +547,38 @@ class DocView(QWidget):
         local images, so a plot that was a broken picture a moment ago appears."""
         self.bridge.assetsChanged.emit()
 
-    def _on_save(self, key: str, text: str) -> None:
-        """The editor saved ``text`` as the doc ``key`` it holds. The open doc →
-        ``_write``. A doc this view showed before → that doc's OWN file: the final
-        text of a session the switch ended, or edits from the autosave debounce,
-        which reach Qt after ``open`` moved on. Any other key is refused (logged),
-        so editor text never lands in a file the editor did not hold; no key (the
-        editor held no document: nothing was open) is dropped, as before."""
-        if self._path and key == self._path:
-            self._write(text)
-        elif key and key in self._shown:
-            self._write(text, path=key)
-        elif key:
+    def _on_save(self, key: str, base: str, text: str, joined: bool) -> "str | None":
+        """The editor saved ``text`` as the doc ``key`` it holds: ``_write``, into the
+        file of THAT doc. It need not be the open one: the final text of a session the
+        switch ended, or edits from the autosave debounce, reach Qt after ``open``
+        moved on. A key this view never showed is refused (logged), so editor text
+        never lands in a file the editor did not hold; no key (the editor held no
+        document: nothing was open) is dropped, as before."""
+        if key in self._shown:
+            return self._write(self._shown[key], base, text, joined)
+        if key:
             log.warning("document save refused: %r is not a document this view "
                         "showed", key)
+        return text                              # (nothing to try again)
 
-    def _write(self, text: str, path: "str | None" = None) -> None:
-        """Persist the in-app editor's text (the file stays truth) to the open doc,
-        or to ``path``, a doc this view showed before. For the open doc, records
-        our own mtime so the watcher doesn't treat our save as an external change —
-        and the JS ignores the echoed text anyway (it equals what it just sent).
+    def moved(self, old: str, new: str) -> None:
+        """The document ``old`` is called ``new`` now. If it is open here it stays open,
+        and what was typed in the last moment, which the page still saves under the old
+        name, goes into the file with the new one."""
+        old, new = os.path.abspath(old), os.path.abspath(new)
+        self._shown.update({k: new for k, now in self._shown.items() if now == old})
+        if self._path == old:
+            self.open(new)
+
+    def _write(self, target: str, base: str, text: str, joined: bool) -> "str | None":
+        """Persist the in-app editor's text (the file stays truth) to ``target``, the
+        open doc or one this view showed before, with what came into the file since
+        ``base`` (``docwrite.save_text``). Returns what the file holds now, None if it
+        could not be saved: then the next save of this doc is made from the same base,
+        though the page goes on from the text that did not get there. (Unless it does not:
+        another document was open in between, and the page has read the file anew.) For the
+        open doc, records our own mtime so the watcher doesn't treat our save as an
+        external change.
 
         A failed save is reported to the log (rate-limited, per path) and shown in
         the header, which reads "⚠ <name> — NOT saved" until a save succeeds. A
@@ -542,16 +586,18 @@ class DocView(QWidget):
         (after the open doc's name) until the next doc is opened — it never marks
         the open doc unsaved. A failing post-save hook (``services.saved``) is
         reported; the save stands."""
-        target = self._path if path is None else path
-        if not target:
-            return
         current = target == self._path
+        failed, *before = self._made_from.pop(target, (None,))
+        if failed == base:
+            base, joined = before
         try:
-            tmp = target + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(text)
-            os.replace(tmp, target)              # atomic
+            now, gave_way = save_text(target, base, text, joined)
+            if gave_way:
+                log.warning("%s: the same lines were changed in the file and in the editor; "
+                            "the file's version is kept as %s", target, gave_way)
             if current:
+                self._gave_way = gave_way or self._gave_way
+                self._loaded, self._trouble = True, ""
                 self._mtime_seen = self._file_mtime(target)
                 if target not in self._watcher.files():
                     self._watcher.addPath(target)
@@ -565,24 +611,32 @@ class DocView(QWidget):
                     report(log, "post-save hook", key=target)
         except Exception:                        # noqa: BLE001 — reported + shown in the header
             report(log, "document save", key=target)
+            self._made_from[target] = text, base, joined
             if current:
                 self._save_failed = True
             else:                                # a late save of the doc shown before
                 self._prev_failed = os.path.basename(target)
             self._show_title()
-            return
-        if current and self._save_failed:        # saved again: clear the header warning
+            return None
+        if current:                              # saved again: clear the header warning
             self._save_failed = False
-            self._show_title()
-        elif not current and self._prev_failed == os.path.basename(target):
+        elif self._prev_failed == os.path.basename(target):
             self._prev_failed = ""               # a later save of it went through
-            self._show_title()
+        self._show_title()
+        return now
 
     def _show_title(self) -> None:
-        """The header: the open doc's name, flagged when its last save failed, and
-        a failed late save of the previous doc named as such."""
+        """The header: the open doc's name, flagged when its last save failed or its
+        file is gone, where the file's version went when both had changed the same
+        lines, and a failed late save of the previous doc named as such."""
         name = os.path.basename(self._path or "")
-        text = f"⚠ {name} — NOT saved (see the log)" if self._save_failed else name
+        text = f"⚠ {name} — NOT saved (see the log)" if self._save_failed else (
+            f"{name} — {self._trouble}" if self._trouble else name)
+        if self._gave_way:
+            text += "   ·   ⚠ another version is in conflicts/"
+        self._title.setToolTip(self._gave_way and (
+            "The same lines were changed here and in the file. Yours are in the document. "
+            f"The other version is kept:\n{self._gave_way}"))
         if self._prev_failed:
             text += (f"   ·   ⚠ {self._prev_failed} (previous doc) — NOT saved "
                      "(see the log)")
@@ -664,8 +718,39 @@ class DocView(QWidget):
         win.raise_()
 
     def closeEvent(self, event):  # noqa: N802
-        self._stop_collab()       # a closed pop-out leaves the room (locally; hub iff last)
+        if self.isWindow():       # a closed pop-out leaves the room (locally; hub iff last)
+            self.let_go()
+        else:
+            self._stop_collab()
         super().closeEvent(event)
+
+    def let_go(self) -> None:
+        """Nobody looks at this view any more (its window is closed, its panel removed).
+        It goes as soon as the page has saved what was typed in the last moment."""
+        self._stop_collab()
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+        self.hide()
+        self.setParent(None)
+        self.finish(self.deleteLater)
+
+    def finish(self, done: Callable, patience: float = 1.0) -> None:
+        """Have the page save what still waits for a pause in the typing, and call
+        ``done()`` when it is in the file, or after ``patience`` seconds."""
+        sent = [None if self._js_ready else 0]            # how many saves the page has sent
+        until = time.monotonic() + patience
+        look = QTimer(self)
+
+        def looked() -> None:              # (the saves come another way than the number)
+            if (sent[0] is not None and self.bridge.saved >= sent[0]
+                    or time.monotonic() > until):
+                look.stop()
+                done()
+        look.timeout.connect(looked)
+        look.start(5)
+        if self._js_ready:
+            self.view.page().runJavaScript(
+                "window.__ferrodac ? window.__ferrodac.finish() : 0",
+                lambda n: sent.__setitem__(0, int(n or 0)))
 
     def _edit_external(self) -> None:
         if not self._path:
@@ -1008,6 +1093,24 @@ class DocView(QWidget):
         self.view.page().runJavaScript(
             "JSON.stringify({r: window.__ferrodac ? window.__ferrodac.%s : null})"
             % call, unwrap)
+
+
+def save_open_documents() -> None:
+    """The app closes: every view saves what was typed in the last moment, which waits for
+    a pause in the typing. Waits for the pages, a second at most."""
+    views = [w for w in QApplication.allWidgets() if isinstance(w, DocView) and w.js_ready]
+    if not views:
+        return
+    loop, open_ = QEventLoop(), set(map(id, views))
+
+    def done(view) -> None:
+        open_.discard(id(view))
+        if not open_:
+            loop.quit()
+    for v in views:
+        v.finish(lambda v=v: done(v))
+    QTimer.singleShot(1000, loop.quit)                # (a view can be deleted meanwhile)
+    loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
 
 def _not_ready(reply) -> bool:

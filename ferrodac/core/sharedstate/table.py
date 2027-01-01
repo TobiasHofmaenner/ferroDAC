@@ -16,7 +16,13 @@ from .files import BYTES, CODE, DOCUMENT, MANAGED, REGENERABLE, Kind
 
 _BYTES = Kind(BYTES)
 
+#: where a merge puts the version of a file that it could not merge
+CONFLICTS_DIR = "conflicts"
+
 TABLE: list[tuple[str, Kind]] = [
+    # Whatever a copy in there is called: it is what somebody had, and only a person changes
+    # or deletes it.
+    (f"{CONFLICTS_DIR}/**", _BYTES),
     ("project.json", schema_project.PROJECT_KIND),
     ("sources.json", schema_project.SOURCES_KIND),
     ("source_names.json", schema_project.NAMES_KIND),

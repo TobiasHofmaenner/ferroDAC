@@ -105,8 +105,8 @@ NAMES = Record({"names": Map(Value(), name=_named_channel, follow=(source,)),
 
 # The app gives every channel that is shown its colour by itself, and a colour does not
 # say whether a person chose it. So asking would mostly be about edits nobody made. The
-# rule is the one of 1.4.3 (channelcolors.merge3), key by key, but for the same channel
-# the newer change counts, where there it was the bench that merged.
+# rule is the one of 1.4.3, channel by channel, but for the same channel the newer change
+# counts, where there it was the bench that merged.
 COLORS = Record({
     "colors": Map(Silent(newer_wins, why=(
         "the app sets most colours by itself, and one can be picked again")),

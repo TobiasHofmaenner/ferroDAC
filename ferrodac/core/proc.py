@@ -14,6 +14,9 @@ children soon after the window is gone (:func:`stop_children_in`). Everything el
 (a commit, a merge, an export's ffmpeg) runs to its end: stopped halfway it would leave
 a project in the middle of a merge, or the user without the export.
 
+A child that stays and answers question after question (``git cat-file --batch``) is
+started with :func:`start_hidden` and ended with :func:`end`.
+
 Every background child in ferrodac/ goes through it (tests/test_proc.py scans for
 raw launches). The exceptions are the user's configured external-editor command
 (ui/app.py, ui/docs.py), which may be a console editor the user wants to see, and
@@ -45,7 +48,8 @@ def stop_children_in(seconds: float) -> None:
     _stop_at = time.monotonic() + seconds
 
 
-def run_hidden(cmd, *, stoppable: bool = False, **kw) -> subprocess.CompletedProcess:
+def run_hidden(cmd, *, stoppable: bool = False, helpers: bool = False,
+               **kw) -> subprocess.CompletedProcess:
     """``subprocess.run(cmd, **kw)`` that opens no console window on Windows.
 
     On win32 ``CREATE_NO_WINDOW`` is OR-ed into the caller's ``creationflags`` (if
@@ -54,37 +58,54 @@ def run_hidden(cmd, *, stoppable: bool = False, **kw) -> subprocess.CompletedPro
     ``subprocess.run``'s.
 
     ``stoppable``: the caller can do without this child when the app closes. One that
-    is stopped raises ``TimeoutExpired``, as if its time were up."""
+    is stopped raises ``TimeoutExpired``, as if its time were up.
+
+    ``helpers``: the child may start others (a filter of git, a fetch), and those end with
+    it when its time is up. When the app closes it goes on, unlike a stoppable one."""
+    if stoppable or helpers:
+        return _run_with_helpers(cmd, stoppable, **kw)
+    return subprocess.run(cmd, **_no_window(kw))
+
+
+def start_hidden(cmd, **kw) -> subprocess.Popen:
+    """``subprocess.Popen(cmd, **kw)`` without a console window on Windows. For a child that
+    stays; whoever starts one ends it (:func:`end`), whatever happens in between."""
+    return subprocess.Popen(cmd, **_no_window(kw))
+
+
+def _no_window(kw: dict) -> dict:
     if sys.platform == "win32":
         kw["creationflags"] = (kw.get("creationflags") or 0) | CREATE_NO_WINDOW
-    if stoppable:
-        return _run_stoppable(cmd, **kw)
-    return subprocess.run(cmd, **kw)
+    return kw
 
 
-def _run_stoppable(cmd, *, capture_output=False, check=False, timeout=None, **kw):
-    """``subprocess.run`` that also ends at ``_stop_at``, and ends the child's helpers
-    with it. Not ``subprocess.run`` itself: when its time is up on Windows it kills git
-    only and then waits for the end of the output, without a limit, while the
+def _run_with_helpers(cmd, stoppable, *, capture_output=False, input=None, check=False,
+                      timeout=None, **kw):
+    """``subprocess.run`` that ends the child's helpers with it, and a ``stoppable`` one
+    also at ``_stop_at``. Not ``subprocess.run`` itself: when its time is up on Windows it
+    kills git only and then waits for the end of the output, without a limit, while the
     git-remote-https that git had started still holds it open."""
     if capture_output:
         kw["stdout"] = kw["stderr"] = subprocess.PIPE
+    if input is not None:
+        kw["stdin"] = subprocess.PIPE
     began = time.monotonic()
-    if _stop_at is not None and began >= _stop_at:
+    if stoppable and _stop_at is not None and began >= _stop_at:
         raise subprocess.TimeoutExpired(cmd, 0)
-    p = subprocess.Popen(cmd, **kw)
+    p = start_hidden(cmd, **kw)
     try:
         while True:
             with suppress(subprocess.TimeoutExpired):
-                out, err = p.communicate(timeout=_LOOK_S)
+                out, err = p.communicate(input, timeout=_LOOK_S)
                 break
+            input = None                  # (it is on its way, and given only once)
             now = time.monotonic()
             if timeout is not None and now - began >= timeout:
                 raise subprocess.TimeoutExpired(cmd, timeout)
-            if _stop_at is not None and now >= _stop_at:
+            if stoppable and _stop_at is not None and now >= _stop_at:
                 raise subprocess.TimeoutExpired(cmd, now - began)
     except BaseException:
-        _stop(p)
+        end(p)
         raise
     done = subprocess.CompletedProcess(cmd, p.returncode, out, err)
     if check:
@@ -92,7 +113,7 @@ def _run_stoppable(cmd, *, capture_output=False, check=False, timeout=None, **kw
     return done
 
 
-def _stop(p: subprocess.Popen) -> None:
+def end(p: subprocess.Popen) -> None:
     """End `p` and the processes it started: git talks to a server through helpers
     (git-remote-https, ssh), and those do not end with it."""
     with suppress(OSError, subprocess.SubprocessError):

@@ -23,12 +23,16 @@ threads and touches only the repo it is given (the work never calls `ctx.check()
 a shutdown cancel still lets an in-flight op deliver its result); callbacks run on the
 GUI thread. `shutdown()` drops the ops not yet started: the next commit's `add -A`
 records whatever they would have.
+
+A commit can change files of the project: it finishes a merge that was interrupted first.
+`on_did(path, SyncResult)` hears of that, before the commit's own callbacks.
 """
 from __future__ import annotations
 
 import logging
 import os
 from collections import deque
+from typing import Any
 
 from qtpy.QtCore import QTimer
 
@@ -86,6 +90,7 @@ class GitOpQueue:
         self._busy: set[str] = set()             # repo paths with an op in flight
         self._timers: set[str] = set()           # repo paths with a drain scheduled
         self._closed = False
+        self.on_did: Any = None                  # (repo path, SyncResult), see the module
 
     @staticmethod
     def _key(path: str) -> str:
@@ -149,7 +154,7 @@ class GitOpQueue:
             def commit_work(_ctx):
                 repo = factory(key)
                 sha = repo.commit(message, author=author)
-                return sha, repo.last_error
+                return sha, repo.last_error, repo.did
             return (commit_work, "Saving project history",
                     "Committing the project's files to its history")
         fn = op.fn
@@ -186,7 +191,9 @@ class GitOpQueue:
         the repo and start the next op."""
         try:
             if isinstance(op, _Commit):
-                sha, err = result if error is None else (None, error)
+                sha, err, did = result if error is None else (None, error, None)
+                if did is not None and self.on_did is not None and (did.pulled or did.behind):
+                    _call(self.on_did, key, did)
                 for cb in op.callbacks:
                     _call(cb, sha, err)
             elif error is None:

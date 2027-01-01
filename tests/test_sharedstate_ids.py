@@ -501,3 +501,28 @@ def test_only_what_names_the_item_and_no_other_is_changed():
     assert set(sharedstate.follow_ids(files, again)) == {NAMES, PROCEDURES}, "a copy of it"
     again["layouts/Second.json"] = {"reader": {"det1": "detu9876543210"}}
     assert not sharedstate.follow_ids(files, again), "two that got two new ids"
+
+
+def test_many_new_charts_are_not_looked_up_one_by_one(monkeypatch):
+    """Whose chart-9 was first is asked of the changes. Once per change, not per chart: with
+    361 charts and 100 changes that made a merge take seconds."""
+    from ferrodac.core.sharedstate import ids
+    looks = []
+    first_rows = ids._first_rows
+    monkeypatch.setattr(ids, "_first_rows", lambda *a: looks.append(1) or first_rows(*a))
+
+    def looked(charts):
+        lines = []
+        for minute, who in enumerate(("anna", "bob")):
+            now, changes = layout(), []
+            for n in range(charts):
+                new = layout(*[panel("chart", i, f"{who} {i}") for i in range(n + 1)])
+                changes.append(commit(2 * n + minute, who, now, new))
+                now = new
+            lines.append((now, side(*changes)))
+        (a, sa), (b, sb) = lines
+        looks.clear()
+        got = sharedstate.merge3(LAYOUT, layout(), a, b, (sa, sb))
+        assert len(items(got.value)) == 2 * charts
+        return len(looks)
+    assert looked(20) < 3 * looked(10)

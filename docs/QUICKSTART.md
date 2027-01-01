@@ -438,6 +438,16 @@ benches you don't use: remove them once in **Sources ▸ ✔ Curate**.
 **📄 Docs** opens the project's Markdown notes. Plots of a recording can be
 exported straight into a document, so the lab book and the data stay together.
 
+A document saves itself while you type. If its file changes meanwhile, because a colleague's
+lines arrive or you have it open in another program too, you see both, also if you both write at
+the end of a log. If you both change the same line, yours stays, the header says **another
+version is in conflicts/**, and the whole document as it was in the file is in the folder
+`conflicts` of the project. Copy from it what you need and delete it.
+
+While you edit a document **together with others** (👥 Collaborate), lines that arrive in the
+file from elsewhere are not put into the session by themselves. The button **↻ Reload from disk**
+appears; one of you clicks it, and everybody has them.
+
 ## 8. Procedures: measurements that write the report
 
 A procedure is a short Python file that waits for a tag or a condition in your data,
@@ -501,14 +511,32 @@ boundary commit (a run, a report block, a photo, settled document edits), when a
 document shows an image that has not arrived yet, when you switch to the
 project, and every couple of minutes while connected. A plot a procedure made on
 another machine appears in the shared report a moment after that machine
-published it. If two machines edit the same file while apart, the sync keeps
-your copy for the files the hub re-materialises (project settings, layouts),
-for documents (their live text lives in the collaboration room) and for
-procedure outputs under `reports/` (the same run on two machines; both end with
-one copy), and reports anything else in the status bar — **Project ▸ History…** is the manual path
-(Push / Pull) for those. You can keep working while it syncs: what is saved or arrives from a
-colleague in the middle of a sync goes up with it, or a few seconds later. Only a file that some
-program keeps writing for longer holds the sync up; the status bar then names it.
+published it. You can keep working while it syncs. **Project ▸ History…** shows what was done, and
+has Push and Pull for when you want it at once.
+
+**When you and a colleague change the same file**, nothing is lost and nothing stops:
+
+- Layouts, names, colours and the project's settings are merged, setting by setting.
+- Notes and other text are merged line by line. If you both added lines at the same place, all of
+  them stay, the earlier ones first. If you both changed the same lines, yours stay, and the
+  colleague's whole document is in the project's folder `conflicts`, with the name of their
+  computer and the day in its name. Copy from it what you need and delete it.
+- Of a picture, a data file or a procedure's script yours stays, and theirs is in `conflicts`.
+- Of a plot that a procedure makes, everybody has the later one.
+- A file that one of you deleted and the other changed stays.
+
+The status bar says so when there is a copy, and where it is. If a file is open in another
+program, for example a table in Excel, only this file waits: it follows within a minute after
+you close it. If a message is too long for the bar, rest the mouse on it to read all of it. When a colleague has changed a procedure so that it runs another script, it is switched
+off on your computer until you have looked at it and switch it on again.
+
+Delete a layout in ferroDAC, not in the file manager. In a project that you share, a layout or
+settings file that is just gone comes back with the next sync, because it was more likely lost
+than deleted. The same goes for your other files when many are gone at once: a whole folder with
+five or more of them, five or more that are over half of the project, or all there were. The
+button **missing file put back…** in the status bar deletes them for everybody, if that is what
+you wanted. Single documents and data files you can delete with any program. If `project.json`
+itself is missing, nothing is synced until it is there again: restart ferroDAC, and it is.
 
 A project's name, channels, bookmarks and layouts also come over the hub itself, within
 a moment. When you and a colleague change different things at the same time, both changes stay,
@@ -526,8 +554,10 @@ on one layout, open it again before you change it.
 This needs git on your computer and ferroDAC 1.5 on **every** computer of the project. A
 colleague's 1.4 still loses some of their own changes, and now and then puts an old title or panel
 back over yours. The status bar then says that a colleague's version has put changes back, and
-the **Log** lists what they were, so you can set them again. So update all computers of a
-project within a few days, those with 1.4.0 to 1.4.2 first.
+the **Log** lists what they were, so you can set them again. If you both write into the same
+place of a document, only the 1.4 computer's text is left, and yours is to be found in the
+project's history only. So update all computers of a project within a few days, those with 1.4.0
+to 1.4.2 first.
 
 In a hub project your dashboard is always kept in one of the project's shared
 **layouts** (the one marked as open in the Workspace tree), so a chart name or a

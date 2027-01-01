@@ -91,24 +91,6 @@ def test_the_colours_file_has_the_same_bytes_on_every_system(tmp_path, monkeypat
     assert b"\r" not in seen[0]
 
 
-def test_merge3_takes_each_key_from_the_side_that_changed_it():
-    from ferrodac.core.channelcolors import merge3
-    base = {"a": "#111111", "b": "#222222", "c": "#333333", "gone": "#444444"}
-    ours = {"a": "#aaaaaa", "b": "#222222", "c": "#333333", "gone": "#444444",
-            "new": "#555555", "both": "#666666"}
-    theirs = {"a": "#111111", "b": "#bbbbbb", "c": {"color": "#cccccc", "width": 2},
-              "both": "#777777", "theirs": "#888888"}
-    assert merge3(base, ours, theirs) == {
-        "a": "#aaaaaa",                       # ours changed it
-        "b": "#bbbbbb",                       # theirs changed it
-        "c": {"color": "#cccccc", "width": 2},   # a later version's entry, as stored
-        "new": "#555555", "theirs": "#888888",   # each side's additions
-        "both": "#666666"}                    # both added it differently: ours
-    # "gone": theirs removed it and ours left it as it was
-    assert merge3({}, {"a": "#aaaaaa"}, {"b": "#bbbbbb"}) == {"a": "#aaaaaa",
-                                                              "b": "#bbbbbb"}
-
-
 @pytest.mark.parametrize("text", ["{not json", "[1, 2]", '{"colors": ["#ff0000"]}',
                                   "\udcff"])
 def test_an_unreadable_colours_file_is_never_rewritten(tmp_path, text):
@@ -168,23 +150,10 @@ def _origin_file(bare, rel):
                           capture_output=True, text=True, check=True).stdout
 
 
-def test_the_sync_keeps_our_colours_on_a_conflict_and_projectgit_is_unchanged():
-    from ferrodac.core.projectgit import keep_ours
-    from ferrodac.ui.projectsync import sync_keep_ours
-    assert sync_keep_ours("source_colors.json") and sync_keep_ours("./source_colors.json")
-    assert sync_keep_ours(".\\source_colors.json")
-    assert not sync_keep_ours("docs/source_colors.json") and not sync_keep_ours("x.json")
-    for rel in ("source_names.json", "project.json", "layouts/Main.json",
-                "reports/r.csv", "docs/a.md"):
-        assert sync_keep_ours(rel) == keep_ours(rel)            # the rest as before
-    assert not keep_ours("source_colors.json")    # 1.4.2's policy (the hub's import) as is
-
-
 def _seed(tmp_path, colors, layout=False):
     """Bench A with a first commit and ``colors`` published to a bare origin."""
     from ferrodac.core import channelcolors as cc
     from ferrodac.core.projectgit import ProjectRepo
-    from ferrodac.ui.projectsync import sync_project
     bare = _bare(tmp_path)
     a = tmp_path / "a"
     a.mkdir()
@@ -196,7 +165,7 @@ def _seed(tmp_path, colors, layout=False):
     assert ra.commit("init")
     ra.set_remote(str(bare))
     assert cc.write(str(a), colors) is not None
-    assert sync_project(ra).ok
+    assert ra.sync().ok
     return bare, a, ra
 
 
@@ -206,121 +175,95 @@ def _clone(bare, folder):
     return ProjectRepo(str(folder))
 
 
-def test_a_142_bench_syncing_beside_it_never_drops_the_colours(tmp_path, git_isolated):
-    """A 1.4.3 bench (A) fixes colours and publishes them; a 1.4.2 bench (B, the
-    default policy, which knows no colours file) pulls, renames a channel, edits a
-    layout and publishes, concurrently with A changing a colour: the colours file
-    reaches B untouched and origin keeps A's latest, byte for byte."""
+def test_work_on_other_files_goes_past_the_colours(tmp_path, git_isolated):
+    """A fixes colours and publishes them. B renames a channel and edits a layout at the same
+    time as A changes a colour: the colours reach B byte for byte as A has written them.
+    (With a real 1.4.x beside it: test_mixed_fleet.py.)"""
     from ferrodac.core import channelcolors as cc
-    from ferrodac.ui.projectsync import sync_project
     bare, a, ra = _seed(tmp_path, {"dev/p": "#4fc3f7", "dev/t": "#ff8a65"}, layout=True)
     b = tmp_path / "b"
     rb = _clone(bare, b)
     published = _origin_file(bare, "source_colors.json")
     assert (b / "source_colors.json").read_text() == published
-    # concurrently: A recolours, B (1.4.2) renames and edits the layout
     assert cc.write(str(a), {"dev/p": "#e57373"}) is not None
-    assert sync_project(ra).ok
+    assert ra.sync().ok
     (b / "source_names.json").write_text('{"names": {"dev/p": "Chamber"}}\n')
     (b / "layouts" / "Main.json").write_text('{"layout": {"panels": [{"id": "c"}]}}\n')
-    res = rb.sync()                                          # 1.4.2: the default policy
+    res = rb.sync()
     assert res.ok and res.pushed, res
     assert "source_colors.json" in res.pulled
     latest = _origin_file(bare, "source_colors.json")
     assert json.loads(latest)["colors"] == {"dev/p": "#e57373", "dev/t": "#ff8a65"}
     assert (b / "source_colors.json").read_text() == latest
     assert _origin_file(bare, "source_names.json") == '{"names": {"dev/p": "Chamber"}}\n'
-    assert sync_project(ra).ok                               # and A gets B's work
+    assert ra.sync().ok                                      # and A gets B's work
     assert (a / "source_colors.json").read_text() == latest
     assert (a / "source_names.json").exists()
 
 
 def test_two_benches_colouring_the_same_channel_never_block_the_sync(tmp_path,
                                                                     git_isolated):
-    """Two 1.4.3 benches give one channel a colour at the same time: the one that
-    merges last keeps its colour and publishes it, the other takes it at its next
-    sync (as for the channel names). 1.4.2's policy would stop the sync there."""
+    """Two benches give one channel a colour at the same time: one colour is in force
+    everywhere, whoever merges. Nobody is asked: the app itself gives most channels one."""
     from ferrodac.core import channelcolors as cc
-    from ferrodac.ui.projectsync import sync_project
     bare, a, ra = _seed(tmp_path, {"dev/p": "#4fc3f7"})
     b = tmp_path / "b"
     rb = _clone(bare, b)
     assert cc.write(str(a), {"dev/p": "#81c784"}) is not None
-    assert sync_project(ra).ok
+    assert ra.sync().ok
     assert cc.write(str(b), {"dev/p": "#ba68c8"}) is not None
-    assert not rb.sync().ok and not rb.in_conflict()         # 1.4.2's policy: stopped
-    res = sync_project(rb)
+    res = rb.sync()
     assert res.ok and res.pushed, res
-    assert "source_colors.json" in res.message
-    assert json.loads(_origin_file(bare, "source_colors.json"))["colors"] == {
-        "dev/p": "#ba68c8"}
-    assert sync_project(ra).ok
-    assert cc.read(str(a)).colors == {"dev/p": "#ba68c8"}    # one colour everywhere
+    assert not res.asked and not res.copies
+    one = cc.read(str(b)).colors["dev/p"]
+    assert one in ("#81c784", "#ba68c8")
+    assert json.loads(_origin_file(bare, "source_colors.json"))["colors"] == {"dev/p": one}
+    assert ra.sync().ok
+    assert cc.read(str(a)).colors == {"dev/p": one}          # one colour everywhere
 
 
 def test_a_hand_picked_colour_survives_a_colleagues_automatic_one(tmp_path,
                                                                   git_isolated):
     """On A the user picks Red for p2; meanwhile a chart on B first shows p4 and B
-    fixes its colour. Both edit the file, git conflicts on it (adjacent lines), and
-    keeping B's whole copy would put p2 back to orange on every bench. The sync
-    merges the file key by key instead: p2 red and p4 everywhere."""
+    fixes its colour. Both edit the file, in lines that touch. It is merged entry by
+    entry: p2 red and p4 everywhere."""
     from ferrodac.core import channelcolors as cc
-    from ferrodac.ui.projectsync import sync_project
     bare, a, ra = _seed(tmp_path, {"tpg/p1": "#4fc3f7", "tpg/p2": "#ff8a65",
                                    "tpg/p3": "#81c784"})
     b = tmp_path / "b"
     rb = _clone(bare, b)
     assert cc.write(str(a), {"tpg/p2": "#e57373"}).wrote             # picked by hand
     assert cc.write(str(b), {"tpg/p4": "#ba68c8"}, keep_existing=True).wrote   # fixed
-    assert sync_project(ra).ok
-    res = sync_project(rb)
+    assert ra.sync().ok
+    res = rb.sync()
     assert res.ok and res.pushed, res
-    assert res.message == "Merged (merged the channel colours key by key). Pushed."
+    assert res.message == "Merged. Pushed." and not res.asked and not res.copies
     assert "source_colors.json" in res.pulled                # p2 changed here
     want = {"tpg/p1": "#4fc3f7", "tpg/p2": "#e57373", "tpg/p3": "#81c784",
             "tpg/p4": "#ba68c8"}
     assert json.loads(_origin_file(bare, "source_colors.json"))["colors"] == want
     assert cc.read(str(b)).colors == want and not rb.is_dirty()
-    assert sync_project(ra).ok
+    assert ra.sync().ok
     assert cc.read(str(a)).colors == want
 
 
-def test_a_colours_conflict_that_cannot_be_read_keeps_ours_and_never_blocks(
-        tmp_path, git_isolated, monkeypatch, caplog):
-    """The merge note runs inside git's merge: if it fails, the sync keeps this
-    bench's copy as before and never leaves the folder mid-merge."""
+def test_colours_that_cannot_be_read_never_block_the_sync(tmp_path, git_isolated):
+    """A colleague's program has written nonsense into the file. What can be read stays in
+    force, what cannot be is set aside, and everything else is merged."""
     from ferrodac.core import channelcolors as cc
-    from ferrodac.ui import projectsync
     bare, a, ra = _seed(tmp_path, {"dev/p": "#4fc3f7", "dev/q": "#ff8a65"})
     b = tmp_path / "b"
     rb = _clone(bare, b)
-    assert cc.write(str(a), {"dev/p": "#81c784"}).wrote
-    assert projectsync.sync_project(ra).ok
+    (a / "source_colors.json").write_text("{not json")
+    (a / "notes.txt").write_text("by A\n")
+    assert ra.sync().ok
     assert cc.write(str(b), {"dev/q": "#ba68c8"}).wrote
-
-    def broken(self, rel):
-        raise OSError("disk gone")
-    monkeypatch.setattr(projectsync.ColourConflicts, "_sides", broken)
-    with caplog.at_level("WARNING", logger="ferrodac.projectsync"):
-        res = projectsync.sync_project(rb)
-    assert res.ok and not rb.in_conflict(), res
-    assert "kept this copy of source_colors.json" in res.message
-    assert any("disk gone" in r.getMessage() for r in caplog.records)
-
-
-def test_noted_conflicts_fold_in_merge_order():
-    """A push origin rejected is merged again: the second conflict is merged on top
-    of the first one's result, and later clean merges on top of that."""
-    from ferrodac.ui.projectsync import ColourConflicts
-    noted = ColourConflicts("unused")
-    b1, o1 = {"k": "#111111", "m": "#111111"}, {"k": "#111111", "m": "#aaaaaa"}
-    t1 = {"k": "#222222", "m": "#111111"}                 # theirs changed k
-    t2 = {"k": "#333333", "m": "#111111", "n": "#444444"}  # …again, and added n
-    noted.seen = [(b1, o1, t1), (t1, o1, t2)]
-    assert noted.merged(dict(o1)) == {"k": "#333333", "m": "#aaaaaa", "n": "#444444"}
-    noted.seen = [(b1, o1, t1)]
-    later = dict(o1, z="#999999")                         # a clean merge after it
-    assert noted.merged(later) == {"k": "#222222", "m": "#aaaaaa", "z": "#999999"}
+    res = rb.sync()
+    assert res.ok and res.pushed, res
+    assert cc.read(str(b)).colors == {"dev/p": "#4fc3f7", "dev/q": "#ba68c8"}
+    assert (b / "notes.txt").exists()
+    assert [(rel, open(where, encoding="utf-8").read()) for rel, where, _why in res.aside] == [
+        ("source_colors.json", "{not json")]
 
 
 # -- color_for -------------------------------------------------------------------
@@ -757,6 +700,7 @@ def test_a_pull_from_the_history_dialog_applies_the_colours(qapp, make_window,
     """A clone kept in step by hand gets its colleagues' files through History ▸
     Pull: their colours (and names) show at once, not at the next reopen."""
     import ferrodac.ui.history_view as history_view
+    from ferrodac.core.projectgit import SyncResult
     w = make_window()
     p = _solo(w, tmp_path)
     chart = _route_chart(w)
@@ -768,12 +712,13 @@ def test_a_pull_from_the_history_dialog_applies_the_colours(qapp, make_window,
             self.finished = types.SimpleNamespace(connect=lambda fn: None)
         def show(self):
             pass
+        refresh = show
     monkeypatch.setattr(history_view, "HistoryDialog", Hist)
     w._open_history()
     with open(os.path.join(p.path, "source_colors.json"), "w") as fh:
         json.dump({"colors": {"u1/a": "#102030"}}, fh)
     with open(os.path.join(p.path, "source_names.json"), "w") as fh:
         json.dump({"names": {"u1/a": "Chamber"}}, fh)
-    got["pulled"]()
+    got["pulled"](SyncResult(True, "Pulled.", ["source_colors.json", "source_names.json"]))
     assert _pen(chart._curves["u1/a"]) == "#102030"
     assert w.dashboard.source_port("u1/a").name == "Chamber"

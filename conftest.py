@@ -544,6 +544,14 @@ def pytest_sessionfinish(session):
 
 
 def pytest_terminal_summary(terminalreporter):
+    # What a test has measured (``record_property("measured", "...")``). A print is lost in a
+    # parallel run, and some numbers are only to be had from CI's Windows runner.
+    measured = [f"{r.nodeid.rpartition('::')[2]}: {text}" for r in terminalreporter.getreports("passed")
+                for name, text in getattr(r, "user_properties", ()) if name == "measured"]
+    if measured:
+        terminalreporter.section("measured")
+        for line in sorted(measured):
+            terminalreporter.line(line)
     if _strict_skip_hits:
         terminalreporter.section(
             "FERRODAC_STRICT_SKIPS: locked dependencies could not be imported",

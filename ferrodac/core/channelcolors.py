@@ -9,9 +9,9 @@ shows the same colour for a channel, and it stays the same.
 
 Why a file of its own: it is not part of the hub record, so a record echo
 (``apply_record``) never writes it and cannot wipe it. It reaches colleagues with
-the folder (the automatic git sync; a conflict on it is merged key by key:
-``merge3``, run by ``ui/projectsync.sync_project``). 1.4.2 and older ignore the
-file, and git carries it past them untouched.
+the folder (the automatic git sync, which merges it entry by entry:
+``core/gitmerge``). 1.4.2 and older ignore the file, and git carries it past them
+untouched.
 
 Forward compatibility (a later version may store more): a write is a
 read-modify-write that keeps every top-level key and every entry it does not
@@ -39,7 +39,7 @@ FILE_NAME = "source_colors.json"
 
 _HEX = re.compile(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})")
 _warned: set = set()            # failures already reported (once per file and process)
-_GONE = object()                # merge3: a key one side does not have
+_GONE = object()                # no entry
 
 
 def normalize(value) -> str:
@@ -78,17 +78,6 @@ class Colours:
     def entries(self) -> dict:
         """Every entry of the file, the ones this version cannot draw included."""
         return dict((self.doc or {}).get("colors") or {})
-
-
-def entries_of(text) -> dict | None:
-    """The ``colors`` map of a colours file's text (every entry, drawable or not),
-    or None when the text is not a colours file this version can read."""
-    try:
-        doc = json.loads(text)
-    except (TypeError, ValueError):
-        return None
-    raw = doc.get("colors", {}) if isinstance(doc, dict) else None
-    return dict(raw) if isinstance(raw, dict) else None
 
 
 def read(project_path: str) -> Colours:
@@ -148,19 +137,6 @@ def write(project_path: str, changes: dict, *, keep_existing: bool = False):
         return _save(project_path, cur.doc, raw)
 
 
-def replace_entries(project_path: str, entries: dict):
-    """Make ``entries`` (every entry, as ``merge3`` gives them) the file's whole
-    ``colors`` map, keeping its other top-level keys: a key-by-key merge's
-    result. Returns like ``write``."""
-    with project_lock(project_path).brief():
-        cur = read(project_path)
-        if cur.doc is None:
-            return None
-        if cur.entries == entries:
-            return cur
-        return _save(project_path, cur.doc, dict(entries))
-
-
 def _save(project_path: str, doc: dict, raw: dict):
     doc = dict(doc)
     doc["colors"] = raw
@@ -181,26 +157,11 @@ def _save(project_path: str, doc: dict, raw: dict):
     return done
 
 
-def merge3(base: dict, ours: dict, theirs: dict) -> dict:
-    """Merge two benches' colour entries key by key: every key takes the side that
-    changed it since ``base`` (their common ancestor's entries; {} when it had no
-    file), ours when both changed it differently. Entries are compared as stored,
-    so one this version cannot draw merges like any other; a key one side removed
-    stays removed unless the other side changed it."""
-    out = {}
-    for key in {**base, **ours, **theirs}:
-        b, o, t = (side.get(key, _GONE) for side in (base, ours, theirs))
-        v = t if (o == b and t != b) else o
-        if v is not _GONE:
-            out[key] = v
-    return out
-
-
 def has_git_remote(project_path: str) -> bool:
     """True when the project folder is a git repo whose config names a remote (a
     clone kept in step by hand), or when that cannot be told. Such a folder may
     have colleagues the app does not sync with, so it never writes the colours file
-    there without being asked (a pull would conflict on it)."""
+    there without being asked (a ``git pull`` by hand would conflict on it)."""
     try:
         with open(os.path.join(project_path, ".git", "config"),
                   encoding="utf-8", errors="replace") as fh:

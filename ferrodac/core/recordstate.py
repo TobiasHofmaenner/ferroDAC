@@ -21,7 +21,9 @@ The rules, and why it ends:
   answer is the record itself, which the hub sends to everybody, also to its author.
 * Before a file is replaced, everything that will be done is written down (the note
   ``taking``, the journal). After a crash it is carried on, so a merge is there completely or
-  not at all.
+  not at all. Git has a journal of its own, and never do both begin at once.
+* A layout that is gone is deleted only if ferroDAC has noted that somebody deleted it
+  (``gitnotes``). Else it is missing here, and the hub keeps it.
 """
 
 from __future__ import annotations
@@ -33,12 +35,14 @@ import logging
 import os
 import shutil
 import tempfile
+import uuid
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
+from . import gitnotes
 from . import recordmerge as merging
 from .errors import report
 from .projectgit import ProjectRepo, _atomic_write, _on_disk
@@ -222,6 +226,8 @@ class RecordStore:
                     else:                   # it is on its way out
                         got.held[rel] = got.held[other]
                 elif new is None:
+                    if was != UNKNOWN:      # (``can_have`` has only tried the name)
+                        self.mark([rel])
                     os.remove(path)
                 else:
                     os.replace(new_file[rel], path)
@@ -232,6 +238,14 @@ class RecordStore:
                     got.held[rel] = _in_use(rel) if isinstance(exc, PermissionError) \
                         else f"{rel}: {exc.strerror or exc}"
         return got
+
+    def marks(self) -> "set | None":
+        """The files that ferroDAC has deleted, whoever wanted it: the user, a record, git.
+        None: no version that notes it has been at work in this folder yet."""
+        return gitnotes.marks(self.folder)
+
+    def mark(self, files: Iterable) -> None:
+        gitnotes.deleted(self.folder, *files)
 
     def _own_dir(self, name: str = "") -> str:
         """A folder of ours in ``.git``, which git leaves alone (``ProjectRepo.back_up`` has
@@ -273,8 +287,28 @@ class RecordStore:
             # there was an edit, only its time is lost
             return {} if kind == "offline" else None
 
+    def begin(self, job: dict) -> None:
+        """Writes the note ``taking`` of a merge that is about to go into the folder. While
+        git is putting one in (gitput.py) it raises LockTimeout: what one deletes the other
+        could bring back. Git looks for this note in the same way, before it writes its own:
+        whoever is second finds the first, as looking and writing are one hold of the lock."""
+        path = self._path("taking")
+        ready = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(ready, "xb") as fh:
+                fh.write(_json(job))
+            _on_disk(ready)                 # (what takes time is done without the lock)
+            with self._alone("beginning with a hub record"):
+                if gitnotes.at_work(gitnotes.path(self.folder, "merge.json")):
+                    raise LockTimeout(self.folder, "putting in what git brought")
+                os.replace(ready, path)
+        finally:
+            with suppress(OSError):
+                os.remove(ready)            # (gone after the rename)
+        _names_on_disk(os.path.dirname(self.folder))
+
     def write(self, kind: str, data: Any) -> None:
-        _atomic_write(self._path(kind), json.dumps(data, default=_as_text).encode())
+        _atomic_write(self._path(kind), _json(data))
         if kind in _IN_ORDER:
             _names_on_disk(os.path.dirname(self.folder))
 
@@ -346,6 +380,10 @@ def _names_on_disk(folder: str) -> None:
 
 
 # The bytes of a file as JSON text: readable, and exact for any bytes.
+def _json(data: Any) -> bytes:
+    return json.dumps(data, default=_as_text).encode()
+
+
 def _as_text(raw: bytes) -> str:
     return raw.decode("utf-8", "surrogateescape")
 
@@ -425,7 +463,7 @@ class ProjectRecords:
     WAIT = 30.0                             # s for the hub's answer to a publish
     RETRY = (1.0, 5.0, 30.0)                # s until the disk is tried again
     ROUNDS = 5                              # merges of a file that changes all the time
-    REMEMBER = 20                           # records, for a hub that went back
+    REMEMBER = 20                           # records, for a hub that went back and for git
     MINE, GONE = 300, 50                    # rows in the notes of that name
 
     def __init__(self, store: Any, me: Side, now: Callable[[], float], rng: Any,
@@ -453,6 +491,13 @@ class ProjectRecords:
         if not docs and self.sent:          # Made or shared here, and no hub has answered:
             self.base = documents(self.sent)        # what it has can only come from this
         self.taking: "dict | None" = store.note("taking")
+        #: The last records this PC has heard of, also those that were overtaken before they
+        #: went in: ``[(version, when the hub made it, documents)]``, oldest first. Git's
+        #: merge reads it on another thread: the list is only ever replaced as a whole.
+        self.known: list = []
+        self._know(self.note)
+        if self.taking and _name(self.note) == self.taking["was"]:
+            self._know(self.taking["record"])
         # -- in memory only
         self.up = self.listed = False       # the hub has sent the project on this link
         self.new: "dict | None" = None      # its newest record, not taken in yet
@@ -464,7 +509,7 @@ class ProjectRecords:
         self.tried = 0                      # times in a row that the disk refused
         self.no_backup: "float | None" = None   # it failed: not before this time again
         self.older = [(self.note["version"], docs)]     # the last records, oldest first
-        #: layouts that went with a git sync, or are left out of our publish on its way
+        #: layouts that are left out of our publish on its way
         self.deleted = self._layouts().difference(documents(self.sent)) if self.sent else set()
         self.put_back = False               # to be tried with the next work: the absent ones
         if self.taking is None:             # (else half of a merge is in the folder)
@@ -489,6 +534,10 @@ class ProjectRecords:
         gone = self._vanished(here)
         if first:
             gone |= {r for r in self._layouts() - here - gone if not self.store.can_have(r)}
+        deleted = self._layouts() - here - gone - self.absent
+        if self.own and deleted and self.store.marks() is None:
+            # an older version has noted that there was an edit, not which: it may be this one
+            self.store.mark(deleted)
         if not gone <= self.absent:
             log.warning("project %s: not in the folder, and not deleted: %s", self.store.folder,
                         ", ".join(sorted(gone)))
@@ -499,10 +548,11 @@ class ProjectRecords:
         return {f"layouts/{_safe(name)}.json" for name in self.note.get("layouts") or ()}
 
     def _vanished(self, here: Iterable) -> set:
-        """Layouts of the hub's record that are not among ``here`` and that nobody deleted: no
-        edit of ours is unsent, and it was no git sync. A virus scanner took one away, or
-        somebody has tidied up the folder. Everybody would lose them if that went up."""
-        return set() if self.own else self._layouts().difference(here, self.deleted)
+        """Layouts of the hub's record that are not among ``here`` and that nobody deleted. A
+        virus scanner took one away, or somebody has tidied up the folder. Everybody would lose
+        them if that went up. (Without any marks yet: nobody did if no edit of ours is unsent.)"""
+        gone, marks = self._layouts().difference(here, self.deleted), self.store.marks()
+        return (set() if self.own else gone) if marks is None else gone - marks
 
     @property
     def busy(self) -> bool:
@@ -525,11 +575,14 @@ class ProjectRecords:
         self.answers, self.due = 0, self.now()
         self._try(self.store.write, "offline", {"base": self.note["version"], "at": self.own_at})
 
-    def synced(self, files: "Iterable | None" = None) -> None:
-        """A git sync changed ``files`` (None: it is not known which)."""
-        self.deleted |= self._layouts() if files is None else self._layouts().intersection(files)
+    def synced(self) -> None:
+        """A git sync changed something that a record carries. (What it deleted is marked.)"""
         if self.due is None:
             self.due = self._soon()
+
+    def closed(self, questions: Iterable) -> None:
+        """A git sync brought files without these questions (``recordmerge.unanswered``)."""
+        self._note_gone(questions)
 
     def heard(self, rec: dict) -> None:
         """A record from the hub: every one, in the order of the link."""
@@ -537,6 +590,7 @@ class ProjectRecords:
             self.due = self._soon()         # say more, whatever is noted about an edit
             self.put_back = True
         self.listed, self.deaf = True, 0
+        self._know(rec)
         sent = self.sent
         if sent and rec["version"] == sent["version"] and (
                 _name(rec) == _name(sent)
@@ -551,6 +605,14 @@ class ProjectRecords:
         elif sent and rec["version"] >= sent["version"]:
             self.waiting = None             # somebody was faster
         self.new = rec
+
+    def _know(self, rec: dict) -> None:
+        """(A hub that was restored starts again with smaller numbers: what was above goes.)"""
+        if rec["version"] > 0:
+            last = self.known[-1][2] if self.known else {}
+            self.known = [*(k for k in self.known if k[0] < rec["version"]), (
+                rec["version"], merging.hub_side(rec).at or 0.0, _shared(documents(rec), last)
+            )][-self.REMEMBER:]
 
     def backed_up(self, ok: bool) -> None:
         """The backup that ``Done.backup`` asked for is there, or could not be made."""
@@ -650,7 +712,7 @@ class ProjectRecords:
                "files": {r: [files.get(r), got.files.get(r)]
                          for r in sorted(files.keys() | got.files.keys())
                          if files.get(r) != got.files.get(r)}}
-        self.store.write("taking", job)
+        self.store.begin(job)
         self.taking = job
         self._put_in(done)
 
@@ -790,10 +852,8 @@ class ProjectRecords:
                                          "record": rec, "app": VERSION})
         self.note, self.base, self.absent = rec, dict(base), absent
         self.deleted &= docs.keys()
-        # (most layouts are the same in all of them: kept in memory once)
-        docs = {r: last[r] if last.get(r) == v else v for r, v in docs.items()}
         self.older = [*((v, d) for v, d in self.older if v < rec["version"]),
-                      (rec["version"], docs)][-self.REMEMBER - 1:]
+                      (rec["version"], _shared(docs, last))][-self.REMEMBER - 1:]
         if not (apart or absent):
             self.store.drop("base")
 
@@ -866,6 +926,11 @@ def _name(rec: dict) -> list:
 
 def _remote(rec: dict) -> str:
     return rec.get("git_remote") or ""
+
+
+def _shared(docs: dict, last: dict) -> dict:
+    """``docs``; what is the same in ``last`` is in memory once. (Most layouts are.)"""
+    return {r: last[r] if last.get(r) == v else v for r, v in docs.items()}
 
 
 def _apart(base: dict, docs: dict) -> dict:

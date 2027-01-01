@@ -1,10 +1,11 @@
 """ProjectRepo.sync — the one-call integrate-and-publish behind the automatic hub
-project sync (DESIGN §8.2): commit pending, fetch, merge, push; hub-owned files
-keep OUR copy in a conflict (so do procedure outputs under reports/), anything
-else aborts and is reported."""
+project sync (DESIGN §8.2): commit pending, fetch, merge, push. What becomes of a file that
+both sides have changed: core/gitmerge.py, and here what the user sees of it."""
 
+import json
 import os
 import subprocess
+import time
 
 import pytest
 
@@ -71,23 +72,26 @@ def test_keep_ours_adds_the_procedure_outputs_to_the_hub_owned_files():
     assert not keep_ours("docs/source_names.json")
 
 
-def test_sync_keeps_our_channel_names_when_both_machines_renamed(tmp_path, git_isolated):
-    """Two users relabel channels of the same project: source_names.json conflicts
-    like a report does — kept ours, merge committed, the other side fast-forwards.
-    A lost label is typed again; a blocked sync would stall every later change."""
+def test_both_benches_name_the_same_channel(tmp_path, git_isolated):
+    """One name is in force, on both, and the other one is kept as a question: nobody's word is
+    lost, and nothing waits for the answer. What only one of them named is simply there."""
     bare = _bare(tmp_path)
     a, ra = _repo(tmp_path, "a", bare, {"project.json": "{}\n"})
     assert ra.sync().ok
     b, rb = _clone(tmp_path, "b", bare)
-    _write(b, "source_names.json", '{"names": {"dev/p": "Chamber (b)"}}\n')
+    _write(b, "source_names.json", '{"names": {"dev/p": "Chamber (b)", "dev/t": "Oven"}}\n')
     assert rb.sync().ok
     _write(a, "source_names.json", '{"names": {"dev/p": "Chamber (a)"}}\n')
     res = ra.sync(author=("Ada", "ada@example.com"))
-    assert res.ok and res.pushed and "kept this copy" in res.message, res
-    assert "(a)" in (a / "source_names.json").read_text()
+    assert res.ok and res.pushed and not res.copies, res
+    [(rel, _what)] = res.asked
+    text = (a / rel).read_text()
+    assert rel == "source_names.json" and "Chamber (a)" in text and "Chamber (b)" in text
+    names = json.loads(text)["names"]
+    assert names["dev/p"] in ("Chamber (a)", "Chamber (b)") and names["dev/t"] == "Oven"
     res = rb.sync()
-    assert res.ok and "source_names.json" in res.pulled, res
-    assert "(a)" in (b / "source_names.json").read_text() and ra.head() == rb.head()
+    assert res.ok and "source_names.json" in res.pulled and res.asked == [], res
+    assert (b / "source_names.json").read_text() == text and ra.head() == rb.head()
 
 
 def test_sync_pushes_pulls_and_lists_what_arrived(tmp_path, git_isolated):
@@ -102,6 +106,7 @@ def test_sync_pushes_pulls_and_lists_what_arrived(tmp_path, git_isolated):
     assert not rb.is_dirty()
     res = ra.sync()
     assert res.ok and not res.pushed and res.pulled == ["reports/run_1/plot.png"], res
+    assert res.message == "1 file arrived."
     assert (a / "reports/run_1/plot.png").read_text() == "PNG\n"
     assert ra.head() == rb.head()
     again = ra.sync()
@@ -109,56 +114,69 @@ def test_sync_pushes_pulls_and_lists_what_arrived(tmp_path, git_isolated):
         and again.pulled == []
 
 
-def test_sync_keeps_our_copy_of_hub_owned_files_and_reports_other_conflicts(
-        tmp_path, git_isolated):
+def test_both_edit_the_same_files(tmp_path, git_isolated):
+    """The project's settings are merged value by value and a document by its lines. Where the
+    same line or a file of no known kind was changed on both sides, this PC's version stays and
+    the other one goes to conflicts/. Nothing stops the sync."""
     bare = _bare(tmp_path)
-    a, ra = _repo(tmp_path, "a", bare, {"project.json": '{"v": 1}\n', "README.md": "base\n",
-                                        "notes.txt": "base\n"})
+    doc = "# P\n\none\n\ntwo\n"
+    a, ra = _repo(tmp_path, "a", bare, {"project.json": '{"name": "P"}\n', "README.md": doc,
+                                        "docs/plan.md": "base\n", "notes.txt": "base\n"})
     assert ra.sync().ok
     b, rb = _clone(tmp_path, "b", bare)
-    # both edit the record file and the document; b publishes first
-    _write(b, "project.json", '{"v": 2, "by": "b"}\n')
-    _write(b, "README.md", "b's text\n")
-    assert rb.sync().ok
-    _write(a, "project.json", '{"v": 2, "by": "a"}\n')
-    _write(a, "README.md", "a's text\n")
-    res = ra.sync(author=("Ada", "ada@example.com"))
-    assert res.ok and res.pushed, res
-    assert "kept this copy" in res.message
-    assert (a / "project.json").read_text() == '{"v": 2, "by": "a"}\n'
-    assert (a / "README.md").read_text() == "a's text\n"
-    assert not ra.in_conflict() and not ra.is_dirty()
-    assert res.pulled == []                                      # nothing changed on disk here
-    res = rb.sync()                                              # b fast-forwards to a's merge
-    assert res.ok and (b / "README.md").read_text() == "a's text\n"
-    assert "project.json" in res.pulled
-    # a file nobody re-materialises: the merge is undone and the names reported
+    _write(b, "project.json", '{"name": "P", "description": "by b"}\n')
+    _write(b, "README.md", doc.replace("one", "one, says b"))
+    _write(b, "docs/plan.md", "b's plan\n")
     _write(b, "notes.txt", "b notes\n")
     assert rb.sync().ok
+    _write(a, "project.json", '{"name": "P, says a"}\n')
+    _write(a, "README.md", doc.replace("two", "two, says a"))
+    _write(a, "docs/plan.md", "a's plan\n")
     _write(a, "notes.txt", "a notes\n")
-    res = ra.sync()
-    assert not res.ok and "notes.txt" in res.message and "Nothing was changed" in res.message
+    res = ra.sync(author=("Ada", "ada@example.com"))
+    assert res.ok and res.pushed and res.message == "Merged. Pushed." and not res.asked, res
+    assert json.loads((a / "project.json").read_text()) == {
+        "name": "P, says a", "description": "by b"}
+    assert (a / "README.md").read_text() == "# P\n\none, says b\n\ntwo, says a\n"
+    assert (a / "docs/plan.md").read_text() == "a's plan\n"
     assert (a / "notes.txt").read_text() == "a notes\n"
-    assert not ra.in_conflict() and not ra.is_dirty()           # (the edit was committed)
-    assert ra.log()[0]["message"] == "Synced with hub"
+    assert {rel: (a / copy).read_text() for rel, copy, _whose in res.copies} == {
+        "docs/plan.md": "b's plan\n", "notes.txt": "b notes\n"}
+    assert not ra.in_conflict() and not ra.is_dirty()
+    assert {"project.json", "README.md"} <= set(res.pulled) and "notes.txt" not in res.pulled
+    # History shows what has become of it
+    merge = ra.log()[0]
+    assert merge["message"].startswith("Merge branch") and any(
+        "notes.txt" in line for line in merge["notes"]), merge
+    assert not any("Bench:" in line for line in merge["notes"])
+    # b gets the same, and hears of nothing: it is no news there
+    res = rb.sync()
+    assert res.ok and not res.pushed and not res.copies and rb.head() == ra.head()
+    assert (b / "notes.txt").read_text() == "a notes\n"
+    # the next merges do not make the copies again
+    _write(b, "more.txt", "b\n")
+    _write(a, "other.txt", "a\n")
+    assert rb.sync().ok
+    res = ra.sync()
+    assert res.ok and not res.copies and len(list((a / "conflicts").rglob("*.*"))) == 2
 
 
-def test_sync_keeps_our_copy_of_a_report_both_machines_produced(tmp_path, git_isolated):
-    """Build report on two machines (or two users running the same instance on the
-    same tag) writes the same reports/procedures/<instance>/<event>/ paths with
-    different bytes: the sync keeps the local copy, commits the merge and the other
-    machine fast-forwards to it — nothing blocks, both end with one copy."""
+def test_a_report_that_both_machines_produced(tmp_path, git_isolated, monkeypatch):
+    """Build report on two machines writes the same files with different bytes. They can be made
+    again, so there are no copies: the newest is on both benches, whoever merges."""
     bare = _bare(tmp_path)
     a, ra = _repo(tmp_path, "a", bare, {"project.json": "{}\n"})
     assert ra.sync().ok
     b, rb = _clone(tmp_path, "b", bare)
     _write(b, "reports/procedures/inst-1/ev-1/plot.png", "PNG from b\n")
     _write(b, "reports/procedures/inst-1/ev-1/result.json", '{"by": "b"}\n')
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "1766000000 +0000")
     assert rb.sync().ok
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
     _write(a, "reports/procedures/inst-1/ev-1/plot.png", "PNG from a\n")
     _write(a, "reports/procedures/inst-1/ev-1/result.json", '{"by": "a"}\n')
     res = ra.sync(author=("Ada", "ada@example.com"))
-    assert res.ok and res.pushed and "kept this copy" in res.message, res
+    assert res.ok and res.pushed and not res.copies, res
     assert (a / "reports/procedures/inst-1/ev-1/plot.png").read_text() == "PNG from a\n"
     assert not ra.in_conflict() and not ra.is_dirty()
     res = rb.sync()
@@ -168,16 +186,18 @@ def test_sync_keeps_our_copy_of_a_report_both_machines_produced(tmp_path, git_is
     assert ra.head() == rb.head()
 
 
-def test_sync_merges_a_folder_that_had_its_own_history_before_the_remote(
-        tmp_path, git_isolated):
+def test_a_folder_that_had_its_own_history_before_the_remote(tmp_path, git_isolated):
+    """Sharing a project that others have already, or a cache from before there was a repository:
+    two histories with nothing in common. The team's files stay for all of them, and this PC's
+    work comes along beside them."""
     from ferrodac.core.projectgit import ProjectRepo
     bare = _bare(tmp_path)
-    a, ra = _repo(tmp_path, "a", bare, {"project.json": '{"by": "a"}\n', "README.md": "a\n",
+    a, ra = _repo(tmp_path, "a", bare, {"project.json": '{"name": "team"}\n', "README.md": "a\n",
                                         "reports/a/plot.png": "A\n"})
     assert ra.sync().ok
-    c = tmp_path / "cache"                                       # a hub cache: local commits,
-    c.mkdir()                                                    # no remote until now
-    _write(c, "project.json", '{"by": "c"}\n')
+    c = tmp_path / "cache"
+    c.mkdir()
+    _write(c, "project.json", '{"name": "mine"}\n')
     _write(c, "README.md", "c\n")
     _write(c, "reports/c/plot.png", "C\n")
     rc = ProjectRepo(str(c))
@@ -186,11 +206,61 @@ def test_sync_merges_a_folder_that_had_its_own_history_before_the_remote(
     res = rc.sync()
     assert res.ok and res.pushed, res
     assert (c / "reports/a/plot.png").read_text() == "A\n"       # theirs arrived
-    assert (c / "project.json").read_text() == '{"by": "c"}\n'   # ours kept
+    assert json.loads((c / "project.json").read_text())["name"] == "team"
+    assert (c / "README.md").read_text() == "a\n"
+    assert {(rel, (c / copy).read_text()) for rel, copy, _whose in res.copies} == {
+        ("project.json", '{"name": "mine"}\n'), ("README.md", "c\n")}
     assert "reports/a/plot.png" in res.pulled
     res = ra.sync()
     assert res.ok and "reports/c/plot.png" in res.pulled and not res.pushed
     assert (a / "reports/c/plot.png").read_text() == "C\n"
+    assert (a / "README.md").read_text() == "a\n"
+
+
+def test_a_repository_of_another_project_is_refused(tmp_path, git_isolated):
+    """A wrong address: two projects would become one, for everybody."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    _a, ra = _repo(tmp_path, "a", bare, {"project.json": json.dumps({"id": "a" * 32, "name": "A"})})
+    assert ra.sync().ok
+    b = tmp_path / "b"
+    _write(b, "project.json", json.dumps({"id": "b" * 32, "name": "B"}))
+    rb = ProjectRepo(str(b))
+    rb.set_remote(str(bare))
+    for res in (rb.sync(), rb.pull()):
+        assert not res.ok and "another project" in res.message and not res.raced, res
+    assert os.listdir(b / "conflicts") if (b / "conflicts").exists() else True
+    assert json.loads((b / "project.json").read_text())["name"] == "B"
+    assert _origin_file(bare, "project.json") == json.dumps({"id": "a" * 32, "name": "A"})
+
+
+def test_a_clone_with_only_the_newest_part_of_the_history(tmp_path, git_isolated,
+                                                          monkeypatch):
+    """Somebody has made it with ``--depth 1``, and fetches like that, too: the two sides seem to
+    have nothing in common, as in a first sync. The rest is fetched then."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    a, ra = _repo(tmp_path, "a", bare, {"project.json": "{}\n", "data.csv": "1\n"})
+    for n in range(2, 5):
+        _write(a, "data.csv", f"{n}\n")
+        assert ra.sync().ok
+    c = tmp_path / "c"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{bare}", str(c)], check=True)
+    _write(a, "data.csv", "5\n")
+    assert ra.sync().ok
+    subprocess.run(["git", "-C", str(c), "fetch", "-q", "--depth", "1", "origin", "main"], check=True)
+    rc = ProjectRepo(str(c))
+    _write(c, "more.txt", "c\n")
+    real = rc._remote_op
+    monkeypatch.setattr(rc, "_remote_op", lambda *args, **kw: real(*args, **kw)
+                        if "--unshallow" not in args else (False, "the server is gone"))
+    res = rc.sync()
+    assert not res.ok and "only the newest part of the history" in res.message
+    assert "the server is gone" in res.message and (c / "data.csv").read_text() == "4\n"
+    monkeypatch.undo()
+    res = rc.sync()
+    assert res.ok and res.pushed and not res.copies and (c / "data.csv").read_text() == "5\n", res
+    assert len(rc.log()) >= 6
 
 
 def test_sync_with_an_empty_remote_publishes_and_an_empty_folder_waits(tmp_path, git_isolated):
@@ -233,18 +303,22 @@ def test_sync_retries_the_push_once_when_origin_moved_meanwhile(tmp_path, git_is
     assert rb.sync().pulled == ["from_a.txt"]
 
 
-def test_sync_refuses_without_a_remote_or_mid_merge(tmp_path, git_isolated):
+def test_what_a_sync_refuses(tmp_path, git_isolated):
+    """Each with what the user can do about it."""
     from ferrodac.core.projectgit import ProjectRepo
     d = tmp_path / "p"
     d.mkdir()
     r = ProjectRepo(str(d))
     _write(d, "f.txt", "x\n")
     assert r.commit("one")
-    res = r.sync()
-    assert not res.ok and "No remote" in res.message
+    assert r.sync().message == "Not synced: no remote is set, add one first"
+    r.set_remote(str(_bare(tmp_path)))
+    subprocess.run(["git", "-C", str(d), "checkout", "-q", "--detach"], check=True)
+    assert "is not on a branch" in r.sync().message and "git checkout main" in r.pull().message
+    subprocess.run(["git", "-C", str(d), "checkout", "-q", "main"], check=True)
     os.makedirs(d / ".git" / "rebase-merge", exist_ok=True)      # an unfinished rebase
     res = r.sync()
-    assert not res.ok and "Unresolved merge" in res.message
+    assert not res.ok and "unresolved merge" in res.message
 
 
 def test_sync_never_raises_when_git_is_missing(tmp_path, git_isolated, monkeypatch):
@@ -290,85 +364,43 @@ def _origin_file(bare, rel):
                           capture_output=True, text=True, check=True).stdout
 
 
-def test_a_first_sync_never_pushes_this_folders_copies_over_the_teams(
-        tmp_path, git_isolated, monkeypatch):
-    """A bench that never had git (or a cache folder that never had a remote) syncs
-    for the first time against the team's repo: its starter README, an old channel
-    label and a stale report must not replace the team's copies (keep-ours used to
-    push them, and every other bench then fast-forwarded to them). Origin's copies
-    win; this folder's are saved beside them and published, so nothing is lost —
-    except the untouched starter README; the record files still keep ours."""
-    from ferrodac.core import projectgit
+def test_a_first_sync_never_pushes_this_folders_files_over_the_teams(tmp_path, git_isolated):
+    """A bench that never had git syncs for the first time against the team's repo: its starter
+    README, an old channel label and a stale report must not replace the team's. The team's
+    files win; this folder's are saved beside them and published, so nothing is lost, except the
+    untouched starter README."""
     from ferrodac.core.projectgit import ProjectRepo
-    monkeypatch.setattr(projectgit, "_copy_stamp", lambda: "LAB-PC 2026-12-15")
+    from ferrodac.ui.syncnews import news
     bare = _bare(tmp_path)
-    a, ra = _repo(tmp_path, "a", bare, {
-        "project.json": '{"by": "team"}\n', "README.md": "# P\n\nThe team's real notes.\n",
-        "source_names.json": '{"k": "Chamber pressure"}\n', "reports/r.csv": "team,1\n",
-        "docs/notes.md": "team notes\n"})
+    team = {"project.json": '{"name": "team"}\n', "README.md": "# P\n\nThe team's real notes.\n",
+            "source_names.json": '{"names": {"k": "Chamber pressure"}}\n',
+            "reports/r.csv": "team,1\n", "docs/notes.md": "team notes\n"}
+    a, ra = _repo(tmp_path, "a", bare, team)
     assert ra.sync().ok
     b = tmp_path / "b"                                     # no .git: git was missing here
-    _write(b, "project.json", '{"by": "bench"}\n')
+    mine = {"project.json": '{"name": "bench"}\n',
+            "source_names.json": '{"names": {"k": "old label"}}\n', "reports/r.csv": "stale,0\n",
+            "docs/notes.md": "bench notes\n"}
+    for rel, text in mine.items():
+        _write(b, rel, text)
     _write(b, "README.md", "# P\r\n\r\n_Describe this project — what, why, and what "
                            "you expect to see._\r\n")      # ensure_readme's (Windows)
-    _write(b, "source_names.json", '{"k": "old label"}\n')
-    _write(b, "reports/r.csv", "stale,0\n")
-    _write(b, "docs/notes.md", "bench notes\n")
     rb = ProjectRepo(str(b))
     rb.set_remote(str(bare))
     res = rb.sync(author=("B", "b@example.com"))
-    assert res.ok and res.pushed, res
-    copies = ["docs/notes (copy from LAB-PC 2026-12-15).md",
-              "reports/r (copy from LAB-PC 2026-12-15).csv",
-              "source_names (copy from LAB-PC 2026-12-15).json"]
-    assert res.message == (
-        "Merged (kept this copy of project.json; took the hub's copy of README.md, "
-        "docs/notes.md, reports/r.csv, source_names.json; this PC's copy is saved as "
-        + ", ".join(copies) + "). Pushed."), res.message
-    # the team's copies stay on origin and land here
-    assert _origin_file(bare, "README.md") == "# P\n\nThe team's real notes.\n"
-    assert _origin_file(bare, "source_names.json") == '{"k": "Chamber pressure"}\n'
-    assert _origin_file(bare, "reports/r.csv") == "team,1\n"
-    assert _origin_file(bare, "docs/notes.md") == "team notes\n"
-    assert (b / "source_names.json").read_text() == '{"k": "Chamber pressure"}\n'
-    assert "source_names.json" in res.pulled and "README.md" in res.pulled
-    # this bench's own work is kept beside them (the starter README is not)
-    assert _origin_file(bare, copies[0]) == "bench notes\n"
-    assert _origin_file(bare, copies[1]) == "stale,0\n"
-    assert (b / copies[2]).read_text() == '{"k": "old label"}\n'
-    assert not list(b.glob("README (copy*"))
-    # the record file keeps ours (the record rewrites it anyway)
-    assert _origin_file(bare, "project.json") == '{"by": "bench"}\n'
+    assert res.ok and res.pushed and res.message == "Merged. Pushed.", res
+    for rel, text in team.items():                        # on origin, and here
+        assert _origin_file(bare, rel) == text and (b / rel).read_text() == text
+    assert {rel: _origin_file(bare, copy) for rel, copy, _whose in res.copies} == mine
+    assert set(res.pulled) >= team.keys()
+    assert news(res, str(b))[0].startswith(
+        "There were other versions of project.json, ")
     assert not rb.in_conflict() and not rb.is_dirty()
-    # from now on the folder shares history: the usual policy (keep ours) applies
+    # from now on the folder shares history: what it changes is a change like any other
     res = ra.sync()
-    assert res.ok and (a / copies[1]).read_text() == "stale,0\n"
-    _write(a, "source_names.json", '{"k": "Chamber (a)"}\n')
-    assert ra.sync().ok
-    _write(b, "source_names.json", '{"k": "Chamber (b)"}\n')
-    res = rb.sync()
-    assert res.ok and res.message == "Merged (kept this copy of source_names.json). Pushed."
-    assert _origin_file(bare, "source_names.json") == '{"k": "Chamber (b)"}\n'
-
-
-def test_a_first_sync_numbers_a_copy_whose_name_is_taken(tmp_path, git_isolated,
-                                                        monkeypatch):
-    from ferrodac.core import projectgit
-    from ferrodac.core.projectgit import ProjectRepo
-    monkeypatch.setattr(projectgit, "_copy_stamp", lambda: "pc 2026-12-15")
-    bare = _bare(tmp_path)
-    a, ra = _repo(tmp_path, "a", bare, {"notes.md": "team\n"})
-    assert ra.sync().ok
-    b = tmp_path / "b"
-    _write(b, "notes.md", "bench\n")
-    _write(b, "notes (copy from pc 2026-12-15).md", "an older copy\n")
-    rb = ProjectRepo(str(b))
-    rb.set_remote(str(bare))
-    res = rb.sync()
-    assert res.ok, res
-    assert (b / "notes.md").read_text() == "team\n"
-    assert (b / "notes (copy from pc 2026-12-15).md").read_text() == "an older copy\n"
-    assert (b / "notes (copy from pc 2026-12-15 2).md").read_text() == "bench\n"
+    assert res.ok and not res.copies and not res.pushed
+    _write(b, "source_names.json", '{"names": {"k": "Chamber (b)"}}\n')
+    assert rb.sync().message == "Pushed." and ra.sync().pulled == ["source_names.json"]
 
 
 def test_is_readme_starter_matches_only_the_untouched_starter(tmp_path):
@@ -382,14 +414,10 @@ def test_is_readme_starter_matches_only_the_untouched_starter(tmp_path):
     assert not is_readme_starter("# X\n\nThe team's real notes.\n")
 
 
-def test_a_first_sync_that_fails_midway_leaves_no_merge_behind(tmp_path, git_isolated,
-                                                               monkeypatch):
-    """Saving this folder's copy fails (a full disk): the merge is undone — the
-    folder is back on its own commit, no half-written copy, and the next sync can
-    run (a folder left mid-merge would refuse every later sync)."""
-    from ferrodac.core import projectgit
+def test_a_first_sync_that_fails_midway_changes_nothing(tmp_path, git_isolated, monkeypatch):
+    """The disk is full: the folder is as it was, and the next sync can run."""
+    from ferrodac.core import gitput
     from ferrodac.core.projectgit import ProjectRepo
-    monkeypatch.setattr(projectgit, "_copy_stamp", lambda: "pc 2026-12-15")
     bare = _bare(tmp_path)
     a, ra = _repo(tmp_path, "a", bare, {"notes.md": "team\n"})
     assert ra.sync().ok
@@ -397,26 +425,52 @@ def test_a_first_sync_that_fails_midway_leaves_no_merge_behind(tmp_path, git_iso
     _write(b, "notes.md", "bench\n")
     rb = ProjectRepo(str(b))
     rb.set_remote(str(bare))
-    real_open = open
-
-    tried = []
-
-    def full_open(path, mode="r", *a, **k):
-        fh = real_open(path, mode, *a, **k)
-        if "copy from" in str(path):                              # only the saved copy
-            tried.append(path)
-
-            def write(_data):
-                raise OSError(28, "No space left on device")
-            fh.write = write
-        return fh
-    monkeypatch.setattr("builtins.open", full_open)
+    monkeypatch.setattr(gitput.shutil, "disk_usage", lambda _p: type("U", (), {"free": 1000})())
     res = rb.sync()
     monkeypatch.undo()
-    assert tried and not res.ok and "No space left" in res.message, res
-    assert not rb.in_conflict()
-    assert (b / "notes.md").read_text() == "bench\n"               # ours, as committed
-    assert not list(b.glob("notes (copy*"))
-    monkeypatch.setattr(projectgit, "_copy_stamp", lambda: "pc 2026-12-15")
+    assert not res.ok and not res.raced
+    assert "there is not enough room on the disk of the project" in res.message, res
+    assert not rb.in_conflict() and sorted(os.listdir(b)) == [".git", ".gitignore", "notes.md"]
+    assert (b / "notes.md").read_text() == "bench\n"
     res = rb.sync()                                                 # and it can go on
-    assert res.ok and (b / "notes (copy from pc 2026-12-15).md").read_text() == "bench\n"
+    [(_rel, copy, _whose)] = res.copies
+    assert res.ok and (b / copy).read_text() == "bench\n"
+    assert (b / "notes.md").read_text() == "team\n"
+
+
+def test_what_a_sync_costs(tmp_path, git_isolated, monkeypatch, record_property):
+    """How many git processes, and how long: a process takes 2 ms on Linux and 20 to 50 on
+    Windows, where every bench syncs every two minutes. The time is only printed (at the end of
+    the test run), as it says more about the machine."""
+    started, real = [], subprocess.Popen.__init__
+
+    def popen(self, args, *more, **kw):
+        started.append(args)
+        real(self, args, *more, **kw)
+
+    def sync(repo, what, at_most):
+        del started[:]
+        t = time.perf_counter()
+        res = repo.sync()
+        took = time.perf_counter() - t
+        assert res.ok, res.message
+        record_property("measured", f"a sync {what}: {took:.2f} s, {len(started)} git processes")
+        assert len(started) <= at_most, started
+        return res
+    bare = _bare(tmp_path)
+    notes = {f"docs/{i}.md": f"{i}\n" * 20 for i in range(50)}
+    a, ra = _repo(tmp_path, "A", bare, {"project.json": "{}\n", "docs/both.md": "1\n2\n3\n4\n5\n",
+                                        **notes})
+    assert ra.sync().ok
+    b, rb = _clone(tmp_path, "B", bare)
+    assert rb.sync().ok
+    monkeypatch.setattr(subprocess.Popen, "__init__", popen)
+    sync(rb, "with nothing to do", 14)
+    _write(a, "docs/1.md", "new\n")
+    sync(ra, "that publishes a file", 28)
+    assert sync(rb, "that brings a file", 28).pulled == ["docs/1.md"]
+    _write(a, "docs/both.md", "A\n2\n3\n4\n5\n")
+    assert ra.sync().ok
+    _write(b, "docs/both.md", "1\n2\n3\n4\nB\n")
+    sync(rb, "after which a file has the changes of both sides", 48)
+    assert (b / "docs" / "both.md").read_text(encoding="utf-8") == "A\n2\n3\n4\nB\n"

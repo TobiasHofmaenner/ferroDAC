@@ -1,11 +1,9 @@
 """Files written while a project's git sync runs (DESIGN §8.2, "Written during a sync").
 
-A hub record, a rename, a document or a procedure's plot lands in the folder between
-the sync's commit and its merge; git refuses the merge and the project used to stop
-syncing for five minutes. What was written is committed too now and the merge is done
-again — only for this refusal — and no half-written file goes into the history. The
-write is placed by hooking the repo's own git calls, so nothing here depends on
-timing. Real repos: a bare "hub" and two clones."""
+A hub record, a rename, a document or a procedure's plot lands in the folder at any moment of
+a sync. The merge is computed beside the folder, so it goes on: what was written meanwhile is
+in it, or is merged with it, and nobody hears of it. The write is placed by hooking the steps
+of the sync, so nothing here depends on timing. Real repos: a bare "hub" and two clones."""
 
 import json
 import logging
@@ -15,6 +13,10 @@ import threading
 import time
 
 import pytest
+
+from ferrodac.core import gitnotes
+from ferrodac.core.gitmerge import GitMerge
+from ferrodac.core.gitput import GitPut
 
 LAYOUT = "layouts/Main.json"
 
@@ -43,6 +45,15 @@ def _out(folder, *args):
                           check=True).stdout.decode("utf-8")
 
 
+def _layout(*titles):
+    return json.dumps({"layout": {"panels": [{"id": f"chart-{i}", "kind": "chart", "title": t}
+                                             for i, t in enumerate(titles, 1)]}}, indent=2)
+
+
+def _titles(folder):
+    return [p["title"] for p in json.loads(_read(folder, LAYOUT))["layout"]["panels"]]
+
+
 @pytest.fixture
 def pair(tmp_path):
     """(bench A's folder and repo, colleague B's) — clones of one hub repo."""
@@ -50,8 +61,9 @@ def pair(tmp_path):
     bare = tmp_path / "hub.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
     a = tmp_path / "a"
-    for rel, text in {"project.json": '{"v": 1}\n', LAYOUT: "base\n", "notes.txt": "base\n",
-                      "docs/log.md": "base\n", "other.txt": "base\n"}.items():
+    for rel, text in {"project.json": '{"name": "P"}\n', LAYOUT: _layout("One", "Two"),
+                      "notes.txt": "base\n", "docs/log.md": "one\ntwo\nthree\n",
+                      "other.txt": "base\n"}.items():
         _write(a, rel, text)
     ra = ProjectRepo(str(a))
     ra.set_remote(str(bare))
@@ -61,31 +73,18 @@ def pair(tmp_path):
     return a, ra, b, ProjectRepo(str(b))
 
 
-def _is_merge(args):
-    return "merge" in args and "FETCH_HEAD" in args
+def _before_put(repo, monkeypatch, write):
+    """``write(n)`` just before the n-th merge (from 1) goes into ``repo``'s folder: it is
+    computed by then. Returns the plans."""
+    real, plans = GitPut.put, []
 
-
-def _hook(repo, monkeypatch, before=None, after=None, result=None):
-    """Watch ``repo``'s merges of FETCH_HEAD: ``before(n)`` runs just before the n-th
-    (from 1), ``after(n)`` just after it, ``result(n)`` replaces it with a (returncode,
-    stderr) unless None. Returns the list of the merges' environments."""
-    real, merges = repo._git, []
-
-    def spy(*args, **kw):
-        if not _is_merge(args):
-            return real(*args, **kw)
-        merges.append(kw.get("extra_env") or {})
-        n = len(merges)
-        if before is not None:
-            before(n)
-        fake = result(n) if result is not None else None
-        r = (subprocess.CompletedProcess(args, fake[0], "", fake[1]) if fake
-             else real(*args, **kw))
-        if after is not None:
-            after(n)
-        return r
-    monkeypatch.setattr(repo, "_git", spy)
-    return merges
+    def put(self, plan, insist=False):
+        if self.folder == repo.path:
+            plans.append(plan)
+            write(len(plans))
+        return real(self, plan, insist)
+    monkeypatch.setattr(GitPut, "put", put)
+    return plans
 
 
 def _after_fetch(repo, monkeypatch, write):
@@ -101,309 +100,157 @@ def _after_fetch(repo, monkeypatch, write):
     monkeypatch.setattr(repo, "_remote_op", op)
 
 
-# -- the race, resolved inside the sync --------------------------------------------
+def _whole(folder):
+    """What is in it, without git's own and what a sync has set aside."""
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*")
+            if p.is_file() and p.relative_to(folder).parts[0] not in (".git", "conflicts")}
+
+
+def _same(a, b):
+    """Two benches have the same. (On Windows a file that somebody has written with ``\\n`` comes
+    to the others with ``\\r\\n``, if git is set up as its installer does it.)"""
+    a, b = ({rel: raw.replace(b"\r\n", b"\n") for rel, raw in _whole(x).items()} for x in (a, b))
+    assert a == b
+    return True
+
+
+# -- the write joins the sync ---------------------------------------------------------
+#: (file, the colleague's version, the one written here, what becomes of the two)
 WRITES = {
-    "record": (LAYOUT, "theirs\n", "mine\n"),
-    "rename": ("project.json", '{"v": 2}\n', '{"v": 3}\n'),
-    "channel name": ("source_names.json", '{"names": {"a": "x"}}\n', '{"names": {"a": "y"}}\n'),
-    "document": ("docs/log.md", "base\ntheirs\n", "base\nmine\n"),
-    "procedure output": ("reports/procedures/i/e/plot.svg", "theirs\n", "mine\n"),
+    "record": (LAYOUT, _layout("One", "theirs"), _layout("mine", "Two"), None),
+    "rename": ("project.json", '{"name": "P", "description": "theirs"}', '{"name": "mine"}', None),
+    "channel name": ("source_names.json", '{"names": {"a": "x"}}', '{"names": {"b": "y"}}', None),
+    "document": ("docs/log.md", "by theirs\none\ntwo\nthree\n", "one\ntwo\nthree\nby mine\n",
+                 "by theirs\none\ntwo\nthree\nby mine\n"),
+    "procedure output": ("reports/procedures/i/e/plot.svg", "theirs\n", "mine\n", "mine\n"),
 }
 
 
-@pytest.mark.parametrize("when", ["during the fetch", "as the merge starts"])
+@pytest.mark.parametrize("when", ["during the fetch", "as the merge goes in"])
 @pytest.mark.parametrize("kind", ["fast-forward", "real merge"])
 @pytest.mark.parametrize("what", list(WRITES))
-def test_a_file_written_during_a_sync_joins_it(pair, monkeypatch, caplog, what, kind, when):
-    """Whatever is written, whether git would fast-forward or merge, and wherever in
-    the sync it lands: the sync succeeds, both sides have what was written here, and
-    the log (not the user) hears of the retry. (Old code: "the merge did not
-    complete".)"""
-    rel, theirs, mine = WRITES[what]
+def test_a_file_written_during_a_sync_joins_it(pair, monkeypatch, what, kind, when):
+    """Whatever is written, whether there is something to merge without it, and wherever in the
+    sync it lands: the sync succeeds, and both benches have both changes."""
+    rel, theirs, mine, both = WRITES[what]
     a, ra, b, rb = pair
     _write(b, rel, theirs)
     _write(b, "from_b.txt", "b\n")
-    assert rb.sync().ok
+    with monkeypatch.context() as m:
+        m.setenv("GIT_COMMITTER_DATE", f"{int(time.time()) - 60} +0000")    # (theirs is older)
+        assert rb.sync().ok
     if kind == "real merge":
         _write(a, "other.txt", "changed here\n")
     if when == "during the fetch":
         _after_fetch(ra, monkeypatch, lambda: _write(a, rel, mine))
     else:
-        _hook(ra, monkeypatch, before=lambda n: n == 1 and _write(a, rel, mine))
-    caplog.set_level(logging.INFO, "ferrodac")
+        _before_put(ra, monkeypatch, lambda n: n == 1 and _write(a, rel, mine))
     res = ra.sync()
-    assert res.ok and res.pushed and res.retried == 1 and not res.raced, res
-    assert _read(a, rel) == mine and not ra.in_conflict() and not ra.is_dirty()
-    assert "from_b.txt" in res.pulled                 # what origin brought here …
-    assert rel not in res.pulled and "other.txt" not in res.pulled    # … and only that
-    assert any(rel in r.message and "merging again" in r.getMessage()
-               for r in caplog.records)
-    assert rb.sync().ok and _read(b, rel) == mine
+    assert res.ok and res.pushed and not res.raced, res
+    assert res.retried == (when == "as the merge goes in")
+    assert not ra.is_dirty() and not res.copies and not res.asked
+    assert "from_b.txt" in res.pulled and "other.txt" not in res.pulled
+    if both:
+        assert _read(a, rel) == both
+    for word in ("theirs", "mine", '"x"', '"y"') if both is None else ():
+        assert (word in theirs + mine) == (word in _read(a, rel)), word
+    monkeypatch.undo()
+    assert rb.sync().ok and _same(a, b)
 
 
-def test_a_write_the_merge_does_not_touch_needs_no_retry(pair, monkeypatch):
+def test_a_write_the_merge_does_not_touch_goes_along(pair, monkeypatch):
     a, ra, b, rb = pair
     _write(b, "from_b.txt", "b\n")
     assert rb.sync().ok
     _after_fetch(ra, monkeypatch, lambda: _write(a, "docs/log.md", "mine\n"))
     res = ra.sync()
-    assert res.ok and res.retried == 0 and ra.is_dirty()       # the next sync's
-    assert _read(a, "docs/log.md") == "mine\n"
-
-
-def test_two_writes_in_one_sync_take_two_retries(pair, monkeypatch):
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    merges = _hook(ra, monkeypatch, before=lambda n: n < 3 and _write(a, LAYOUT, f"{n}\n"))
-    res = ra.sync()
-    assert res.ok and res.retried == 2 and len(merges) == 3, res
-    assert rb.sync().ok and _read(b, LAYOUT) == "2\n"
-
-
-def test_gits_own_stash_failing_once_is_retried(pair, monkeypatch):
-    """A real merge runs `git stash create` first, which dies when a file changes
-    while it reads it: seen once in the mixed-fleet tests, exit code 128."""
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    merges = _hook(ra, monkeypatch, result=lambda n: (128, "fatal: stash failed\n")
-                   if n == 1 else None)
-    res = ra.sync()
-    assert res.ok and len(merges) == 2 and _read(a, LAYOUT) == "theirs\n", res
-
-
-# -- telling the race from everything else -------------------------------------------
-@pytest.mark.parametrize("lang", ["de", "fr"])
-def test_the_refusal_is_recognised_in_any_language(pair, monkeypatch, lang):
-    """The merge is asked for in English whatever the PC speaks."""
-    monkeypatch.setenv("LANG", "en_GB.UTF-8")
-    monkeypatch.setenv("LANGUAGE", lang)
-    monkeypatch.setenv("LC_ALL", "en_GB.UTF-8")
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    merges = _hook(ra, monkeypatch, before=lambda n: n == 1 and _write(a, LAYOUT, "mine\n"))
-    assert ra.sync().ok and len(merges) == 2
-    assert all(env.get("LC_ALL") == "C" for env in merges)
-
-
-def test_a_refusal_in_words_nobody_knows_is_told_by_the_changed_file(pair, monkeypatch):
-    """Should git word it differently one day: a plain refusal while a file the merge
-    must write is changed here is this one."""
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-
-    def refuse(n):
-        if n > 1:
-            return None
-        _write(a, LAYOUT, "mine\n")
-        return 1, "Fehler: Ihre lokalen Änderungen würden überschrieben werden\n"
-    _hook(ra, monkeypatch, result=refuse)
-    res = ra.sync()
-    assert res.ok and res.retried == 1 and _read(a, LAYOUT) == "mine\n", res
-
-
-@pytest.mark.parametrize("said, code, names, race", [
-    ("error: Your local changes to the following files would be overwritten by merge:\n"
-     "\tf\nAborting", 1, [], True),
-    ("error: The following untracked working tree files would be overwritten by merge:\n"
-     "\tn\nAborting\nMerge with strategy ort failed.", 2, [], True),
-    ("error: The following untracked working tree files would be removed by merge:", 1, [],
-     True),
-    ("error: Updating the following directories would lose untracked files in them:", 1, [],
-     True),
-    ("error: Entry 'f' not uptodate. Cannot merge.", 128, [], True),
-    ("fatal: stash failed", 128, [], True),
-    # git putting the folder back after its refusal, itself raced (seen in the probes)
-    ("error: Your local changes to the following files would be overwritten by merge:\n"
-     "error: unable to create file f: File exists\nfatal: x", 128, ["f"], True),
-    ("no words at all", 2, ["f"], True),
-    ("no words at all", 2, [], False),
-    # Windows: another program holds the file open; the merge got half way
-    ("error: unable to unlink old 'data.csv': Invalid argument", 1, ["f"], False),
-    ("error: unable to write file f", 1, ["f"], False),
-    ("error: open(\"f\"): Permission denied", 1, ["f"], False),
-    ("error: cannot replace f: Operation not permitted", 1, ["f"], False),
-    # a name this PC cannot create (over 260 characters on Windows): git had written the
-    # other files by then, so those differ from the last commit
-    ("error: unable to create file a/b.svg: File name too long", 1, ["f"], False),
-    ("error: unable to create file a/b.svg: Filename too long\n"
-     "Merge with strategy ort failed.", 2, ["f"], False),
-    ("error: unable to create file a: b.svg: No such file or directory", 1, ["f"], False),
-    ("error: unable to create symlink l: Function not implemented", 1, ["f"], False),
-    ("error: unable to create file f: File exists\n"
-     "error: unable to create file a/b.svg: File name too long", 1, ["f"], False),
-    # … but a record's rename that got there first is a write here
-    ("error: unable to create file f: File exists", 1, ["f"], True),
-    ("error: unable to create file run 3: f: File exists\n"
-     "Merge with strategy ort failed.", 2, ["run 3: f"], True),
-    ("fatal: Unable to create '/p/.git/index.lock': File exists.", 128, ["f"], False),
-    ("error: Unable to create '/p/.git/index.lock': File exists.", 1, ["f"], False),
-    ("fatal: bad object 1234", 128, ["f"], False),
-])
-def test_what_counts_as_written_meanwhile(said, code, names, race):
-    from ferrodac.core.projectgit import ProjectRepo
-    r = subprocess.CompletedProcess([], code, "", said)
-    assert ProjectRepo._refused_for_changes(r, names) is race
-
-
-def test_other_failures_are_not_retried(pair, monkeypatch, tmp_path):
-    """A real conflict, a file another program holds, another git's lock, a repo that
-    is gone: one merge at most, the message as ever, and not "raced"."""
-    a, ra, b, rb = pair
-    _write(b, "notes.txt", "theirs\n")
-    assert rb.sync().ok
-    _write(a, "notes.txt", "mine\n")
-    merges = _hook(ra, monkeypatch)
-    res = ra.sync()
-    assert not res.ok and "both edit notes.txt" in res.message, res
-    assert len(merges) == 1 and not res.raced and res.retried == 0
+    assert res.ok and res.retried == 0 and not ra.is_dirty()
     monkeypatch.undo()
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    for code, said in ((1, "error: unable to unlink old 'notes.txt': Invalid argument"),
-                       (128, "fatal: unable to read tree 1234")):
-        merges = _hook(ra, monkeypatch, result=lambda n, r=(code, said): r)
-        res = ra.sync()
-        assert not res.ok and "the merge did not complete" in res.message, res
-        assert len(merges) == 1 and not res.raced and res.retried == 0
-        monkeypatch.undo()
-    lock = a / ".git" / "index.lock"
-    merges = _hook(ra, monkeypatch, before=lambda n: lock.write_text(""))
+    _before_put(ra, monkeypatch, lambda n: _write(a, "docs/log.md", "mine, later\n"))
+    _write(b, "from_b.txt", "b, again\n")
+    assert rb.sync().ok
+    res = ra.sync()                                             # too late for this one
+    assert res.ok and res.retried == 0 and ra.is_dirty()
+    assert _read(a, "docs/log.md") == "mine, later\n"
+
+
+def test_two_writes_in_one_sync_take_two_retries(pair, monkeypatch, caplog):
+    a, ra, b, rb = pair
+    _write(b, LAYOUT, _layout("One", "theirs"))
+    assert rb.sync().ok
+    plans = _before_put(ra, monkeypatch, lambda n: n < 3 and _write(a, LAYOUT, _layout(f"{n}", "Two")))
     res = ra.sync()
-    lock.unlink()
-    assert not res.ok and not res.raced and len(merges) == 1, res
+    assert res.ok and res.retried == 2 and len(plans) == 3, res
     monkeypatch.undo()
-    ra.set_remote(str(tmp_path / "gone.git"))
-    merges = _hook(ra, monkeypatch)
-    res = ra.sync()
-    assert not res.ok and not res.raced and not merges, res
+    assert rb.sync().ok and _titles(a) == _titles(b) == ["2", "theirs"]
 
 
-def test_a_file_this_pc_cannot_create_is_named_and_not_retried(pair, monkeypatch):
-    """A colleague's file whose path is too long for this PC (over 260 characters on
-    Windows). git writes the other files, then fails: those are not "written here", and
-    the report names the file, at the next sync's real merge too. (They were committed
-    at once as if somebody had written them, and what the user read was "Merge with
-    strategy ort failed.") git's answers as recorded; its half merge is written here."""
+def test_a_folder_that_never_rests_is_synced_too(pair, monkeypatch):
+    """Somebody who drags a slider writes the layout again before every merge. After a few times
+    the merge goes in all the same, and the last edit is merged with it."""
     a, ra, b, rb = pair
-    _write(b, "notes.txt", "theirs\n")
-    _write(b, "reports/long.svg", "plot\n")
+    _write(b, LAYOUT, _layout("One", "theirs"))
     assert rb.sync().ok
-    said = "error: unable to create file reports/long.svg: File name too long\n"
-
-    def fail(n):
-        if n == 1:
-            _write(a, "notes.txt", "theirs\n")
-            return 1, said
-        return 2, said + "Merge with strategy ort failed.\n"
-    merges = _hook(ra, monkeypatch, result=fail)
-    for n in (1, 2):
-        res = ra.sync()
-        assert not res.ok and not res.raced and res.retried == 0 and len(merges) == n, res
-        assert "reports/long.svg: File name too long" in res.message, res
-
-
-def test_a_refusal_with_nothing_written_is_a_failure_not_a_race(pair, monkeypatch):
-    """git keeps refusing and there is nothing to commit in between: something else
-    keeps it from merging. One more try, then today's report (and its back-off)."""
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    head = ra.head()
-    merges = _hook(ra, monkeypatch, result=lambda n: (128, "fatal: stash failed\n"))
+    plans = _before_put(ra, monkeypatch, lambda n: _write(a, LAYOUT, _layout(f"mine {n}", "Two")))
     res = ra.sync()
-    assert not res.ok and not res.raced and len(merges) == 2, res
-    assert "the merge did not complete (fatal: stash failed)" in res.message
-    assert ra.head() == head
-
-
-def test_a_write_after_one_that_git_put_back_is_still_a_race(pair, monkeypatch):
-    """Refusing a real merge, git may put the folder back to the last commit: then the
-    write is gone and there is nothing to commit. The next record is a race again,
-    not "refused twice with nothing written"."""
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    merges = _hook(ra, monkeypatch, before=lambda n: n == 2 and _write(a, LAYOUT, "mine\n"),
-                   result=lambda n: (2, "error: Your local changes to the following files "
-                                        "would be overwritten by merge:\n") if n == 1 else None)
-    res = ra.sync()
-    assert res.ok and res.retried == 2 and len(merges) == 3, res
-    assert _read(a, LAYOUT) == "mine\n"
-
-
-def test_a_file_that_is_always_different_is_a_failure_not_a_race(pair, monkeypatch):
-    """git calls a file changed and `add -A` has nothing to commit for it (two names
-    that differ in case only, on Windows): tried, then reported as ever, and not
-    again every few seconds."""
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    _after_fetch(ra, monkeypatch, lambda: _write(a, LAYOUT, "mine\n"))
-
-    def nothing_to_commit(*_a, **_k):
-        ra.last_error = None
-    monkeypatch.setattr(ra, "commit", nothing_to_commit)
-    res = ra.sync()
-    assert not res.ok and not res.raced and "did not complete" in res.message, res
-    assert _read(a, LAYOUT) == "mine\n"
-
-
-def test_a_folder_that_keeps_changing_gives_up_as_raced(pair, monkeypatch):
-    """Written again before every merge: three retries, then "raced" — the caller runs
-    the sync again in seconds — with nothing lost and no merge left behind."""
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    merges = _hook(ra, monkeypatch, before=lambda n: _write(a, LAYOUT, f"mine {n}\n"))
-    res = ra.sync()
-    assert not res.ok and res.raced and res.retried == 3 and len(merges) == 4, res
-    assert res.message == f"Not synced: {LAYOUT} is still being written here."
-    assert _read(a, LAYOUT) == "mine 4\n" and not ra.in_conflict()
+    assert res.ok and res.pushed and 3 < len(plans) < 8, res
+    assert _titles(a) == [f"mine {len(plans)}", "theirs"] and not ra.is_dirty()
     monkeypatch.undo()
-    assert ra.sync().ok and rb.sync().ok and _read(b, LAYOUT) == "mine 4\n"
+    assert rb.sync().ok and _titles(b) == _titles(a)
 
 
-def _origin_moves_at_the_first_push(ra, rb, b, monkeypatch, rel, text, at_fetch=None):
-    """A's first push is rejected for real: B pushes ``rel`` just before it.
-    ``at_fetch(n)`` runs right after A's n-th fetch."""
-    real, seen = ra._remote_op, {"push": 0, "fetch": 0}
+def test_a_write_at_the_second_merge(pair, monkeypatch):
+    """The push is rejected, because a colleague was faster, and one more file is written before
+    the second merge."""
+    a, ra, b, rb = pair
+    _write(b, "from_b.txt", "1\n")
+    assert rb.sync().ok
+    _write(a, "other.txt", "changed here\n")
+    real, pushes = ra._remote_op, []
 
     def op(*args, **kw):
-        seen[args[0]] += 1
-        if args[0] == "push" and seen["push"] == 1:
-            _write(b, rel, text)
-            assert rb.sync().ok
-        r = real(*args, **kw)
-        if args[0] == "fetch" and at_fetch is not None:
-            at_fetch(seen["fetch"])
-        return r
+        if args[0] == "push":
+            pushes.append(1)
+            if len(pushes) == 1:
+                _write(b, LAYOUT, _layout("One", "theirs"))
+                assert rb.sync().ok
+        return real(*args, **kw)
     monkeypatch.setattr(ra, "_remote_op", op)
+    put = GitPut.put
 
-
-@pytest.mark.parametrize("when", ["during the second fetch", "as the second merge starts"])
-def test_a_write_at_the_second_merge_is_still_a_race(pair, monkeypatch, when):
-    """The first merge needs all three retries, the push is rejected (a colleague was
-    faster) and one more file is written before the second merge: outrun, the caller
-    tries again in seconds. (It was a failure with five minutes of back-off, "Not
-    synced:  is still being written here." or git's own words.)"""
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    fetch = when == "during the second fetch"
-    _hook(ra, monkeypatch, before=lambda n: (n <= 3 or n == 5 and not fetch)
-          and _write(a, LAYOUT, f"mine {n}\n"))
-    _origin_moves_at_the_first_push(
-        ra, rb, b, monkeypatch, LAYOUT, "theirs again\n",
-        at_fetch=lambda n: n == 2 and fetch and _write(a, LAYOUT, "mine, once more\n"))
+    def late(self, plan, insist=False):
+        if len(pushes) == 1 and self.folder == str(a):
+            _write(a, LAYOUT, _layout("mine", "Two"))
+        return put(self, plan, insist)
+    monkeypatch.setattr(GitPut, "put", late)
     res = ra.sync()
-    assert not res.ok and res.raced and res.retried == 3, res
-    assert res.message == f"Not synced: {LAYOUT} is still being written here."
+    assert res.ok and res.pushed and len(pushes) == 2 and _titles(a) == ["mine", "theirs"], res
+    assert sorted(res.pulled) == ["from_b.txt", LAYOUT]
+
+
+def test_others_who_are_faster_every_time(pair, monkeypatch):
+    """Nothing is wrong, so the app tries again in seconds. What was merged is in the folder."""
+    from ferrodac.core import projectgit
+    a, ra, b, rb = pair
+    monkeypatch.setattr(projectgit.time, "sleep", lambda _s: None)
+    _write(a, "other.txt", "changed here\n")
+    real, pushes = ra._remote_op, []
+
+    def op(*args, **kw):
+        if args[0] == "push":
+            pushes.append(1)
+            _write(b, "from_b.txt", f"{len(pushes)}\n")
+            assert rb.sync().ok
+        return real(*args, **kw)
+    monkeypatch.setattr(ra, "_remote_op", op)
+    res = ra.sync()
+    assert not res.ok and res.raced and len(pushes) == projectgit.PUSHES
+    assert res.message == "Not pushed: others were faster every time"
+    assert _read(a, "from_b.txt") == f"{len(pushes) - 1}\n" and res.pulled == ["from_b.txt"]
     monkeypatch.undo()
-    assert ra.sync().ok and rb.sync().ok
-    assert _read(b, LAYOUT) == ("mine, once more\n" if fetch else "mine 5\n")
+    assert ra.sync().ok
+    # the merges that nobody has got are not in the history
+    assert len(_out(a, "log", "--merges", "--format=%H").split()) == 1
 
 
 def test_a_failed_sync_says_what_it_had_merged(pair, monkeypatch):
@@ -424,73 +271,29 @@ def test_a_failed_sync_says_what_it_had_merged(pair, monkeypatch):
     assert not res.ok and res.pulled == ["from_b.txt"], res
 
 
-# -- no half-written file ------------------------------------------------------------
-def _committed(folder, rel):
-    """Every version of ``rel`` in the history."""
-    out = []
-    for sha in _out(folder, "rev-list", "HEAD", "--", rel).split():
-        r = subprocess.run(["git", "-C", str(folder), "cat-file", "blob", f"{sha}:{rel}"],
-                           capture_output=True)
-        out += [r.stdout.decode()] if r.returncode == 0 else []
-    return out
-
-
-def test_the_retry_waits_until_a_file_is_written_to_its_end(pair, monkeypatch):
-    """A colleague's change waits while a file is copied into the folder piece by
-    piece: the retry commits it whole, never a part of it."""
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    parts = [f"part {i}\n" * 50 for i in range(8)]
-    path = a / "docs" / "datasheet.txt"
-    started = threading.Event()
-
-    def copy():
-        with open(path, "w", encoding="utf-8", newline="") as fh:
-            for part in parts:
-                fh.write(part)
-                fh.flush()
-                started.set()
-                time.sleep(0.08)
-    copier = threading.Thread(target=copy)
-
-    def write():
-        _write(a, LAYOUT, "mine\n")
-        copier.start()
-        started.wait(5)
-    _after_fetch(ra, monkeypatch, write)
-    res = ra.sync()
-    copier.join()
-    assert res.ok and res.retried == 1, res
-    assert _committed(a, "docs/datasheet.txt") == ["".join(parts)]
-
-
-def test_a_retry_never_commits_while_a_file_is_still_written(pair, monkeypatch):
+@pytest.mark.parametrize("lang", ["de", "fr"])
+def test_what_the_server_says_is_understood_in_any_language(pair, monkeypatch, tmp_path, lang):
+    """"There is no such branch yet" and "somebody was faster" are asked for in English,
+    whatever the PC speaks. A first sync into an empty repository failed on a German one."""
     from ferrodac.core import projectgit
-    monkeypatch.setattr(projectgit, "SETTLE_MAX_S", 0.4)
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    stop = threading.Event()
+    monkeypatch.setenv("LANG", "en_GB.UTF-8")
+    monkeypatch.setenv("LANGUAGE", lang)
+    monkeypatch.setenv("LC_ALL", "en_GB.UTF-8")
+    real, envs = projectgit.run_hidden, []
 
-    def grow():
-        with open(a / "docs" / "big.txt", "w", encoding="utf-8") as fh:
-            while not stop.wait(0.01):
-                fh.write("x" * 100)
-                fh.flush()
-    writer = threading.Thread(target=grow)
-    _after_fetch(ra, monkeypatch, lambda: (_write(a, LAYOUT, "mine\n"), writer.start()))
-    head = ra.head()
-    try:
-        res = ra.sync()
-    finally:
-        stop.set()
-        writer.join()
-    assert not res.ok and res.raced and "docs/big.txt is still being written" in res.message
-    assert ra.head() == head and _read(a, LAYOUT) == "mine\n"      # nothing committed
-    assert ra.sync().ok
+    def spy(cmd, *a, **kw):
+        if {"fetch", "push"} & set(cmd):
+            envs.append(kw["env"]["LC_ALL"])
+        return real(cmd, *a, **kw)
+    monkeypatch.setattr(projectgit, "run_hidden", spy)
+    a, ra, _b, _rb = pair
+    bare = tmp_path / "empty.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    ra.set_remote(str(bare))
+    assert ra.sync().message == "Pushed." and envs == ["C", "C"]
 
 
+# -- what a commit takes ----------------------------------------------------------------
 def _on_add(repo, monkeypatch, act):
     """``act(n)`` around the n-th `git add -A`: before it returns; may raise."""
     real, adds = repo._git, []
@@ -591,94 +394,61 @@ def test_a_large_file_still_being_written_is_staged_once(pair, monkeypatch):
     assert _out(a, "show", f"HEAD:{csv}") == _read(a, csv)
 
 
-# -- a file written during the merge itself ------------------------------------------
-def _colleague_and(pair, kind):
-    """The colleague changed the layout and ``a slow.txt``; ``real merge``: something else
-    was committed here as well."""
+# -- a file written while the merge goes in --------------------------------------------
+@pytest.mark.parametrize("kind", ["fast-forward", "real merge"])
+@pytest.mark.parametrize("how", ["sync", "pull"])
+def test_a_record_written_while_a_merge_goes_in_is_not_lost(pair, monkeypatch, how, kind):
+    """The hub's next record arrives when the merge has begun to go in, and is put into the
+    folder by a worker. git's own merge overwrote it: the sync was fine, the record was noted as
+    taken in, and its content was gone."""
+    from ferrodac.core.projectlock import project_lock
+    from ferrodac.core.projects import put_file
     a, ra, b, rb = pair
-    _write(a, "a slow.txt", "base\n")
-    assert ra.sync().ok and rb.sync().ok
-    _write(b, LAYOUT, "theirs\n")
+    _write(b, LAYOUT, _layout("One", "theirs"))
     _write(b, "a slow.txt", "theirs\n")
     assert rb.sync().ok
     if kind == "real merge":
         _write(a, "other.txt", "changed here\n")
         assert ra.commit("mine")
 
-
-def _git_pauses_in_its_merge(folder):
-    """git stops for a moment when it writes ``a slow.txt``: it has looked at every file
-    by then, and the layout, the next one, is not written yet. Whatever is written into
-    the layout now, git overwrites without a word. Returns the file it makes there."""
-    _out(folder, "config", "filter.slow.smudge", "touch .git/merging; sleep 0.4; cat")
-    _write(folder, ".git/info/attributes", '"a slow.txt" filter=slow\n')
-    return folder / ".git" / "merging"
-
-
-@pytest.mark.parametrize("kind", ["fast-forward", "real merge"])
-@pytest.mark.parametrize("how", ["sync", "pull"])
-def test_a_record_written_while_git_merges_is_not_lost(pair, how, kind):
-    """The hub's next record arrives when git has begun to merge, and is put into the
-    folder by a worker. git overwrote it: the sync was fine, the record was noted as taken
-    in, and its content was gone. Now it waits for the end of the merge."""
-    from ferrodac.core.projectlock import project_lock
-    from ferrodac.core.projects import put_file
-    a, ra, b, rb = pair
-    _colleague_and(pair, kind)
-    merging = _git_pauses_in_its_merge(a)
-    seen = []
-
     def record():
-        end = time.monotonic() + 30
-        while not merging.exists() and time.monotonic() < end:
-            time.sleep(0.002)
-        seen.append(merging.exists())
         with project_lock(str(a)).hold("record 2", timeout=30):
-            put_file(str(a / LAYOUT), b"record 2\n")
-    worker = threading.Thread(target=record)
-    worker.start()
-    ok, msg = (lambda r: (r.ok, r.message))(ra.sync()) if how == "sync" else ra.pull()
-    worker.join()
-    assert ok and seen == [True], msg
-    assert _read(a, LAYOUT) == "record 2\n" and _read(a, "a slow.txt") == "theirs\n"
-    assert ra.sync().ok and rb.sync().ok and _read(b, LAYOUT) == "record 2\n"
+            put_file(str(a / LAYOUT), _layout("record 2", "Two").encode())
+
+    def step(name):
+        if name == "journal written":
+            worker = threading.Thread(target=record)
+            worker.start()
+            worker.join()
+    monkeypatch.setattr(GitPut, "probe", staticmethod(step))
+    res = ra.sync() if how == "sync" else ra.pull()
+    assert res.ok, res
+    monkeypatch.undo()
+    assert _titles(a) == ["record 2", "theirs"] and _read(a, "a slow.txt") == "theirs\n"
+    assert ra.sync().ok and rb.sync().ok and _titles(b) == ["record 2", "theirs"]
 
 
-def test_the_first_merge_into_an_empty_folder_is_locked_too(pair, tmp_path):
+def test_the_first_sync_of_an_empty_folder(pair, tmp_path):
     from ferrodac.core.projectgit import ProjectRepo
-    from ferrodac.core.projectlock import LockTimeout, project_lock
+    a, ra, _b, _rb = pair
     c = tmp_path / "c"
     rc = ProjectRepo(str(c))
     rc.set_remote(str(tmp_path / "hub.git"))
-    merging, held = _git_pauses_in_its_merge(c), []
-    a, ra, _b, _rb = pair
-    _write(a, "a slow.txt", "1\n")
-    assert ra.sync().ok
-
-    def look():
-        while not merging.exists():
-            time.sleep(0.002)
-        try:
-            with project_lock(str(c)).hold("look", timeout=0):
-                held.append(False)
-        except LockTimeout:
-            held.append(True)
-    worker = threading.Thread(target=look, daemon=True)
-    worker.start()
     res = rc.sync()
-    worker.join(20)
-    assert res.ok and held == [True] and "a slow.txt" in res.pulled, res
+    assert res.ok and LAYOUT in res.pulled and not res.copies, res
     assert rc.head() == ra.head() and rc.current_branch() == "main" and not rc.is_dirty()
+    assert _same(a, c)
 
 
 @pytest.mark.parametrize("how", ["sync", "pull"])
-def test_nobody_waits_for_the_network_or_for_a_quiet_folder(pair, monkeypatch, how):
-    """The folder is free while git talks to the server, and while a sync waits for a file
-    to be written to its end: whoever writes it may want the folder."""
+def test_nobody_waits_for_the_network_or_while_a_merge_is_computed(pair, monkeypatch, how):
+    """The folder is free while git talks to the server, and while it merges: whoever writes
+    a file, the user interface first of all, does not wait for that."""
     from ferrodac.core.projectlock import project_lock
     a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
+    _write(b, LAYOUT, _layout("One", "theirs"))
     assert rb.sync().ok
+    _write(a, "other.txt", "changed here\n")
     asked = []
 
     def ask(what):
@@ -688,36 +458,18 @@ def test_nobody_waits_for_the_network_or_for_a_quiet_folder(pair, monkeypatch, h
         t = threading.Thread(target=take)
         t.start()
         t.join()
-    op, settle = ra._remote_op, ra._settle
+    op, plan = ra._remote_op, GitMerge.plan
     monkeypatch.setattr(ra, "_remote_op", lambda *args, **kw: (ask(args[0]), op(*args, **kw))[1])
-    monkeypatch.setattr(ra, "_settle", lambda: (ask("quiet"), settle())[1])
-    _hook(ra, monkeypatch, before=lambda n: n == 1 and _write(a, LAYOUT, "mine\n"))
-    if how == "sync":
-        assert ra.sync().ok and asked == ["fetch", "quiet", "push"]
-    else:
-        assert not ra.pull(recommit="Before pull")[0]         # both changed the layout
-        assert asked == ["fetch", "quiet"] and _read(a, LAYOUT) == "mine\n"
+    monkeypatch.setattr(GitMerge, "plan", lambda *args: (ask("merge"), plan(*args))[1])
+    assert getattr(ra, how)().ok
+    assert asked == ["fetch", "merge", "push"][:3 if how == "sync" else 2]
 
 
-def test_a_record_written_while_a_conflict_is_resolved_is_kept(pair, monkeypatch):
-    """The merge conflicts on a record's layout (keep ours); the next record rewrites
-    the file before "ours" is put back. Old code put the committed copy over it: the
-    colleague's last edit was gone here, with the record noted as taken in."""
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    _write(a, LAYOUT, "record 1\n")
-    _hook(ra, monkeypatch, after=lambda n: _write(a, LAYOUT, "record 2\n"))
-    res = ra.sync()
-    assert res.ok and "kept this copy" in res.message, res
-    assert _read(a, LAYOUT) == "record 2\n"
-    assert rb.sync().ok and _read(b, LAYOUT) == "record 2\n"
-
-
+# -- both have changed a file that is no document of ferroDAC's ----------------------------
 @pytest.mark.parametrize("crlf", ["true", "input", "false"])
-def test_keep_ours_never_commits_conflict_markers(pair, monkeypatch, git_isolated, crlf):
-    """Line endings (Windows' core.autocrlf, a CRLF file in the history) make a file
-    compare unequal that nobody touched: ours is kept then too, never git's markers."""
+def test_no_file_ever_has_conflict_markers(pair, git_isolated, crlf):
+    """Line endings (Windows' core.autocrlf, a CRLF file in the history) make a file compare
+    unequal that nobody touched. This PC's version stays, the other one is beside it."""
     a, ra, b, rb = pair
     (b / "README.md").write_bytes(b"one\r\ntwo\r\n")
     assert rb.sync().ok and ra.sync().ok
@@ -726,27 +478,44 @@ def test_keep_ours_never_commits_conflict_markers(pair, monkeypatch, git_isolate
     assert rb.sync().ok
     (a / "README.md").write_bytes(b"one\r\nmine\r\n")
     res = ra.sync()
-    assert res.ok and "kept this copy" in res.message, res
+    [(rel, copy, _whose)] = res.copies
+    assert res.ok and rel == "README.md", res
     assert (a / "README.md").read_bytes().split() == [b"one", b"mine"]
+    assert (a / copy).read_bytes().split() == [b"one", b"theirs"]
     assert _out(a, "show", "HEAD:README.md").split() == ["one", "mine"]
     assert not ra.is_dirty()
 
 
-def test_a_file_with_conflict_markers_is_never_taken_for_an_edit(pair, monkeypatch):
-    """Should a filter make the file compare unequal to what git says it wrote."""
+@pytest.mark.parametrize("crlf", ["true", "input", "false"])
+def test_a_file_that_git_has_with_windows_line_ends_is_no_edit(pair, git_isolated, crlf):
+    """Python's csv module writes them on every system. Nobody here has touched these files, so
+    what the colleague makes of them, or that he deletes them, is what everybody has."""
     a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
+    names = ("procedures/bake.py", "reports/procedures/bake/result.csv", "data/run.csv",
+             "docs/bake.md", LAYOUT)
+    old, new = ({rel: (_layout(t) if rel == LAYOUT else f"# {t}\n\nT = 200\n").replace("\n", "\r\n")
+                 for rel in names} for t in ("old", "new"))
+    gone = [rel.replace(".", "-2.") for rel in names]
+    for rel, two in zip(names, gone, strict=True):
+        _write(b, rel, old[rel])
+        _write(b, two, old[rel])
     assert rb.sync().ok
-    _write(a, LAYOUT, "mine\n")
-    real = ra._as_written
-    monkeypatch.setattr(ra, "_as_written", lambda blob: (
-        b"something else\n" if blob.startswith("AUTO_MERGE") else real(blob)))
-    assert ra.sync().ok
-    assert _read(a, LAYOUT) == "mine\n" and _out(a, "show", f"HEAD:{LAYOUT}") == "mine\n"
+    git_isolated.write_text(f"[core]\n\tautocrlf = {crlf}\n")
+    assert ra.sync().ok and not ra.is_dirty()
+    git_isolated.write_text("[core]\n\tautocrlf = false\n")
+    for rel, two in zip(names, gone, strict=True):
+        _write(b, rel, new[rel])
+        _put(b, two, None)
+    assert rb.sync().ok
+    git_isolated.write_text(f"[core]\n\tautocrlf = {crlf}\n")
+    res, head = ra.sync(), rb.head()
+    assert res.ok and not (res.retried or res.merged_again or res.copies), res
+    assert ra.head() == head and not ra.is_dirty()
+    for rel, two in zip(names, gone, strict=True):
+        assert (a / rel).read_bytes() == new[rel].encode() and not (a / two).exists(), rel
 
 
-# -- a write next to a real conflict: the merge is undone, the write stays ---------------
-# what the file is: (in the last common commit, ours, theirs, written after the merge)
+# what the file is: (in the last common commit, ours, theirs, written as the merge goes in)
 BESIDE = {
     "theirs changed it": ("base\n", "base\n", "theirs\n", "late\n"),
     "both changed it": ("base\n", "mine\n", "theirs\n", "late\n"),
@@ -764,16 +533,19 @@ def _put(folder, rel, text):
     if text is not None:
         _write(folder, rel, text)
     elif (folder / rel).exists():
+        gitnotes.deleted(str(folder), rel)              # as the app does
         (folder / rel).unlink()
 
 
-def _get(folder, rel):
-    return _read(folder, rel) if (folder / rel).exists() else None
-
-
-def _conflict_beside(pair, rel, base, ours, theirs):
-    """Both sides edit notes.txt (a real conflict) and have ``rel`` as given."""
+@pytest.mark.parametrize("how", ["sync", "pull"])
+@pytest.mark.parametrize("what", list(BESIDE))
+def test_a_write_as_a_merge_with_a_conflict_goes_in(pair, monkeypatch, what, how):
+    """Both sides edit notes.txt, and a table is written just before the result is put into the
+    folder. The write stays, and what the colleague had made of the table is in a copy. (The
+    sync used to stop there: with the merge undone, or half in the folder.)"""
+    base, ours, theirs, late = BESIDE[what]
     a, ra, b, rb = pair
+    rel = "data/Übersicht [1].csv"                      # (git quotes such names in its lists)
     _put(a, rel, base)
     assert ra.sync().ok and rb.sync().ok
     _put(b, rel, theirs)
@@ -781,204 +553,55 @@ def _conflict_beside(pair, rel, base, ours, theirs):
     assert rb.sync().ok
     _put(a, rel, ours)
     _write(a, "notes.txt", "mine\n")
-
-
-@pytest.mark.parametrize("how", ["sync", "pull"])
-@pytest.mark.parametrize("what", list(BESIDE))
-def test_a_write_next_to_a_conflict_leaves_no_merge_behind(pair, monkeypatch, what, how):
-    """A record between the merge and its undo: git refused the undo, the folder stayed
-    mid-merge with conflict markers in the user's notes, and every later sync and
-    commit was refused until somebody used git by hand. Written on a file that itself
-    conflicts, the undo threw the write away. Now: undone, the write stays."""
-    rel = "layouts/Main [1].json"
-    base, ours, theirs, late = BESIDE[what]
-    _conflict_beside(pair, rel, base, ours, theirs)
-    a, ra, b, rb = pair
-    _hook(ra, monkeypatch, after=lambda n: _put(a, rel, late))
-    if how == "sync":
-        res = ra.sync()
-        ok, msg = res.ok, res.message
-    else:
-        assert ra.commit("Before pull")
-        ok, msg = ra.pull(recommit="Before pull")
-    assert not ok and "notes.txt" in msg and "Nothing was changed" in msg, msg
-    assert not ra.in_conflict() and _read(a, "notes.txt") == "mine\n"
-    assert _get(a, rel) == late
+    _before_put(ra, monkeypatch, lambda n: _put(a, rel, late))
+    res = getattr(ra, how)()
     monkeypatch.undo()
-    _write(a, "notes.txt", "theirs\n")                   # the user settles it: both agree
-    assert ra.sync().ok and rb.sync().ok and _get(b, rel) == late
-
-
-def test_a_write_next_to_a_conflict_is_kept_whatever_its_name(pair, monkeypatch):
-    """git quotes such names in its plain listings."""
-    a, ra, _b, _rb = pair
-    rel = "layouts/Übersicht 3.json"
-    _conflict_beside(pair, rel, "base\n", "mine\n", "theirs\n")
-    _hook(ra, monkeypatch, after=lambda n: _write(a, rel, "late\n"))
-    assert not ra.sync().ok and not ra.in_conflict()
-    assert _read(a, rel) == "late\n" and _read(a, "notes.txt") == "mine\n"
-
-
-def test_a_write_during_the_undo_is_kept_too(pair, monkeypatch):
-    """Written again when everything is staged for the undo, just before git runs it, on
-    a file that conflicts and on one that does not: git refuses, and it is done again."""
-    _conflict_beside(pair, LAYOUT, "base\n", "mine\n", "theirs\n")
-    a, ra, b, rb = pair
-    _write(b, "project.json", '{"v": 2}\n')
-    assert rb.sync().ok
-    real, aborts = ra._git, []
-
-    def spy(*args, **kw):
-        if "--abort" in args:
-            aborts.append(1)
-            if len(aborts) < 3:
-                _write(a, LAYOUT, f"late {len(aborts)}\n")
-                _write(a, "project.json", f'{{"late": {len(aborts)}}}\n')
-        return real(*args, **kw)
-    monkeypatch.setattr(ra, "_git", spy)
-    res = ra.sync()
-    assert not res.ok and len(aborts) == 3 and not ra.in_conflict(), res
-    assert _read(a, LAYOUT) == "late 2\n" and _read(a, "project.json") == '{"late": 2}\n'
+    assert res.ok and not ra.in_conflict(), res
     assert _read(a, "notes.txt") == "mine\n"
+    copies = {p.read_text() for p in (a / "conflicts").rglob("*") if p.is_file()}
+    assert "theirs\n" in copies                         # that of notes.txt, at least
+    now = _read(a, rel) if (a / rel).exists() else None
+    if late:
+        assert now == late
+        if theirs == "theirs\n":
+            assert sum(rel == r for r, *_ in res.copies) >= 1, res.copies
+    else:                       # deleted, as a colleague's new version came: it is there again
+        assert now in ("theirs\n", None)
+    assert ra.sync().ok and rb.sync().ok and _same(a, b)
 
 
-def test_a_merge_that_cannot_be_undone_is_left_as_a_conflict(pair, monkeypatch):
-    """git keeps refusing (a file another program holds open): reported as ever, and the
-    files still conflict in the index, so a commit by hand cannot take the markers."""
-    _conflict_beside(pair, LAYOUT, "base\n", "mine\n", "theirs\n")
-    from ferrodac.core import projectgit
-    monkeypatch.setattr(projectgit, "SETTLE_QUIET_S", 0.0)
-    a, ra, _b, _rb = pair
-    real = ra._git
-    monkeypatch.setattr(ra, "_git", lambda *args, **kw: (
-        subprocess.CompletedProcess(args, 128, "", "error: unable to unlink old")
-        if "--abort" in args else real(*args, **kw)))
-    res = ra.sync()
-    assert not res.ok and "could not be undone automatically" in res.message, res
-    assert sorted(ra.conflicted_files()) == [LAYOUT, "notes.txt"]
-    monkeypatch.undo()
-    _out(a, "merge", "--abort")
-    assert _read(a, "notes.txt") == "mine\n" and _read(a, LAYOUT) == "mine\n"
-
-
-@pytest.mark.parametrize("crlf", ["true", "input", "false"])
+# -- a merge that fails ------------------------------------------------------------------
 @pytest.mark.parametrize("how", ["sync", "pull"])
-def test_an_undo_with_nothing_written_restores_the_last_commit(pair, git_isolated, how, crlf):
-    """Every kind of conflict and of merged file, with Windows' line endings too: after
-    the undo the folder is what `merge --abort` alone makes of it, nothing "put back"."""
+@pytest.mark.parametrize("where", ["plan", "put"])
+def test_a_merge_that_fails_changes_nothing(pair, monkeypatch, how, where):
+    """There is nothing to undo: the folder, the branch and git's index are as they were, and
+    the next sync does it."""
     a, ra, b, rb = pair
-    lines = "".join(f"line {i}\n" for i in range(40))
-    for rel in ("moved.txt", "docs/gone.txt", "docs/ours_gone.txt", "merged.txt"):
-        _write(a, rel, lines + rel)
-    (a / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
-    (a / "blob.bin").write_bytes(bytes(range(256)))
-    assert ra.sync().ok and rb.sync().ok
-    git_isolated.write_text(f"[core]\n\tautocrlf = {crlf}\n")
-    for folder, who in ((b, "theirs"), (a, "mine")):
-        _write(folder, "notes.txt", f"{who}\n")
-        _write(folder, "docs/both new.txt", f"{who}\n")
-        (folder / "crlf.txt").write_bytes(b"one\r\n" + who.encode() + b"\r\n")
-        (folder / "blob.bin").write_bytes(bytes(range(255)) + who.encode())
-        os.rename(folder / "moved.txt", folder / f"moved by {who}.txt")
-    _write(b, "merged.txt", "theirs\n" + lines + "merged.txt")
-    _write(a, "merged.txt", lines + "merged.txt mine\n")
-    _write(b, "docs/from_b.txt", "b\n")
-    (b / "docs/gone.txt").unlink()
-    _write(a, "docs/gone.txt", "mine\n")
-    _write(b, "docs/ours_gone.txt", "theirs\n")
-    (a / "docs/ours_gone.txt").unlink()
+    _write(b, LAYOUT, _layout("One", "theirs"))
     assert rb.sync().ok
+    _write(a, "other.txt", "changed here\n")
     assert ra.commit("mine")
 
-    def files():
-        return {str(p.relative_to(a)): p.read_bytes() for p in a.rglob("*")
-                if p.is_file() and ".git" not in p.parts}
-    here, head = files(), ra.head()
-    ok = ra.sync().ok if how == "sync" else ra.pull()[0]
-    assert not ok and not ra.in_conflict() and ra.head() == head and not ra.is_dirty()
-    now = files()
-    if crlf != "false":                                 # git's own conversion of a checkout
-        now, here = ({k: v.replace(b"\r\n", b"\n") for k, v in d.items()} for d in (now, here))
-    assert now == here
-
-
-# -- History > Pull --------------------------------------------------------------------
-@pytest.mark.parametrize("kind", ["fast-forward", "real merge"])
-def test_pull_merges_again_what_was_written_since_the_commit(pair, monkeypatch, kind):
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    _write(b, "from_b.txt", "b\n")
-    assert rb.sync().ok
-    if kind == "real merge":
-        _write(a, "other.txt", "changed here\n")
-    real, done = ra._remote_op, []
-
-    def op(*args, **kw):
-        if args[0] == "fetch" and not done:
-            done.append(1)
-            _write(a, "source_names.json", "{}\n")          # not in the way
-            _write(a, "from_b.txt", "written here\n")       # in the way, both new
-        return real(*args, **kw)
-    monkeypatch.setattr(ra, "_remote_op", op)
-    ra.commit("Before pull")
-    ok, msg = ra.pull()                                      # a caller that commits nothing
-    assert not ok and "would be overwritten" in msg and not ra.in_conflict()
-    done.clear()
-    os.remove(a / "from_b.txt")
-    ok, msg = ra.pull(recommit="Before pull", author=("Ada", "ada@example.com"))
-    # both sides added the file: a real conflict, reported as ever and undone
-    assert not ok and "both edit from_b.txt" in msg, msg
-    assert _read(a, "from_b.txt") == "written here\n" and not ra.in_conflict()
-
-
-@pytest.mark.parametrize("kind", ["fast-forward", "real merge"])
-def test_pull_succeeds_after_a_write_in_the_middle(pair, monkeypatch, kind):
-    a, ra, b, rb = pair
-    _write(b, "notes.txt", "base\ntheirs\n")
-    assert rb.sync().ok
-    if kind == "real merge":
-        _write(a, "other.txt", "changed here\n")
-    real, done = ra._remote_op, []
-
-    def op(*args, **kw):
-        if args[0] == "fetch" and not done:
-            done.append(1)
-            _write(a, "notes.txt", "base\ntheirs\n")        # the same edit, made here too
-        return real(*args, **kw)
-    monkeypatch.setattr(ra, "_remote_op", op)
-    ra.commit("Before pull")
-    ok, msg = ra.pull(recommit="Before pull", author=("Ada", "ada@example.com"))
-    assert ok and not ra.in_conflict() and not ra.is_dirty(), msg
-    assert "stopped before committing" not in msg
-    assert "ferroDAC-Version:" in _out(a, "log", "-1", "--format=%B")
-    assert "Ada" in _out(a, "log", "--format=%an %s")
-
-
-def test_pull_says_when_the_folder_keeps_changing(pair, monkeypatch):
-    a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
-    assert rb.sync().ok
-    real, done = ra._remote_op, []
-
-    def op(*args, **kw):
-        if args[0] == "fetch" and not done:
-            done.append(1)
-            _write(a, LAYOUT, "mine 0\n")
-        return real(*args, **kw)
-    monkeypatch.setattr(ra, "_remote_op", op)
-    _hook(ra, monkeypatch, before=lambda n: _write(a, LAYOUT, f"mine {n}\n"))
-    ok, msg = ra.pull(recommit="Before pull")
-    assert not ok and msg == f"Not pulled: {LAYOUT} is still being written here."
-    assert _read(a, LAYOUT) == "mine 3\n" and not ra.in_conflict()
+    def fail(*_a, **_kw):
+        raise OSError(28, "No space left on device", str(a))
+    monkeypatch.setattr(*{"plan": (GitMerge, "plan", fail),
+                          "put": (GitPut, "_write_new", fail)}[where])
+    before, head = _whole(a), ra.head()
+    res = getattr(ra, how)()
+    assert not res.ok and "No space left on device" in res.message and not res.raced, res
+    assert _whole(a) == before and ra.head() == head and not ra.is_dirty()
+    assert os.listdir(a / ".git" / "ferrodac") in ([], ["deleted"])
+    monkeypatch.undo()
+    assert ra.sync().ok and _titles(a) == ["One", "theirs"]
 
 
 @pytest.mark.parametrize("how", ["pull", "first sync"])
 def test_a_merge_that_is_stopped_leaves_no_lock_behind(pair, tmp_path, monkeypatch, how):
-    """Its time is up: the killed git leaves its index.lock, and then neither the undo nor
-    a commit works for the 15 minutes until such a lock counts as stale."""
+    """Its time is up: the killed git leaves its index.lock, and then no commit works for the
+    15 minutes until such a lock counts as stale."""
     from ferrodac.core.projectgit import ProjectRepo
     a, ra, b, rb = pair
-    _write(b, LAYOUT, "theirs\n")
+    _write(b, LAYOUT, _layout("One", "theirs"))
     assert rb.sync().ok
     if how == "first sync":
         a = tmp_path / "c"
@@ -989,11 +612,41 @@ def test_a_merge_that_is_stopped_leaves_no_lock_behind(pair, tmp_path, monkeypat
     def stopped(_n):
         lock.write_text("")
         raise subprocess.TimeoutExpired("git", 120)
-    _hook(ra, monkeypatch, before=stopped)
-    ok, msg = ra.pull() if how == "pull" else (lambda r: (r.ok, r.message))(ra.sync())
-    assert not ok and "timed out after 120 s" in msg and not lock.exists(), msg
+    _before_put(ra, monkeypatch, stopped)
+    res = ra.pull() if how == "pull" else ra.sync()
+    assert not res.ok and "timed out after 120 s" in res.message and not lock.exists(), res
     monkeypatch.undo()
-    assert ra.sync().ok and _read(a, LAYOUT) == "theirs\n"
+    assert ra.sync().ok and _titles(a) == ["One", "theirs"]
+
+
+# -- History > Pull --------------------------------------------------------------------
+@pytest.mark.parametrize("kind", ["fast-forward", "real merge"])
+def test_pull_takes_in_what_was_written_since_it_began(pair, monkeypatch, kind, caplog):
+    """A pull is a sync without the push. What is written meanwhile is committed too, by the
+    same author."""
+    a, ra, b, rb = pair
+    _write(b, LAYOUT, _layout("One", "theirs"))
+    _write(b, "from_b.txt", "b\n")
+    assert rb.sync().ok
+    if kind == "real merge":
+        _write(a, "other.txt", "changed here\n")
+
+    def write():
+        _write(a, "source_names.json", "{}\n")
+        _write(a, "from_b.txt", "written here\n")       # both new
+    _after_fetch(ra, monkeypatch, write)
+    caplog.set_level(logging.INFO, "ferrodac")
+    head = _out(b, "rev-parse", "origin/main")
+    res = ra.pull(author=("Ada", "ada@example.com"), message="Before pull")
+    assert res.ok and not res.pushed and not ra.is_dirty(), res
+    assert _titles(a) == ["One", "theirs"] and _read(a, "from_b.txt") == "written here\n"
+    [(rel, copy, _whose)] = res.copies
+    assert rel == "from_b.txt" and _read(a, copy) == "b\n"
+    assert "ferroDAC-Version:" in _out(a, "log", "-1", "--format=%B")
+    assert set(_out(a, "log", "-2", "--first-parent", "--format=%an").split()) == {"Ada"}
+    assert "Before pull" in _out(a, "log", "--format=%s")
+    _out(b, "fetch", "-q")
+    assert _out(b, "rev-parse", "origin/main") == head       # nothing was published
 
 
 # -- the record's layouts are written whole ---------------------------------------------

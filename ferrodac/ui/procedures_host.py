@@ -45,7 +45,6 @@ from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — 
 from qtpy.QtWidgets import QMessageBox
 
 from ..core import units
-from ..core.channelcolors import merge3             # (key by key, whatever the values)
 from ..core.projectlock import project_lock
 from ..core.reserved import (READ_ONLY_TAG, RESERVED_KIND, is_reserved_project_id,
                              is_reserved_tag, is_reserved_tag_kind, lab_refusal)
@@ -85,6 +84,7 @@ STATUS_COLOR = {
 }
 
 _CLOSED = object()           # a bridged call that found the host shut down
+_NONE = object()             # _by_key: no such key
 
 
 class WaitTimeout(ProcedureError):
@@ -114,6 +114,18 @@ def status_color(status) -> str:
         return STATUS_COLOR[Status(status)]
     except ValueError:
         return "#6b7382"
+
+
+def _by_key(base: dict, ours: dict, theirs: dict) -> dict:
+    """Three versions of a dict -> one: each key from the side that has changed it since
+    ``base``, ours if both have."""
+    out = {}
+    for key in {**base, **ours, **theirs}:
+        b, o, t = (side.get(key, _NONE) for side in (base, ours, theirs))
+        value = t if o == b else o
+        if value is not _NONE:
+            out[key] = value
+    return out
 
 
 def normalise_watch(watch):
@@ -360,8 +372,8 @@ class ProcedureHost(QObject):
             mine, was = ours.pop(pid, None), last.get(pid, {})
             if mine is not None:
                 theirs = {**raw, **self._clean_entry(raw, [])}
-                raw = {**merge3(was, mine, theirs),
-                       **{k: merge3(was.get(k, {}), mine[k], theirs[k])
+                raw = {**_by_key(was, mine, theirs),
+                       **{k: _by_key(was.get(k, {}), mine[k], theirs[k])
                           for k in ("params", "bindings")}}
             elif was:
                 continue                      # removed here

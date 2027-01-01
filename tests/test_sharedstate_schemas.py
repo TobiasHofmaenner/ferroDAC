@@ -32,7 +32,7 @@ from sharedstate_files import (
     panel,
 )
 
-from ferrodac.core import arrangement, channelcolors
+from ferrodac.core import arrangement
 from ferrodac.core.sharedstate import follow_ids, merge_file, schema_layout, schema_project
 from ferrodac.core.sharedstate.schema_procedures import to_switch_off
 from ferrodac.core.sharedstate.types import MISSING, REST, Record, Silent, Value
@@ -399,7 +399,7 @@ def test_colours_merge_as_since_1_4_3_and_never_ask():
     base, ours, theirs = ({CH1: a, CH2: b} for a, b in (
         ("#111111", "#222222"), ("#111111", "#333333"), ("#444444", "#222222")))
     got = merged(*({"colors": c} for c in (base, ours, theirs)), relpath="source_colors.json")
-    assert got["colors"] == channelcolors.merge3(base, ours, theirs)
+    assert got["colors"] == {CH1: "#444444", CH2: "#333333"}
     both = merged({"colors": base}, {"colors": {**base, CH1: "#aa0000"}},
                   {"colors": {**base, CH1: "#bb0000"}}, relpath="source_colors.json")
     assert both["colors"][CH1] == "#bb0000" and not asked(both)
