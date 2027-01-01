@@ -202,7 +202,7 @@ def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: tuple,
     """The new ids of the items of the base, of the older side and of the newer side;
     ``docs`` and ``marks`` (conflicts.py) in this order. ``sides``: the two ``Side``
     (merge3.py). And the places of the items that both sides have and the base has not,
-    though they are older than the base (``_is_older``)."""
+    though they are older than the base."""
     out = renumbered(schema, docs, sides)
     if any(out):
         docs = tuple(follow(schema, d, names) for d, names in zip(docs, out, strict=True))
@@ -213,9 +213,13 @@ def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: tuple,
         ids = [i for i in o if i in n and i not in b]
         when = [_added(node, path, side) for side in sides] if ids else ()
         both += [(path, node, i, [w.get(i, []) for w in when]) for i in ids]
-    older = {conflicts.place(path, i) for path, _, i, added in both if all(
-        _is_older(i, m, conflicts.place(path, i), side, when)
-        for m, side, when in zip(marks[1:], sides, added, strict=True))}
+    older = set()
+    for path, _, i, added in both:
+        at = conflicts.place(path, i)
+        asked = [_was_deleted(m, at) for m in marks[1:]]
+        if all(says or _has_not_added(i, side, when, any(asked))
+               for says, side, when in zip(asked, sides, added, strict=True)):
+            older.add(at)
     twice = [(path, node, i, added) for path, node, i, added in both
              if not is_unique(i) and conflicts.place(path, i) not in older]
     if not twice:
@@ -257,13 +261,20 @@ def _added(node: Keyed, path: tuple, side: Any) -> dict:
     return out
 
 
-def _is_older(item_id: str, marks: dict, place: str, side: Any, added: list) -> bool:
-    """Whether an item that is not in the base is older than the base all the same: a
-    third side deleted it, and this one asks whether to keep it, or has answered that, or
-    never added it. (One with a new id was added under another.)"""
-    return (bool(side.changes) and not added and not is_unique(item_id)) or \
-        place in marks and any(
+def _was_deleted(marks: dict, place: str) -> bool:
+    """Whether a side asks if the item is to stay, or has the answer that it does: it is older
+    than the base then, even when that has none. A third side had deleted it."""
+    return place in marks and any(
         c.value in (MISSING, conflicts.KEPT) for c in marks[place].claims.values())
+
+
+def _has_not_added(item_id: str, side: Any, added: list, asked: bool) -> bool:
+    """Whether a side has the item from before, though the base has none: its history says so;
+    or, when the other side asks (``asked``), that it was written by versions which do not count
+    (``unique_id``): its screen still had the item, and the answer that it stays is no longer in
+    the file. (One with a new id was added under another.)"""
+    return not added and not is_unique(item_id) and (
+        bool(side.changes) or asked and side.knows(conflicts.SINCE))
 
 
 def renumbered(schema: Node, docs: tuple, sides: tuple) -> "tuple[dict, dict, dict]":
