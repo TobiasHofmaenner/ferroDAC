@@ -1334,9 +1334,10 @@ class MainWindow(QMainWindow):
             return
         if "project.json" in files:                   # its name, its campaign
             self._update_project_title()
-        if self._open_layout_file(pid) in files:
-            now = self._canonical_layout((self._read_session_data(self._active_layout_path)
-                                          or {}).get("layout"))
+        rel = self._open_layout_file(pid)
+        if rel in files:
+            held = self._read_session_data(os.path.join(mgr.active.path, rel)) or {}
+            now = self._canonical_layout(held.get("layout"))
             if now is not None:                       # (None: it is gone)
                 self._layout_filed = (self._layout_on_disk, now)
         acts = getattr(self, "_arr_actions", None)

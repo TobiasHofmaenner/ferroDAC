@@ -848,6 +848,20 @@ def test_renamed_while_the_other_one_has_it_open(benches, monkeypatch, behind):
     assert not a.asked("Pumps")
 
 
+def test_a_record_that_could_not_go_up_goes_up_under_the_new_name(benches, monkeypatch):
+    hub, b = benches(1)
+    monkeypatch.setattr(b.w, "_republish_active_if_hub",
+                        lambda: (_ for _ in ()).throw(OSError("project.json is held open")))
+    b.title("chart-1", "B1")
+    monkeypatch.setattr(app.QInputDialog, "getText", lambda *a, **k: ("Pumps", True))
+    with pytest.raises(OSError):
+        b.w._navigator_edit("rename_layout", {"path": b.path()})
+    monkeypatch.delattr(b.w, "_republish_active_if_hub")
+    b.save()
+    meet(b)
+    assert list(hub.record["layouts"]) == ["Pumps"] and "B1" in hub.record["layouts"]["Pumps"]
+
+
 def test_deleted_elsewhere(benches):
     """Without an edit it stays deleted. With one it comes back, and is asked about."""
     hub, a, b = benches()
