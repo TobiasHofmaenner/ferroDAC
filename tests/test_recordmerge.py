@@ -20,6 +20,8 @@ from ferrodac.core.sharedstate import (
     merge_file,
     open_conflicts,
 )
+from ferrodac.core.sharedstate.answer import keep
+from ferrodac.core.sharedstate.conflicts import Claim
 from ferrodac.net import convert
 from tests.fleet.contents import T0, first_record, iso, layout_doc, open_marks, panel, slider
 from tests.fleet.sim import wire
@@ -406,6 +408,27 @@ def test_an_edit_from_before_a_question_is_no_answer_to_it():
     later = R.record_of(here.files, asks, 8)
     again = R.take_in(here.files, after, {**later, "name": "x"}, ME)
     assert open_marks(again.files)
+
+
+def test_an_answer_stands_however_often_somebody_else_is_faster():
+    """We have answered that a chart stays. Two records in a row come before ours, both with the
+    question: their PCs have not heard of the answer. It is not asked again."""
+    base, gone = (record(v, layouts={"X": text(*t)}) for v, t in ((5, ["a", "b"]), (6, ["a"])))
+    kept = R.take_in({**R.documents(base), X: text("a", "kept").encode()},
+                     R.documents(base), gone, ME)
+    asks = R.record_of(kept.files, gone, 7)
+    doc = json.loads(kept.files[X])
+    (mark,) = doc["_conflicts"]
+    who = Claim(None, iso(T0 + 50), "", "Ada", "ADA-PC")
+    files = {**kept.files, X: json.dumps(keep(classify(X).schema, doc, [mark], who)).encode()}
+    assert open_marks(kept.files) and not open_marks(files)
+    last = R.documents(asks)
+    for version in (8, 9):
+        sent = R.record_of(files, asks, version)
+        faster = {**asks, "version": version, "description": f"by somebody else {version}"}
+        got = R.take_in(files, last, faster, ME, sent)
+        assert not open_marks(got.files) and titles(got.files) == ["a", "kept"]
+        last, files = R.next_base(last, R.documents(faster), got.files), got.files
 
 
 # --- what went away -----------------------------------------------------------------------------------------------

@@ -366,7 +366,9 @@ def next_base(base: Files, now: Files, got: Files) -> Files:
 
     And the question about it is not in the base of a layout in which we have something
     unsent: whoever changes the item *after* the question was put has answered it, and our
-    change is from before."""
+    change is from before. One that we have answered stays there (``got`` does not ask it any
+    more): the next record can still have it, when somebody else was faster again, and that
+    must not look like a question of his."""
     out = dict(now)
     for rel in filter(is_layout, got):
         if rel not in now:
@@ -380,7 +382,9 @@ def next_base(base: Files, now: Files, got: Files) -> Files:
             continue
         if any(map(_keeps_an_item, entries(now[rel]))) and differences(
                 {rel: got[rel]}, {rel: now[rel]}):
-            doc["_conflicts"] = [m for m in entries(now[rel]) if not _keeps_an_item(m)]
+            asked = {m["field"] for m in entries(got[rel]) if len(_list(m.get("values"))) > 1}
+            doc["_conflicts"] = [m for m in entries(now[rel])
+                                 if not (_keeps_an_item(m) and m["field"] in asked)]
             out[rel] = dump(classify(rel), doc)
         kept = [m["field"] for m in entries(got[rel]) if _keeps_an_item(m)]
         had = _doc(base.get(rel)) if kept else None
