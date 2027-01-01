@@ -393,10 +393,11 @@ def test_a_whole_layout_that_was_kept_stays_in_the_base_too():
 
 
 @pytest.mark.parametrize("ours, theirs", [(("a", "mine"), "open"), (("mine", "b"), "open"),
-                                          (("mine", "b"), "answered")])
+                                          (("mine", "b"), "answered"), (("a", "mine"), "answered")])
 def test_an_edit_from_before_a_question_is_no_answer_to_it(ours, theirs):
     """Nor does it ask again what has been answered by the time our edit is heard: an edit of
-    the very chart does, as it may be news to whoever has answered; one of another does not."""
+    the very chart does, as it may be news to whoever has deleted it; one of another does not,
+    nor does any when the chart stays."""
     base, gone = (record(v, layouts={"X": text(*t)}) for v, t in (
         (5, ["a", "b"]), (6, ["a"])))
     got = R.take_in({**R.documents(base), X: text("a", "kept").encode()},
@@ -415,13 +416,15 @@ def test_an_edit_from_before_a_question_is_no_answer_to_it(ours, theirs):
     else:                                           # they have kept the chart, and are heard first
         doc = json.loads(got.files[X])
         who = Claim(None, iso(T0 + 50), "", "Ada", "ADA-PC")
-        for trace in (1, 0):                        # (gone with the next merge over there)
+        for trace in (1, 0) if ours[1] == "b" else (1,):    # (gone with the next merge there)
             answered = keep(classify(X).schema, doc, doc["_conflicts"], who)
             if not trace:
                 answered.pop("_conflicts")
             files = {**got.files, X: json.dumps(answered).encode()}
-            again = R.take_in(here.files, after, R.record_of(files, asks, 8), ME)
-            assert not open_marks(again.files) and titles(again.files) == ["mine", "kept"]
+            for sent in None, R.record_of(here.files, asks, 8):     # (ours was on its way, too)
+                again = R.take_in(here.files, after, R.record_of(files, asks, 8), ME, sent)
+                assert not [m for _rel, m in open_marks(again.files) if m["field"].endswith("]")]
+                assert titles(again.files)[ours.index("mine")] == "mine"
 
 
 def test_an_answer_stands_however_often_somebody_else_is_faster():

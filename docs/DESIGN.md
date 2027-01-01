@@ -1705,8 +1705,11 @@ merges"; `tests/test_screens_fleet.py` simulates that with real windows. The lim
 - *Who has found the same question himself asks once more.* Two PCs can find the same two values
   before one hears of the other, each in a merge of its own. If one has been answered by then,
   the other PC's is another question: another moment, another PC in it, and the trace of an
-  answer (§8.6.8) does not say which question it was. One click more, and nothing is lost: 1 in
-  50 answers in the simulation.
+  answer (§8.6.8) does not say which question it was. One click more, and nothing is lost: @@TWICE@@
+  in the simulation (§8.6.9).
+- *Two who choose differently* are asked about that as long as the first answer can be seen. Its
+  trace goes with the next edit of the layout. If the second one has not heard of the first and
+  answers after that, his counts, and nobody is asked: both had both values before their eyes.
 - *The screen does not follow* what colleagues change while a layout is open. The sign "Changed
   since you opened it" says so (§8.5.4), and it is shown when the layout is opened again. In a
   project without colleagues whose folder a sync program shares, a start shows this machine's
@@ -5026,7 +5029,8 @@ open any more.
 - *Three people press "Keep all" in the same moment.* The same rule put a question again that a
   colleague had answered, because this bench had decided something about another chart and was
   not heard yet: 34 times in 160 runs. It is there for an edit of the very item, which may be news
-  to whoever has answered, and now it is only used for that. In 1,600 random fleets with every
+  to whoever has deleted it, and now it is only used for that. Nor is it news to who has answered
+  that the item stays: then our edit goes into it, and nobody is asked (`_kept_by_others`). In 1,600 random fleets with every
   trouble at once as many edits are lost as before (3.9 and 3.8 % of 50,700, nearly all of them
   beside damaged files, restored hubs and the git merges of 1.4.x).
 - *A change that has become a question is not gone.* Somebody deletes a gauge and a colleague

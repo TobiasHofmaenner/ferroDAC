@@ -309,14 +309,14 @@ def take_in(files: Files, base: Files, rec: dict, me: Side,
     theirs, first = documents(rec), None
     if sent is not None:
         ours = documents(sent)
-        first = merge_trees(base, ours, theirs, (
+        first = merge_trees(_kept_by_others(base, ours, theirs), ours, theirs, (
             Side(_when(sent), str(sent["version"]), me.by, me.bench, VERSION, record=True),
             hub_side(rec)))
         base, theirs = ours, first.files
         for rel, names in first.renamed.items():    # the rest of our edits is about those
             base, files = ({**v, rel: _with_new_ids(rel, v[rel], names)} if rel in v else v
                            for v in (base, files))
-    got = merge_trees(base, files, theirs, (me, hub_side(rec)))
+    got = merge_trees(_kept_by_others(base, files, theirs), files, theirs, (me, hub_side(rec)))
     if first is not None:
         got.renamed = _one_after_the_other(first.renamed, got.renamed)
         got.aside[:0] = first.aside
@@ -324,6 +324,32 @@ def take_in(files: Files, base: Files, rec: dict, me: Side,
     got.files.update({r: v for r, v in {**before, **follow_ids(before, got.renamed)}.items()
                       if r in FOLLOWERS})
     return got
+
+
+def _kept_by_others(base: Files, files: Files, theirs: Files) -> Files:
+    """``next_base`` leaves a question about an item out while we have something unsent in it: if
+    the answer is to delete it, ours is news. But when it arrives and says that the item stays,
+    there is nothing to ask any more, whatever we have typed into it. Then it is an answer to
+    the question that we have, which goes back into the base."""
+    out = dict(base)
+    for rel in filter(is_layout, files.keys() & theirs.keys() & base.keys()):
+        said = {m["field"]: m["values"][0] for m in entries(theirs[rel])
+                if _keeps_an_item(m) and len(m["values"]) == 1}
+        doc = _doc(base[rel]) if said else None
+        if doc is None:
+            continue
+        back = []
+        for m in entries(files[rel]):
+            kept, item = said.get(m["field"]), _item(doc, m["field"])
+            if kept and item is not None and _keeps_an_item(m) and not any(
+                    isinstance(v, dict) and v.get("deleted") and _second(v) > _second(kept)
+                    for v in m["values"]):
+                back.append({**m, "in_force": item})
+        if back:
+            there = {m["field"] for m in back}
+            doc["_conflicts"] = [*(m for m in entries(base[rel]) if m["field"] not in there), *back]
+            out[rel] = dump(classify(rel), doc)
+    return out
 
 
 def _with_new_ids(rel: str, raw: bytes, names: dict) -> bytes:
@@ -404,6 +430,17 @@ def next_base(base: Files, now: Files, got: Files) -> Files:
                 _part(doc, part).extend(mine)
         out[rel] = dump(classify(rel), doc)
     return out
+
+
+def _item(doc: dict, field: str) -> "dict | None":
+    """The item of a layout that a question is about."""
+    found = _ITEM.fullmatch(field)
+    return next((i for i in _list(_part(doc, found[1])) if isinstance(i, dict)
+                 and i.get("id") == found[2]), None) if found else None
+
+
+def _second(value: dict) -> str:
+    return str(value.get("at"))[:len("2027-01-01T12:00:00")]
 
 
 def _part(doc: dict, name: str) -> Any:
