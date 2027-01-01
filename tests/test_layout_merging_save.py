@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 import ferrodac.ui.app as app
+from ferrodac.core import arrangement as arr
 from ferrodac.core import layoutsave
 from ferrodac.core.layoutbase import BASE_KEY, safe_canonical
 from ferrodac.core.projects import json_bytes, layout_lock, put_file, put_layout
@@ -227,6 +228,51 @@ def test_the_open_layout_is_opened_again_in_the_navigator(benches, qapp):
     assert pump(qapp, cond=lambda: b.shown()["chart-2"] == "A2", timeout=5)
     b.title("chart-1", "B2")
     assert not b.asked() and b.filed() == {"chart-1": "B2", "chart-2": "A2"}
+
+
+@pytest.mark.parametrize("new", ["", "edit", "question", "arrangement", "order"])
+def test_opening_it_again_builds_nothing_anew_when_nothing_is_new(benches, new):
+    """The open layout was double-clicked by mistake, in the middle of a measurement."""
+    doc = layout_doc([chart(1), chart(2)], routes={"u/a": ["chart-1"], "u/b": ["chart-1"]})
+    doc["panel_order"] = {"chart-1": ["u/a", "u/b"]}
+    hub, a, b = benches(2, {"Main": doc})
+    a.title("chart-2", "A")                    # (now the file is as this version writes it)
+    meet(a, b)
+    b.reopen()
+    if new == "edit":
+        a.title("chart-1", "A1")
+    elif new == "question":
+        b.title("chart-2", "B", save=False)
+        a.title("chart-2", "A again")
+        a.deliver(), b.deliver()
+        b.save()
+        assert b.shown() == b.filed() and b.asked()
+    elif new == "arrangement":
+        rows = a.w._arranger.panel_rows()
+        a.w._arranger.apply(arr.fit(None, rows[::-1]))
+        a.w._arr_actions.share(ask=False)
+        a.idle()
+    elif new == "order":
+        a.d._orders["chart-1"] = ["u/b", "u/a"]
+        a.d._order_known.add("chart-1")
+        a.title("chart-2", "the same")         # (an order goes along with the next edit)
+        meet(a, b)
+        b.title("chart-2", "the same")
+        assert b.shown() == b.filed() and not b.asked()
+    meet(a, b)
+    was, item = b.d.panel("chart-1"), {"t": "layout", "path": b.path(), "active": True}
+    b.w.navigator._open_item(item)
+    assert (b.d.panel("chart-1") is not was) == bool(new)
+    if not new:
+        assert "shows all that is in it" in b.told[-1]
+        b.title("chart-1", "B1", save=False)   # an edit that is not saved yet is no news either
+        b.w.navigator._open_item(item)
+        assert b.d.panel("chart-1") is was and b.shown()["chart-1"] == "B1"
+        b.save()
+    b.w.navigator._open_item(item)             # and the second time there is nothing new
+    was = b.d.panel("chart-1")
+    b.w.navigator._open_item(item)
+    assert b.d.panel("chart-1") is was
 
 
 def test_a_question_is_still_said_after_what_the_same_action_says(benches, monkeypatch):

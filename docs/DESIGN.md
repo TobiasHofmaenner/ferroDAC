@@ -2682,7 +2682,9 @@ rest (`core/layoutsave.py`, without Qt; the merge is §8.6's).
   and only as long as it is open in the file as well. The base therefore has the questions, too,
   from the very bytes that were shown. Somebody who types on without having opened the layout
   again answers nothing. *Open again*, or a double-click, on the open layout's row in the
-  navigator does that; window and devices stay (Q-A3 is about other layouts).
+  navigator does that; window and devices stay (Q-A3 is about other layouts). When the file
+  has nothing that the screen does not show, nothing is built anew (`_shows_all_of`): a stray
+  double-click must not take the charts away in the middle of a measurement.
 - *The line that says so* in the status bar is often followed by others: the save belongs to a
   Share, to Add layout or to a switch of the project, and a commit comes after it. It comes back
   when those are gone, until it was on for 15 s (`LastingLine`).

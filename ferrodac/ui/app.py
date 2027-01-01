@@ -6881,7 +6881,7 @@ class MainWindow(QMainWindow):
         if session is None:
             problems += self._arrange_fresh(None)
         path = p.layout_path("Default")
-        if os.path.exists(path):                   # a colleague's has just come
+        if p.layouts():                            # a colleague's has just come
             return problems + self._open_first_layout(p, session, geometry=False,
                                                       devices=False)
         try:
@@ -7929,8 +7929,28 @@ class MainWindow(QMainWindow):
         """As File ▸ Open Layout. But the row of the open layout can be opened as well, for
         what colleagues have changed in its file since; then the window and the devices stay
         in any project. (In a solo project the file's list of them can be older than what the
-        user has switched off.)"""
-        self._open_layout(path, again=layoutsave.same_file(path, self._active_layout_path))
+        user has switched off.) Nothing new in it: nothing is built anew, which a stray
+        double-click in the middle of a measurement would do."""
+        again = layoutsave.same_file(path, self._active_layout_path)
+        if again and self._shows_all_of(path):
+            self.statusBar().showMessage(
+                f"Layout “{self._active_layout_stem()}” is open, and shows all that is in it.", 8000)
+            return
+        self._open_layout(path, again=again)
+
+    def _shows_all_of(self, path: str) -> bool:
+        """Whether the file ``path`` of the open layout holds nothing that the dashboard does
+        not show: no change, question, arrangement or order of channels from a colleague."""
+        doc, seen = self._read_session_data(path), self._seen
+        store, stem = self._arrangement_store(), self._layout_stem_of(path)
+        if doc is None or seen is None or store is None or stem is None:
+            return False
+        return (layoutsave.same_file(seen.path, path)
+                and self._canonical_layout(doc.get("layout")) == seen.key
+                and layoutsave.marks_of(doc) == seen.marks
+                and self._arr_actions.status()["newer"] is None
+                and not panelorder.changed_elsewhere(
+                    doc, self.dashboard.export_panel_order(), store.order_seen(stem)))
 
     def _open_layout(self, path: str, *, again: bool = False) -> None:
         """Make `path` the active named layout: load it AND autosave edits back to
