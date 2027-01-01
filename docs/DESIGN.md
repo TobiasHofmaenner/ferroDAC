@@ -1691,7 +1691,9 @@ merges"; `tests/test_screens_fleet.py` simulates that with real windows. The lim
   sets the value answers it. Setting the value that counts already is no edit, so that does
   not close it.
 - *The screen does not follow* what colleagues change while a layout is open. It is shown when
-  the layout is opened again.
+  the layout is opened again. In a project without colleagues whose folder a sync program shares,
+  a start shows this machine's session, as before: there it takes opening the layout from the
+  navigator.
 - *Taking back one's own edit is an edit.* Somebody changes a title that a colleague has changed
   too, without having seen that, and types the old one again: now the old one counts, the
   colleague's is kept beside it, and it is asked.

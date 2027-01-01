@@ -219,8 +219,8 @@ def note(stem: str, seen: Seen, session: "str | None", held: "str | None",
     that the next start has a base. ``session``: the canonical layout the session holds,
     ``held``: what the file held when it was last read or written here; ``wrote`` and
     ``merges`` as in ``base_note``, ``missing``: it is known already that not all of it is in
-    the file any more (``may_be_missing``). The base is only written out when it is not the session's
-    own layout: when a save has failed."""
+    the file any more (``may_be_missing``). The base is only written out when it is not the
+    session's own layout: when a save has failed."""
     out = base_note(stem, held, seen.key, wrote=wrote, merges=merges)
     if out is not None:
         if seen.key != session:

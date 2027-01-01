@@ -5959,8 +5959,8 @@ class MainWindow(QMainWindow):
             if saved.layout is None:
                 return None, (saved, None, None)
             data = layoutsave.with_marks(arr.content_write(
-                old, saved.layout, restore, order=order(old, saved.layout, stem) if order else None),
-                saved.marks)
+                old, saved.layout, restore,
+                order=order(old, saved.layout, stem) if order else None), saved.marks)
             return json_bytes(data), (saved, data, restore)
         saved, data, restore = layoutsave.replace_file(path, make)
         if restore is not None:
@@ -6884,14 +6884,15 @@ class MainWindow(QMainWindow):
 
         A HUB project's dashboard is always bound to one of its shared named
         layouts, so what it shows — its chart names — reaches colleagues and
-        theirs reach it (bug #20; _reopen_hub_session):
+        theirs reach it (bug #20; _reopen_bound):
 
         - The bound layout's file may hold a newer version than this session: a
           colleague's, which a hub record or a git pull brought since this machine
           last had it. ``core.layoutbase.reopen_choice`` decides from the
           session's ``shared_layout_base`` note which one is shown; the shared one
           is shown inside this machine's session (its devices, window and panel
-          arrangement stay), and a session holding content nobody else may have is
+          arrangement stay), after an edit of this session that it did not get has been
+          merged into it, and a session holding content nobody else may have is
           first kept beside the project's cache folder (_keep_working_aside) — if
           that copy cannot be made, or the shared layout does not import, the
           session stays on screen and nothing is written over the shared file.
@@ -6906,8 +6907,9 @@ class MainWindow(QMainWindow):
           opened (_open_unreadable_session).
 
         Anything unexpected on that path shows the session, as before 1.4.2. A
-        local project restores as before: its session wins, and only the layout
-        that was open is re-bound. ``devices=False`` (the catch-up of
+        project that is not a hub's but has a git remote opens in the same way when a
+        layout was open. In a project without colleagues the session wins, and only the
+        layout that was open is re-bound. ``devices=False`` (the catch-up of
         _finish_open_on_delivery): this machine's devices are not requested again
         — their saved options and rates are the live ones."""
         wpath = p.working_path
@@ -7491,9 +7493,9 @@ class MainWindow(QMainWindow):
         version. Since 1.4.3 it does not write the shared file either (bug b,
         _autosave_named_layout): this bench's arrangement lives in its working
         session and its arrangement store. The working layout (this bench's own
-        session) is always written, AFTER the named one, so the note it keeps of what the named file holds
-        (``shared_layout_base``) is never ahead of that file; a named layout that
-        cannot be written does not stop it. A device registry whose last save failed is
+        session) is always written, AFTER the named one, so the note it keeps of what the
+        named file holds (``shared_layout_base``) is never ahead of that file; a named
+        layout that cannot be written does not stop it. A device registry whose last save failed is
         written first: the uuids of the session's devices are in it."""
         self.manager.registry.save_pending()
         failed, path = False, None                   # path: the layout being written
@@ -7812,8 +7814,8 @@ class MainWindow(QMainWindow):
                                  order=None, memory=None, seen=None, marks=()) -> list:
         """Import `layout` (read from the file `path`) into the dashboard; never
         raises. ``marks``: the open questions that file has, which whoever sees the
-        layout can answer from now on (core.layoutsave). ``order``, ``memory`` and ``seen``: the channels' order of its
-        panels (the file's ``panel_order``, this bench's last order of each panel,
+        layout can answer from now on (core.layoutsave). ``order``, ``memory`` and
+        ``seen``: the channels' order of its panels (the file's ``panel_order``, this bench's last order of each panel,
         and the file's entries as this bench last read or wrote them;
         Dashboard.import_layout). Returns the restore problems: the
         dashboard's per-entry restore_problems(), or, when import_layout itself

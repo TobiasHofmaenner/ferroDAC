@@ -820,24 +820,40 @@ def test_an_arrangement_does_not_move_the_base(benches):
 # -- a folder that another program syncs --------------------------------------------------------
 
 def test_a_solo_project_in_a_shared_folder(make_window, tmp_path, qapp):
-    """No hub and no git: another PC's ferroDAC has written the file through a sync program."""
-    w = make_window(app_dir=tmp_path / "solo")
-    assert pump(qapp, cond=lambda: w._autosave_on)
-    w._autosave_timer.setInterval(10 ** 8)
-    d, path = w.dashboard, None
-    if w._active_layout_path is None:
-        w._add_layout_now(w._project_mgr.active.id, "Main",
-                          w._project_mgr.active.layout_path("Main"), False)
-    path = w._active_layout_path
-    first, second = d.add_panel("chart", title="one"), d.add_panel("chart", title="two")
-    d._emit_ports()
+    """No hub and no git: another PC's ferroDAC has written the file through a sync program,
+    while the app is open here, and while it is closed."""
+    def start():
+        w = make_window(app_dir=tmp_path / "solo")
+        assert pump(qapp, cond=lambda: w._autosave_on)
+        w._autosave_timer.setInterval(10 ** 8)
+        return w
+
+    def title(panel, text):
+        w.dashboard.retitle_panel(w.dashboard.panel(panel), text)
+        w.dashboard._emit_ports()
+        w._do_autosave()
+
+    def filed():
+        return {p["id"]: p["title"] for p in json.loads(path.read_text(encoding="utf-8"))
+                ["layout"]["panels"]}
+
+    def the_other_pc(panel, text):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        next(p for p in doc["layout"]["panels"] if p["id"] == panel)["title"] = text
+        put_file(str(path), json_bytes(doc))
+    w = start()
+    p = w._project_mgr.active
+    path = Path(p.layout_path("Main"))
+    w._add_layout_now(p.id, "Main", str(path), False)
+    first, second = (w.dashboard.add_panel("chart", title=t) for t in ("one", "two"))
+    title(second, "two")
+    the_other_pc(first, "theirs")
+    title(second, "mine")
+    assert filed()[first] == "theirs" and filed()[second] == "mine"
+    w.close()
+    the_other_pc(first, "theirs, later")
+    w = start()
     w._do_autosave()
-    doc = json.loads(Path(path).read_text(encoding="utf-8"))
-    next(p for p in doc["layout"]["panels"] if p["id"] == first)["title"] = "by the other PC"
-    put_file(path, json_bytes(doc))
-    d.retitle_panel(d.panel(second), "by me")
-    d._emit_ports()
-    w._do_autosave()
-    got = {p["id"]: p["title"] for p in json.loads(Path(path).read_text(encoding="utf-8"))
-           ["layout"]["panels"]}
-    assert got[first] == "by the other PC" and got[second] == "by me"
+    assert filed()[first] == "theirs, later"
+    title(second, "mine, later")
+    assert filed()[first] == "theirs, later" and filed()[second] == "mine, later"
