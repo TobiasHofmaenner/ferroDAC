@@ -174,8 +174,11 @@ class Hunt:
         self.count["asked"] = len(asked)
         # (an alternative that was answered can stay in a question, when somebody has added one
         # to it in the same moment: then there is something to ask all the same)
-        self.count["asked for nothing"] = sum(len(q) > 1 and all(
-            map(self.book.false_question, combinations(q, 2))) for q in asked)
+        for_nothing = [q for q in asked if len(q) > 1 and all(
+            map(self.book.false_question, combinations(q, 2)))]
+        self.count["asked for nothing"] = len(for_nothing)
+        for q in for_nothing:
+            print("  ? asked for nothing:", q)
         self.count["differ"] = sum(bool(R.news(f, self.hub.record)) for f in all_files)
 
 
@@ -343,14 +346,14 @@ class Answers(Hunt):
             slot = ("title" if path.endswith("/title") else "panel", "Main",
                     births.get(path.split("]")[0]))
             asked = self.claims(m)
-            for where, names, pick, _by, claims in self.chosen:
+            for where, names, pick, by, claims in self.chosen:
                 # Two who chose differently are asked. So is who hears of an answer only after
                 # he has found the same two values himself: that is another question then, of
                 # another PC and another moment, and an answer does not know of it.
                 if where != slot or len({c[2] for c in self.chosen if c[0] == slot}) > 1 \
                         or {v[0] for v in asked} - names:
                     continue
-                again = any(v in claims for v in asked if v[0] != pick)
+                again = all(v in claims or v[0] == pick and v[2] == by for v in asked)
                 self.count["asked again" if again else "asked by two"] += 1
                 if again:
                     self.say(slot, names, pick, asked)
