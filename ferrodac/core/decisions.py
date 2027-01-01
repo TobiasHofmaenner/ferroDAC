@@ -407,7 +407,9 @@ def _undone(here: Here, words: Words, files: dict, entries: list, open_now: set)
         if not path or merging.is_item(path):
             if (ours is None) == (there is None):
                 continue                            # it is so again
-            place = loose([*path]) if path else ""
+            place = place_of(path)
+            if _asked_above(rel, place, open_now):
+                continue
             name = words.file if not path else _thing(words, path, str(ours or there))
             if there is None:
                 yield place, f"{name} is not there any more", ""
@@ -424,6 +426,15 @@ def _undone(here: Here, words: Words, files: dict, entries: list, open_now: set)
         if not equal(ours, is_now):
             was, now = map(one_line, words.pair(at, ours, is_now))
             yield where, words.called(at), f"yours was {was}, now it is {now}"
+
+
+def place_of(path: tuple) -> str:
+    """The path of an item, as ``recordmerge.facts`` has it, as the path of a question."""
+    if not path:
+        return ""
+    nth, _, key = path[-1].partition(" ")
+    return "".join(conflicts.field_step(p) for p in path[:-1])[1:] \
+        + conflicts.entry_step(key, int(nth))
 
 
 def _asked_above(rel: str, where: str, open_now: set) -> bool:

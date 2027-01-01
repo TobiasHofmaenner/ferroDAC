@@ -73,6 +73,7 @@ class _Project:
         self.no_backup = ""             # why the backup could not be made
         self.told: tuple = ("", False)  # what ``changed`` was last sent for: why, busy
         self.said: set = set()          # what the user was told already
+        self.put_back: set = set()      # changes of ours that a record has undone, to be told
 
 
 @dataclass
@@ -657,9 +658,14 @@ class RecordIntake(QObject):
                      entry.get("field"), rel, entry)
         for rel in {rel for rel, path, *_ in done.undone if path and path[0] == "layout"}:
             self.put_back.emit(p.pid, rel)
-        if done.undone:
+        if done.undone or done.in_question:
+            # (what a later record turned into a question is told as that, and not twice)
+            p.put_back.update((rel, tuple(path)) for rel, path, *_ in done.undone)
+            p.put_back.difference_update(done.in_question)
+            self._news.get(_UNDONE, {}).pop(p, None)
+        if p.put_back and p not in self._news.get(_UNDONE, {}):
             self._tell_user(p, _UNDONE, "a colleague's version has put back "
-                            f"{_n(len(done.undone), 'change', 'changes')} made here "
+                            f"{_n(len(p.put_back), 'change', 'changes')} made here "
                             f"({_LISTED})")
         elif done.gone:
             self._tell_user(p, _GONE, "a colleague's version has closed "
@@ -694,6 +700,10 @@ class RecordIntake(QObject):
             self._news_timer.start(self.TOGETHER_MS)
             return
         news, self._news = self._news, {}
+        for p in news.get(_UNDONE, ()):
+            p.put_back.clear()
+        if not any(news.values()):
+            return                          # (it was no news in the end)
         lines = []
         for what in filter(news.get, _KINDS):
             names = [self._name(p) for p in news[what]]

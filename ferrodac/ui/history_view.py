@@ -49,7 +49,7 @@ class HistoryDialog(QDialog):
         root.addWidget(intro)
 
         who = (f"Commits as: {author[0]} <{author[1]}>" if author else
-               "Commits use this machine's identity — set yours in Project ▸ Git identity…")
+               "Commits carry this machine's name — give yours in Project ▸ Your name…")
         whol = QLabel(who)
         whol.setStyleSheet("color:#6b7686; font-size:11px;")
         whol.setWordWrap(True)

@@ -593,6 +593,28 @@ def test_a_pc_that_was_away(benches):
     assert signs(a, b, c) == ["2 to decide", "1 to decide", None]
 
 
+def test_a_question_is_not_listed_as_gone_as_well(benches):
+    """A has deleted what B has changed, so it is there again at A, with a question. That is
+    not "a colleague's version has put back a change" on top, in the status bar or in the
+    window; not either when somebody has decided against A."""
+    a, b = benches("A", "B")
+    a.title("chart-1", "of A")
+    a.delete("gauge-1")
+    b.title("chart-1", "of B")
+    b.d.panel("gauge-1").apply_config({"max": 10.0})
+    b.save()
+    a.told.clear()
+    meet(a, b)
+    assert [*a.asked()] == ["[chart-1]/title", "[gauge-1]"] and a.raw() == b.raw()
+    assert pump(a.qapp, cond=lambda: any("2 changes meet" in t for t in a.told))
+    assert not any("put back" in t for t in a.told)
+    assert (looked(a).count, looked(a).gone) == (2, ())
+    window(a)
+    next(h for h in a.w._deciding.window._heads if h.all is not None).all.click()
+    a.idle()
+    assert not a.asked() and looked(a).gone == ()
+
+
 def test_two_answer_at_once(benches):
     """Each has pressed his own before he heard of the other. That is a question again, and not
     a value that is lost; and the same answer from both is none."""

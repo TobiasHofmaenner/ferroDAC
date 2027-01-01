@@ -24,10 +24,10 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from . import recordmerge as R
-from .decisions import _asked_above, _placed
+from .decisions import _asked_above, _placed, place_of
 from .decisionwords import Words
 from .layoutsave import SCHEMA, Seen
-from .sharedstate import answer, conflicts
+from .sharedstate import answer
 from .sharedstate.types import MISSING, Keyed, equal
 
 REL = "layouts/*.json"                      # (any name: only its kind counts)
@@ -76,7 +76,7 @@ def _counted(found: dict, screen: dict, filed: dict, apart: set) -> str:
     counted = [(len(values), "{} value{}")] if values else []
     for items, word in ((came, "new"), (went, "deleted")):
         names = Counter(noun for path, noun in items.items()
-                        if not _asked_above("", _place_of(path), apart))
+                        if not _asked_above("", place_of(path), apart))
         counted += [(n, f"{{}} {word} {noun}{{}}") for noun, n in sorted(names.items())]
     said = [text.format(n, "" if n == 1 else "s") for n, text in counted]
     return (", ".join(said[:-1]) + " and " + said[-1] if said[1:] else said[0]) \
@@ -94,13 +94,6 @@ def _items(found: Mapping, layout: dict, missing: int) -> dict:
                          if isinstance(i, dict) and i.get("id") == key), {})
             out[path] = _NOUNS.get(str(item.get("kind")), _OTHERS.get(part, "entry"))
     return out
-
-
-def _place_of(path: tuple) -> str:
-    """An item's path as that of a question."""
-    nth, _, key = path[-1].partition(" ")
-    return "".join(conflicts.field_step(p) for p in path[:-1])[1:] \
-        + conflicts.entry_step(key, int(nth))
 
 
 def _same_without(pair: tuple, items: set) -> bool:

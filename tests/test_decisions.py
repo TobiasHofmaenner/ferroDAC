@@ -563,6 +563,19 @@ def test_things_that_are_gone_again(folder):
     assert len(rows_of(folder)) == 3
 
 
+def test_what_is_asked_about_is_not_gone(folder):
+    """One row for one thing: the question has the same two sides."""
+    note_gone(folder, undone(("layout", "panels", "0 gauge-8"), None, "Chamber"),
+              undone(("layout", "panels", "0 gauge-8", "title"), "Mine", "Chamber"))
+    put(folder, MAIN, rich())
+    assert len(rows_of(folder)) == 2
+    doc = rich()
+    doc[CONFLICTS] = [{"field": "layout/panels[gauge-8]", "values": [
+        {"deleted": True, "at": "2026-12-31T10:00:00Z"}, {"kept": True, "at": "2026-12-31T11:00:00Z"}]}]
+    put(folder, MAIN, doc)
+    assert rows_of(folder) == [] and len(questions(folder)) == 1
+
+
 def test_a_whole_old_layout_is_not_a_hundred_lines(folder):
     put(folder, MAIN, rich())
     put(folder, "layouts/Two.json", rich())

@@ -14,6 +14,7 @@ record and a folder fit together.
     next_base(base, now, got)              the base of the merge after that one
     unanswered(before, after, theirs)      questions that an older version has dropped
     typed_here(rel, raw, entry, typed)     which of its nameless values are this bench's
+    is_about(rel, raw, entry, path)        whether a question is about that place, or what it is in
     changes(before, after)                 what somebody did, one entry per value or thing
     taken_back(mine, docs, files)          what of our published changes a record has undone
 
@@ -470,23 +471,12 @@ def typed_here(rel: str, raw: bytes, entry: dict, typed: list) -> list:
     rows = [(path, new) for r, path, new, *_ in typed if r == rel] if nameless else []
     if doc is None or not rows:
         return []
-    try:
-        at = answer.place(schema, doc, entry["field"])
-    except answer.NotHere:
+    found = _asked_place(schema, doc, entry)
+    if found is None:
         return []
+    at, above, group = found
     mark = answer.mark_of(entry)
-    above: tuple = ()
-    up = at
-    while up.up is not None:                # as ``facts`` writes a path; a group of fields
-        step: Any = up.key                  # and a route have no step of their own there
-        if isinstance(up.node, Keyed):
-            above = (f"{step[1]} {step[0]}", *above)
-        elif isinstance(step, str):
-            above = (step, *above)
-        up = up.up
-    group = at.key if isinstance(at.node, Record) and isinstance(at.key, tuple) else ()
-    mine: dict = {path[len(above):]: new for path, new in rows if path[:len(above)] == above
-                  and (not group or len(path) == len(above) or path[len(above)] in group)}
+    mine: dict = {path[len(above):]: new for path, new in rows if _is_in(path, above, group)}
     if mine.get((), "") is None:
         mine = {(): None}                   # deleted here, whatever was edited before
 
@@ -513,6 +503,38 @@ def typed_here(rel: str, raw: bytes, entry: dict, typed: list) -> list:
             for path in said.keys() | was.keys()
             if _THERE not in (said.get(path), was.get(path)) and said.get(path) != was.get(path))
     return [c.key for c in nameless if ours(c)]
+
+
+def is_about(rel: str, raw: bytes, entry: dict, path: tuple) -> bool:
+    """Whether the question ``entry`` is about the place ``path``, as ``changes`` has it, or
+    about something that is in."""
+    doc = _doc(raw)
+    found = _asked_place(_schema(rel), doc, entry) if doc is not None else None
+    return found is not None and _is_in(path, *found[1:])
+
+
+def _asked_place(schema: Any, doc: Any, entry: dict) -> "tuple | None":
+    """(The place of a question, its path as ``facts`` writes it, the fields it has in common);
+    None: it is not there. A group of fields and a route have no step of their own in a path."""
+    try:
+        at = answer.place(schema, doc, entry["field"])
+    except answer.NotHere:
+        return None
+    above: tuple = ()
+    up = at
+    while up.up is not None:
+        step: Any = up.key
+        if isinstance(up.node, Keyed):
+            above = (f"{step[1]} {step[0]}", *above)
+        elif isinstance(step, str):
+            above = (step, *above)
+        up = up.up
+    return at, above, at.key if isinstance(at.node, Record) and isinstance(at.key, tuple) else ()
+
+
+def _is_in(path: tuple, above: tuple, group: tuple) -> bool:
+    return path[:len(above)] == above and (
+        not group or len(path) == len(above) or path[len(above)] in group)
 
 
 _THERE = "there"                            # of a thing with parts: no JSON text

@@ -449,6 +449,8 @@ class Done:
     absent: list = field(default_factory=list)      # layouts this PC cannot have, by name
     gone: list = field(default_factory=list)        # (file, entry) nobody here has answered
     undone: list = field(default_factory=list)      # (file, path, ours, now): put back by it
+    in_question: list = field(default_factory=list)     # (file, path) of such, now or earlier,
+    #                                                 that somebody is asked about instead
     renamed: dict = field(default_factory=dict)     # {file: {space: {old id: new id}}}
     went_back: bool = False                 # the hub is back at an older state
 
@@ -726,6 +728,7 @@ class ProjectRecords:
         self._note_asked(got.files, self._maybe(rec))   # (before ``_undone`` forgets them)
         if not done.went_back:
             done.undone = self._undone(docs, got.files)
+        self._ask_instead(got.files, done)
         job = {"was": _name(self.note), "record": rec, "renamed": got.renamed,
                "base": _apart(base, docs), "changed": [], "absent": [],
                "files": {r: [files.get(r), got.files.get(r)]
@@ -946,6 +949,28 @@ class ProjectRecords:
             now += [[rel, mark.path, key] for key in sorted(ours)]
         if now != had:
             self._try(self.store.write, "asked", now)
+
+    def _ask_instead(self, files: dict, done: Done) -> None:
+        """A record has put something of ours back, and the next one brings it as a question: whose
+        PC had not seen ours has merged it now. It stands there then, with our value in it, and
+        whoever answers decides about it. So it is not gone, and will not be."""
+        kept = self.store.note("gone") or []
+        rows = [(rel, tuple(e["field"])) for rel, e, _at in kept if isinstance(e.get("field"), list)]
+        if not rows:
+            return
+        noted = {(rel, where) for rel, where, _key in self.store.note("asked") or ()}
+        ours = [(rel, entry) for rel, entry in merging.open_questions(files)
+                if (rel, entry["field"]) in noted
+                or any(v.get("bench") == self.me.bench for v in entry["values"])]
+        done.in_question = [(rel, path) for rel, path in rows if any(
+            where == rel and merging.is_about(rel, files[rel], entry, path)
+            for where, entry in ours)]
+        if done.in_question:
+            asked = {*done.in_question}
+            done.undone = [u for u in done.undone if (u[0], tuple(u[1])) not in asked]
+            self._try(self.store.write, "gone", [
+                row for row in kept if not isinstance(row[1].get("field"), list)
+                or (row[0], tuple(row[1]["field"])) not in asked])
 
     def _note_gone(self, entries: Iterable) -> None:
         kept = self.store.note("gone") or []

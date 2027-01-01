@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
+from qtpy.QtGui import QAction
 from qtpy.QtWidgets import QApplication, QDialogButtonBox
 
 from ferrodac.core.layoutbase import bench_label
@@ -99,3 +100,16 @@ def test_the_versions_of_the_others(make_window):
     assert got == {"CRYO-PC": "1.4.6", "LAB-2": "1.5.1"}
     got.clear()
     assert hub.versions()
+
+
+def test_the_history_names_the_entry_that_is_in_the_menu(make_window, tmp_path):
+    """Whoever reads "give yours in …" there has to find it."""
+    from qtpy.QtWidgets import QLabel
+
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui.history_view import HistoryDialog
+    menu = {a.text() for a in make_window().menuBar().findChildren(QAction)}
+    dialog = HistoryDialog(ProjectRepo(str(tmp_path)), "P", None)
+    said = next(x.text() for x in dialog.findChildren(QLabel) if "Project ▸" in x.text())
+    dialog.close()
+    assert said.rpartition("▸ ")[2] in menu

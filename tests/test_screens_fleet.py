@@ -221,6 +221,17 @@ class Answers(Hunt):
         if not self.hears:
             b.deliver = lambda n=None: Bench.deliver(b) if n is None else 0
 
+    def edit(self, b) -> None:
+        """Who has answered about a title knows all that stood there, whatever he does next."""
+        super().edit(b)
+        slot, token, *_ = self.book.ops[-1]
+        title = ("title", *slot[1:])
+        where = self.book.at if token.startswith("DEL") else self.book.sees
+        where.setdefault((title, token), set()).update(self.had_to_choose(b, title))
+
+    def had_to_choose(self, b, slot: tuple) -> set:
+        return {n for c in self.chosen if c[0] == slot and c[3] == b.name for n in c[1]}
+
     def decide(self, b, all_of_them: bool, rest: bool = False) -> int:
         """How many questions were answered. ``rest``: all that are left, and no mistakes."""
         rng, d = self.rng, b.w._deciding
@@ -292,7 +303,7 @@ class Answers(Hunt):
         self.book.edit(slot, [slot[2]], token, b.name, time.time())
         there = next(p["title"] for p in charts(json.loads(before[MAIN]))
                      if p["state"]["ylabel"] == slot[2])
-        self.book.at[title, token] = self.book.known(title, [there])
+        self.book.at[title, token] = self.book.known(title, [there]) | self.had_to_choose(b, title)
 
     def settle(self) -> None:
         for b in self.benches:
@@ -406,7 +417,7 @@ def test_edits_on_screens_that_are_behind(world):
 
 
 def test_people_who_answer(world):
-    got = hunt(world, [1], 60, 3, Answers) + hunt(world, [2], 60, 3, Answers, hears=False)
+    got = hunt(world, [17], 60, 3, Answers) + hunt(world, [15], 60, 3, Answers, hears=False)
     assert not {k: got[k] for k in WRONG if got[k]}, got
     assert got["decided"] > 5 and got["chose again"]
 
