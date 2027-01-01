@@ -10,7 +10,6 @@ open.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta, timezone
 
 from qtpy.QtCore import QEvent, QPointF, QRect, QSize, Qt
 from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — qtpy re-export
@@ -19,19 +18,15 @@ from qtpy.QtGui import (QColor, QFont, QFontInfo, QFontMetrics, QPainter, QTextC
 from qtpy.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QPushButton, QSizePolicy,
                             QVBoxLayout, QWidget)
 
-from ..core.decisions import (BACK, COPY, DELETE, GONE, KEEP, WAITING, Choice, Decided,
-                              Question, Row)
+from ..core.decisions import (BACK, COPY, DELETE, GONE, KEEP, NEWER, WAITING, Choice, Decided,
+                              Question, Row, what_changed)
+from ..core.decisionwords import when
 
 BLUE, BLUE_HOVER = "#4dabf7", "#74c0fc"         # the chips' colour: information, no warning
 TEXT, GREY, FAINT, AMBER = "#c7d0db", "#8b95a4", "#7f8a99", "#f0883e"
 
-#: what ``Choice.who`` begins with for a value typed on this PC
-YOU = "You"
 GONE_VALUE = "is not there any more"
-NEWER_NEEDED = "This needs a newer ferroDAC."
-CHANGED = "Somebody has just changed this. Please look again."
-CHANGED_HERE = "You have changed this since. Please choose again."
-ENDED = "Decided meanwhile."
+ENDED = "✓  Decided meanwhile."             # (when nobody knows more: ``decisions.ended``)
 CHOOSE_AGAIN, LOOK_AGAIN = "Choose again", "Look again"
 CHOOSE_AGAIN_TIP = ("Shows the values again. Nothing changes until you choose another one.")
 LOOK_AGAIN_TIP = "Shows the values as they are now. Nothing is decided by it."
@@ -43,34 +38,11 @@ VALUE_LINES = 4             # of a long value, then "Show all"
 NOTE_CHARS = 190            # of the line a card closes with (it names the value, which may be long)
 BUTTON_WIDTH = 118          # the least, so that the buttons of all cards stand in one column
 
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
-
-def when(at: str, now: "datetime | None" = None) -> str:
-    """"today 09:14", "yesterday 17:40", "30 Dec 15:21", and with the year when it is not this
-    one. Local time; "" when nobody knows. (Not ``strftime``'s month: that is in the PC's
-    language, the rest of the window is not.)"""
-    try:
-        t = datetime.fromisoformat(at)
-        if t.tzinfo is None:
-            t = t.replace(tzinfo=timezone.utc)
-        t = t.astimezone()
-    except (TypeError, ValueError, OverflowError, OSError):
-        return ""
-    today = (now or datetime.now()).date()
-    clock = f"{t.hour:02}:{t.minute:02}"
-    if t.date() == today:
-        return f"today {clock}"
-    if t.date() == today - timedelta(days=1):
-        return f"yesterday {clock}"
-    year = f" {t.year}" if t.year != today.year else ""
-    return f"{t.day} {_MONTHS[t.month - 1]}{year} {clock}"
-
 
 def in_one_line(text: str, chars: int = NOTE_CHARS) -> str:
     """A sentence about a value, without the middle of a very long one: what was chosen stands
     at its beginning, what became of it at its end."""
-    text = ", ".join(s for s in text.splitlines() if s.strip())
+    text = ", ".join(s.strip() for s in text.splitlines() if s.strip())
     if len(text) <= chars:
         return text
     tail = chars // 3
@@ -430,7 +402,7 @@ class Card(_Held):
             self._order += [value.more, b]
             self._dress(c, on, known)
         if not known:
-            grid.addWidget(Text(NEWER_NEEDED, GREY), len(q.choices), 1, 1, 2)
+            grid.addWidget(Text(NEWER, GREY), len(q.choices), 1, 1, 2)
         self._put(body)
 
     def _dress(self, c: Choice, on: bool, known: bool = True) -> None:
@@ -537,8 +509,8 @@ class Card(_Held):
             self.chosen = d.chosen if d.chosen >= 0 else n
             self._close("✓  " + d.text.lstrip("✓ "), CHOOSE_AGAIN if d.again else "", small)
         elif self.state == self.AGAIN and d.question is None:
-            self.state = self.DONE          # the first choice stands; one can try again
-            self._close(d.text, CHOOSE_AGAIN, small)
+            self.state = self.DONE          # the first choice stands, or what came after it
+            self._close(d.text, CHOOSE_AGAIN if d.again else "", small)
         elif self.state == self.ENDED and d.question is None:
             self._close(d.text, "", small)  # (it ended while the person was asked)
         else:
@@ -557,8 +529,7 @@ class Card(_Held):
         if q is None:
             if self.to_decide:
                 self.state, self._next = self.ENDED, None
-                ended = ended.lstrip("✓ ") or ("" if self._why else ENDED)
-                self._close("✓  " + ended if ended else self._why, "")
+                self._close(ended or self._why or ENDED, "")
         elif q.id in self._past or (
                 q.id == self.q.id and self.state in (self.DONE, self.AGAIN)):
             return                          # a look from before the last click here
@@ -575,7 +546,7 @@ class Card(_Held):
             self._why = ""
             self._next = q
             self.state = self.CLOSED
-            self._close(CHANGED_HERE if _by_me(self.q, q) else CHANGED, LOOK_AGAIN)
+            self._close(what_changed(self.q, q), LOOK_AGAIN)
         if focus:
             self._focus_here()
 
@@ -612,13 +583,6 @@ class Card(_Held):
 
 def place(q: Question) -> tuple:
     return q.rel, str(q.entry.get("field", "")) or q.id
-
-
-def _by_me(was: Question, now: Question) -> bool:
-    """Whether everything that is new in a question was typed on this PC."""
-    have = {(c.text, c.who, c.at) for c in was.choices}
-    new = [c for c in now.choices if (c.text, c.who, c.at) not in have]
-    return bool(new) and all(c.who.startswith(YOU) for c in new)
 
 
 def _button_text(c: Choice, on: bool) -> str:

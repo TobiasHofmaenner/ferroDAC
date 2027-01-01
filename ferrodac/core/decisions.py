@@ -10,7 +10,7 @@ ones another program holds open.
     look(here, cache) -> Lists                      all rows; on a worker, one look at a time
     ended(here, questions) -> {id: sentence}        what became of questions; on a worker
     choose(project, here, question, n, ...)         a click, on the window's thread, which
-    choose_again(...)   keep_all(...)               takes as long as a save
+    choose_again(..., was)   keep_all(...)          takes as long as a save
     delete_copy(project, here, row)                 a row's button, likewise
     looked(folder, lists)                           somebody has the window open
 
@@ -645,14 +645,20 @@ def looked(folder: str, lists: Lists) -> None:
 
 
 def ended(here: Here, questions: Iterable[Question]) -> dict:
-    """{id: "Ben · CRYO-PC has chosen “Main chamber”."} of questions that are not open any
-    more, where the file still says who it was. That is there for a moment only
-    (``sharedstate/answer.py``)."""
+    """{id: sentence} of questions that are not open any more, where that is known: "✓  Ben ·
+    CRYO-PC has chosen “Main chamber”." as long as the file says who it was, which is for a moment
+    only (``sharedstate/answer.py``); and that the layout or the item is not there any more,
+    which nobody may have decided: it can have another name."""
     out: dict = {}
     for q in questions:
+        if is_layout(q.rel) and not os.path.lexists(_path(here, q.rel)):
+            out[q.id] = NO_LAYOUT
+            continue
         doc = read(_bytes(_path(here, q.rel)) or b"")[0]
         mark = conflicts.read(doc).get(q.entry["field"])
         if mark is None or len(mark.claims) != 1:
+            if doc is not None and _item_is_gone(q, doc):
+                out[q.id] = f"{_first_up(q.item) or 'This'} is not there any more."
             continue
         (c,) = mark.claims.values()
         alternatives = [o.key for o, _ in answer.possible(_schema(q.rel), doc or {}, q.entry)]
@@ -660,9 +666,22 @@ def ended(here: Here, questions: Iterable[Question]) -> dict:
                        and alternatives[x.n] == c.key), None)
         if chosen is not None:
             who = "You have" if _is_ours(here, c) else f"{_first_up(_who(c, False))} has"
-            out[q.id] = f"{who} chosen {_quoted(chosen.text)}." if chosen.does == USE else \
-                f"{who} {'kept' if chosen.does == KEEP else 'deleted'} {q.item}."
+            out[q.id] = f"✓  {who} chosen {_quoted(chosen.text)}." if chosen.does == USE else \
+                f"✓  {who} {'kept' if chosen.does == KEEP else 'deleted'} {q.item}."
     return out
+
+
+def _item_is_gone(q: Question, doc: dict) -> bool:
+    """Whether the chart, the procedure that the question is about, or is in, is missing."""
+    try:
+        at: Any = answer.place(_schema(q.rel), doc, q.entry["field"])
+    except answer.NotHere:
+        return False
+    while at.up is not None:
+        if isinstance(at.node, Keyed) and at.values[0] is MISSING:
+            return True
+        at = at.up
+    return False
 
 
 def _bytes(path: str) -> "bytes | None":
@@ -688,6 +707,7 @@ def _quoted(text: str) -> str:
 
 AGAIN_OWN = "You have changed this since. Please choose again."
 AGAIN = "Somebody has just changed this. Please look again."
+SINCE = "This was changed after your choice. It stays as it is now."
 NO_LAYOUT = "This layout is not there any more."
 NOT_SAVED = "Not done: your last change could not be saved. Try again."
 NEWER = "This needs a newer ferroDAC."
@@ -726,16 +746,24 @@ def choose(project: Any, here: Here, q: Question, n: int, *,
                    delete_layout or project.delete_layout, online, now)
 
 
-def choose_again(project: Any, here: Here, q: Question, n: int, *,
+def choose_again(project: Any, here: Here, q: Question, n: int, was: int, *,
                  save: "Callable[[], bool] | None" = None,
                  switch_off: "Callable[[list], list] | None" = None,
                  online: bool = True, now: "float | None" = None) -> Decided:
-    """Another choice, ``q`` being the question as it was before the first. Only as long as
-    what was chosen then is still there. As ``choose``."""
+    """Another choice, ``q`` being the question as it was before the first, and ``was`` the
+    number of what was chosen then. Only as long as that is still there: what somebody has made
+    of it since, this person has not seen. As ``choose``; when nothing could be written the
+    first choice stands, and one can try ``again``."""
     c = next((c for c in q.choices if c.n == n), None)
     if c is None:
-        return Decided(False, AGAIN)
-    return _decide(project, here, q, c, answer.answer_again, save, switch_off, None, online, now)
+        return Decided(False, SINCE, again=False)
+    d = _decide(project, here, q, c, lambda *of: answer.answer_again(*of, was), save, switch_off,
+                None, online, now)
+    if d.question is q:
+        return replace(d, question=None)
+    if d.ok or d.question is not None:      # (it is asked about anew)
+        return d
+    return replace(d, text=NO_LAYOUT if d.text == NO_LAYOUT else SINCE, again=False)
 
 
 def keep_all(project: Any, here: Here, questions: Iterable[Question], *,
@@ -885,10 +913,15 @@ def _refused(here: Here, q: Question, was_open: bool) -> Decided:
     is_now = _question(here, words, found, _typed_here(here))
     if words.at(q.entry["field"]) is None:
         return Decided(False, NEWER, is_now)
-    had = {(c.text, c.at) for c in q.choices}
-    new = [c for c in is_now.choices if (c.text, c.at) not in had]
-    own = was_open or bool(new) and all(c.who == YOU for c in new)
-    return Decided(False, AGAIN_OWN if own else AGAIN, is_now)
+    return Decided(False, AGAIN_OWN if was_open else what_changed(q, is_now), is_now)
+
+
+def what_changed(was: Question, now: Question) -> str:
+    """What to say of a question that is not as the person saw it: whether all that is new in
+    it was typed on this PC."""
+    had = {(c.text, c.at) for c in was.choices}
+    new = [c for c in now.choices if (c.text, c.at) not in had]
+    return AGAIN_OWN if new and all(c.who == YOU for c in new) else AGAIN
 
 
 def _not_written(rel: str, exc: Exception) -> str:

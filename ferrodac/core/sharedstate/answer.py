@@ -1,7 +1,7 @@
 """A person decides an open question of a file (conflicts.py).
 
     answer(schema, doc, entry, n, who)         the document with alternative ``n`` in force
-    answer_again(schema, doc, entry, n, who)   another alternative, after an answer
+    answer_again(schema, doc, entry, n, who, was)   another alternative, after ``was``
     keep(schema, doc, entries, who)            what is in force stays, for several at once
     possible(schema, doc, entry)               which alternatives can be chosen at all
 
@@ -93,12 +93,11 @@ def keep(schema: Node, doc: dict, entries: Iterable[dict], who: Claim) -> dict:
     return doc
 
 
-def answer_again(schema: Node, doc: dict, entry: dict, n: int, who: Claim,
-                 was: "int | None" = None) -> dict:
+def answer_again(schema: Node, doc: dict, entry: dict, n: int, who: Claim, was: int) -> dict:
     """Another choice, ``entry`` being the question as it was before the first. ``was``:
-    what was chosen then. Only as long as the place still holds that (without ``was``: one
-    of the other alternatives). An item that was deleted cannot be had back like this: what
-    referred to it is gone as well."""
+    what was chosen then. Only as long as the place still holds that: another of the
+    alternatives is what somebody has chosen since. An item that was deleted cannot be had
+    back like this: what referred to it is gone as well."""
     mark, chosen = mark_of(entry), _chosen(schema, doc, entry, n)
     if mark.path in _marks(open_conflicts(schema, doc)):
         raise NotHere(mark.path)        # somebody has chosen something else, or edited it
@@ -112,7 +111,7 @@ def answer_again(schema: Node, doc: dict, entry: dict, n: int, who: Claim,
             m.in_force is MISSING or not edited(node_at(at), m.in_force, now)
             for m in (mark, trace) if m)
     alternatives = [c for c, _ in possible(schema, doc, entry)]
-    if not any(holds(c.value) for i, c in enumerate(alternatives) if i != n and was in (None, i)) \
+    if was == n or not 0 <= was < len(alternatives) or not holds(alternatives[was].value) \
             or now is MISSING and isinstance(at.node, Keyed) and not at.node.deletion_stands:
         raise NotHere(mark.path)
     return _decided(schema, doc, replace(mark, in_force=now, claims={

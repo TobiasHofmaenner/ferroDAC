@@ -369,7 +369,7 @@ def test_another_project_is_opened(benches):
     assert a.w._deciding.chip.isHidden() and not w._cards and "Looking for changes" in says(w)
     a.built.clear()
     q = old["Chart “theirs 2” › title"]
-    for d in (a.w._deciding.choose(q, 0), a.w._deciding.choose_again(q, 0),
+    for d in (a.w._deciding.choose(q, 0), a.w._deciding.choose_again(q, 0, 1),
               a.w._deciding.keep_all([q])[q.id]):
         assert not d.ok and d.text == "This belongs to another project. Open that one first."
     assert a.raw() == raw

@@ -268,8 +268,8 @@ class Answers(Hunt):
             before = self.files(b)
             got = d.choose(q, n)
             if got.ok and got.again and rng.random() < .3:
-                n = rng.choice([c.n for c in q.choices if c.possible and c.n != n])
-                got = d.choose_again(q, n)
+                was, n = n, rng.choice([c.n for c in q.choices if c.possible and c.n != n])
+                got = d.choose_again(q, n, was)
                 assert got.ok, got.text                 # (nothing has happened in between)
                 self.count["chose again"] += 1
             picks = [(q, n)] if got.ok else []

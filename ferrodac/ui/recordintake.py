@@ -664,9 +664,9 @@ class RecordIntake(QObject):
             p.put_back.difference_update(done.in_question)
             self._news.get(_UNDONE, {}).pop(p, None)
         if p.put_back and p not in self._news.get(_UNDONE, {}):
-            self._tell_user(p, _UNDONE, "a colleague's version has put back "
-                            f"{_n(len(p.put_back), 'change', 'changes')} made here "
-                            f"({_LISTED})")
+            n = len(p.put_back)     # (by an older version, or by somebody who meant it)
+            self._tell_user(p, _UNDONE, f"{_n(n, 'change', 'changes')} made here "
+                            f"{'is' if n == 1 else 'are'} gone again ({_LISTED})")
         elif done.gone:
             self._tell_user(p, _GONE, "a colleague's version has closed "
                             f"{_n(len(done.gone), 'open question', 'open questions')} "
@@ -757,7 +757,7 @@ _KEPT = f"One of the two counts now, the other one is kept. {CHOOSE}"
 _ASKED = ("changes meet a colleague's, and both versions are kept. To choose, open each project: "
           "Project ▸ Changes to decide…")
 _RENAMED = "channels have new names (see the Log)"
-_UNDONE = f"a colleague's version has put back changes made here ({_LISTED})"
+_UNDONE = f"changes made here are gone again ({_LISTED})"
 _GONE = f"a colleague's version has closed open questions ({_LISTED})"
 _BACK = "the hub is back at an older state. What it lacks goes up again from here"
 _ABSENT = "this PC cannot store some layouts, colleagues keep them (see the Log)"

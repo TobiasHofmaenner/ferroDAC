@@ -93,8 +93,8 @@ class App:
         self.did.append(("choose", q, n))
         return self._decided(q, n)
 
-    def choose_again(self, q, n):
-        self.did.append(("again", q, n))
+    def choose_again(self, q, n, was):
+        self.did.append(("again", q, n, was))
         return self._decided(q, n)
 
     def keep_all(self, questions):
@@ -343,7 +343,7 @@ def test_choosing_again(qapp, window):
     _button(card, "Choose again").click()
     _button(card, "Use this instead").click()
     _pump(qapp)
-    assert w._do.did[1:] == [("again", TITLE, 1)]   # the question as it was before the answer
+    assert w._do.did[1:] == [("again", TITLE, 1, 0)]    # the question as it was before the answer
     assert "✓  “Chamber pressure” is in use. It goes to every PC." in _says(card)
     assert _unmoved(w, before) == []
     assert "1 to decide" in _says(w)
@@ -361,7 +361,21 @@ def test_choosing_again_that_was_not_possible_leaves_the_first_choice(window):
     w._do.answer = None
     _button(card, "Choose again").click()
     _button(card, "Use this instead").click()
-    assert w._do.did[-1] == ("again", TITLE, 1)
+    assert w._do.did[-1] == ("again", TITLE, 1, 0)
+
+
+def test_choosing_again_after_somebody_else_has(qapp, window):
+    """There is nothing left to choose here then: no button, and the line says what stays."""
+    w = window(_lists(TITLE, GAUGE))
+    card = w._cards[0]
+    before = _places(w)
+    _button(card, "Use this instead").click()
+    _button(card, "Choose again").click()
+    w._do.answer = Decided(False, "This was changed after your choice.", again=False)
+    _button(card, "Use this instead").click()
+    _pump(qapp)
+    assert "This was changed after your choice." in _says(card) and "✓" not in _says(card)
+    assert card.buttons() == [] and "1 to decide" in _says(w) and _unmoved(w, before) == []
 
 
 def test_a_deletion_asks_once(qapp, window):
@@ -605,12 +619,14 @@ def test_lists_that_come_from_within_a_click(qapp, window):
 def test_decided_elsewhere_says_so_in_its_place(qapp, window):
     w = window(EVERYTHING)
     before = _places(w)
-    w.set_lists(_lists(PROC), {TITLE.id: "Anna · LAB-PC-2 chose “Main chamber”."})
+    w.set_lists(_lists(PROC), {TITLE.id: "✓  Anna · LAB-PC-2 has chosen “Main chamber”.",
+                               GAUGE.id: "The gauge “Load lock” is not there any more."})
     _pump(qapp)
     assert _unmoved(w, before) == []
     title, gauge, proc, other = w._cards
-    assert "✓  Anna · LAB-PC-2 chose “Main chamber”." in _says(title)
-    assert "✓  Decided meanwhile." in _says(gauge) and "✓  Decided meanwhile." in _says(other)
+    assert "✓  Anna · LAB-PC-2 has chosen “Main chamber”." in _says(title)
+    assert "The gauge “Load lock” is not there any more." in _says(gauge)
+    assert "✓" not in _says(gauge) and "✓  Decided meanwhile." in _says(other)
     assert title.buttons() == gauge.buttons() == other.buttons() == []
     assert proc.state == "open" and "1 to decide" in _says(w)
     gone, copy, back, waiting = w._lines

@@ -59,6 +59,7 @@ from ._common import (LastingLine, app_settings, color_for, colors_to_fix, expor
                       recording_refusal, your_name)
 from .arrangement import Arranger
 from .arrangement_actions import ArrangementActions, existing_layout
+from .decide import ChangedChip, DecideChip
 from .deciding import Deciding
 from .hubclient import ConnectHubDialog, HubController
 from .interactions import HubReasks, PendingInteractions, RequestsPanel, RequestToast
@@ -512,7 +513,11 @@ class MainWindow(QMainWindow):
         # hub link + store-sync read-out in the status bar, and a recoloured Hub
         # button when connected (the sync runs headlessly in the background).
         self.sync_status = SyncStatusWidget()
-        self.statusBar().addPermanentWidget(self.sync_status)
+        # left of it, so that it stays where it is when they come and go: what there is to
+        # decide, and whether the open layout has changed since it was opened (``Deciding``)
+        self.signs = DecideChip(self), ChangedChip(self)
+        for w in (*reversed(self.signs), self.sync_status):
+            self.statusBar().addPermanentWidget(w)
         self.sync_status.not_kept_opened.connect(self._show_log)
         self.hub.sync_status.connect(self.sync_status.set_state, Qt.QueuedConnection)
         self.hub.connection_changed.connect(self._on_hub_connection,
@@ -2285,8 +2290,7 @@ class MainWindow(QMainWindow):
         # what there is to decide in the open project, and whether its open layout has
         # changed since it was opened (DESIGN §8.6.8)
         self._deciding = Deciding(self)
-        for w in (self._deciding.changed, self._deciding.chip, self._sync_chip):
-            self.statusBar().addPermanentWidget(w)
+        self.statusBar().addPermanentWidget(self._sync_chip)
         # …and its record comes from the hub, beside that (opt-in): merged into the
         # folder by a worker, which publishes what the hub's lacks (DESIGN §8.2)
         self._hub_records = recordintake.RecordIntake(

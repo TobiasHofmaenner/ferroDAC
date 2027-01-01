@@ -458,7 +458,7 @@ def test_a_question_of_a_later_version_is_left_to_it():
 
 # --- choosing again -------------------------------------------------------------------------
 
-def again(rel, doc, entry, wanted, was=None, at=T0 + 660):
+def again(rel, doc, entry, wanted, was, at=T0 + 660):
     schema = classify(rel).schema
     values = [c.value for c, _ in A.possible(schema, doc, entry)]
     n = next(i for i, v in enumerate(values) if v is wanted or wanted not in (KEPT, MISSING)
@@ -500,19 +500,22 @@ def test_choosing_again_never_overwrites_what_somebody_did_since():
     with pytest.raises(A.NotHere):
         again(LAYOUT, asks, entry, "P main", n)
     with pytest.raises(A.NotHere):                  # it says that already
-        again(LAYOUT, once, entry, "Chamber")
+        again(LAYOUT, once, entry, "Chamber", n)
+    # …also when it is another one of the values that were asked about
+    with pytest.raises(A.NotHere):
+        again(LAYOUT, changed(once, sets("chart-1", title="P main")), entry, "Chamber", n)
 
 
 def test_after_keep_it_can_be_deleted_and_not_the_other_way_round():
     before, place = chart_or_not(), "layout/panels[chart-1]"
-    entry, _ = nth(LAYOUT, before, place, KEPT)
+    entry, n = nth(LAYOUT, before, place, KEPT)
     kept = decide(LAYOUT, before, place, KEPT)
-    gone = again(LAYOUT, kept, entry, MISSING)
+    gone = again(LAYOUT, kept, entry, MISSING, n)
     assert panel(gone, "chart-1") is None and "chart-1" not in json.dumps(gone["layout"])
     with pytest.raises(A.NotHere):
-        again(LAYOUT, changed(kept, sets("chart-1", title="Edited since")), entry, MISSING)
+        again(LAYOUT, changed(kept, sets("chart-1", title="Edited since")), entry, MISSING, n)
     with pytest.raises(A.NotHere):
-        again(LAYOUT, decide(LAYOUT, before, place, MISSING), entry, KEPT)
+        again(LAYOUT, decide(LAYOUT, before, place, MISSING), entry, KEPT, 1 - n)
 
 
 # --- the other files -----------------------------------------------------------------------
@@ -571,11 +574,11 @@ def test_a_procedure_whose_deletion_counts_can_be_had_back_and_deleted_again():
     before = asked(rel, PROCEDURES, {"version": 1, "instances": []}, limit(1e-7))
     there = limit(1e-7)["instances"][0]
     assert before["instances"] == []
-    entry, _ = nth(rel, before, "instances[i1]", MISSING)
+    entry, n = nth(rel, before, "instances[i1]", MISSING)
     deleted = decide(rel, before, "instances[i1]", MISSING)
-    back = again(rel, deleted, entry, there)
+    back = again(rel, deleted, entry, there, n)
     assert back["instances"] == [there] and not questions(rel, back)
-    assert again(rel, back, entry, MISSING, at=T0 + 700)["instances"] == []
+    assert again(rel, back, entry, MISSING, 1 - n, at=T0 + 700)["instances"] == []
 
 
 # --- any schema ------------------------------------------------------------------------------

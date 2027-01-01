@@ -121,24 +121,54 @@ def test_keep_and_delete(project):
     d = choose(project, q, pick(q, "Keep"))
     assert (d.ok, d.text, d.again) == (
         True, "The gauge “Chamber” stays. It goes to every PC.", True)
-    d = D.choose_again(project, here(project.path), q, pick(q, "Delete"), now=NOW + 60)
+    keep, delete = pick(q, "Keep"), pick(q, "Delete")
+    d = D.choose_again(project, here(project.path), q, delete, keep, now=NOW + 60)
     assert (d.ok, d.text, d.again) == (
         True, "The gauge “Chamber” is deleted. It goes to every PC.", False)
     layout = doc(project)["layout"]
     assert "gauge-8" not in json.dumps([layout["panels"], layout["routes"]])
-    d = D.choose_again(project, here(project.path), q, pick(q, "Keep"), now=NOW + 99)
-    assert not d.ok and d.text == D.AGAIN, "the file no longer has it"
+    d = D.choose_again(project, here(project.path), q, keep, delete, now=NOW + 99)
+    assert not d.ok and not d.again, "the file no longer has it"
 
 
 def test_choosing_again(project):
     [q] = two(project, TITLES)
     assert choose(project, q, 0).ok
-    d = D.choose_again(project, here(project.path), q, 1, now=NOW)
+    d = D.choose_again(project, here(project.path), q, 1, 0, now=NOW)
     assert d.ok and d.again and d.chosen == 1 and "“Chamber pressure”" in d.text
     assert item(doc(project), "chart-1")["title"] == "Chamber pressure"
     put(Path(project.path), MAIN, changed(doc(project), sets("chart-1", title="Third")))
-    d = D.choose_again(project, here(project.path), q, 0, now=NOW)
+    d = D.choose_again(project, here(project.path), q, 0, 1, now=NOW)
     assert not d.ok and item(doc(project), "chart-1")["title"] == "Third"
+
+
+def test_choosing_again_when_somebody_else_has_chosen_since(project):
+    """Three titles. Ours was chosen here, and then somebody has set his again. That is one of the
+    values the card knows, but not the one it says is in use."""
+    base, three = rich(), ("of A", "of B", "of C")
+    a, b, c = (changed(base, sets("chart-1", title=t)) for t in three)
+    put(Path(project.path), MAIN, asked(MAIN, base, read(asked(MAIN, base, a, b))[0], c))
+    [q] = questions(project.path)
+    of = {t: pick(q, t) for t in three}
+    assert choose(project, q, of["of A"]).ok
+    again = lambda n, was: D.choose_again(project, here(project.path), q, n, was, now=NOW + 5)  # noqa: E731
+    path = Path(project.path) / MAIN
+    put(Path(project.path), MAIN, changed(doc(project), sets("chart-1", title="of C")))
+    raw = path.read_bytes()
+    d = again(of["of B"], of["of A"])
+    assert (d.ok, d.text, d.question, d.again) == (
+        False, "This was changed after your choice. It stays as it is now.", None, False)
+    assert path.read_bytes() == raw
+    # what could not be written can be tried again, and it is asked anew when two disagree
+    put(Path(project.path), MAIN, changed(doc(project), sets("chart-1", title="of A")))
+    with pytest.MonkeyPatch.context() as held:
+        held.setattr(layoutsave, "put_file", _refuses(PermissionError(errno.EACCES, "in use")))
+        d = again(of["of B"], of["of A"])
+    assert (d.ok, d.question, d.again) == (False, None, True) and "another program" in d.text
+    assert again(of["of B"], of["of A"]).ok
+    put(Path(project.path), MAIN, asked(MAIN, base, b, changed(base, sets("chart-1", title="D"))))
+    d = again(of["of A"], of["of B"])
+    assert not d.ok and d.question == questions(project.path)[0]
 
 
 def test_a_choice_that_is_not_possible(project):
@@ -235,7 +265,8 @@ def test_what_a_choice_starts_is_switched_off_before(project, anna, ben, wanted,
     # and with the other choice after it
     runner = Runner(path, "pr1", "pr2")
     before = path.read_bytes()
-    d = D.choose_again(project, here(project.path), q, again, now=NOW, switch_off=runner.switch_off)
+    d = D.choose_again(project, here(project.path), q, again, wanted, now=NOW,
+                       switch_off=runner.switch_off)
     there = {i["id"]: i for i in doc(project, PROCEDURES)["instances"]}
     assert d.ok and there.get("pr1") == {i["id"]: i for i in (anna, ben)[again]["instances"]}.get("pr1")
     was, now = (json.loads(raw)["instances"] for raw in (before, path.read_bytes()))
@@ -248,7 +279,7 @@ def test_what_is_said_of_a_procedure_that_comes_back(project):
     ask(project, PROCEDURES, procedures(), {"version": 1, "instances": []}, procedures(name="X"))
     [q] = questions(project.path)
     assert choose(project, q, 1).text == "The procedure “X” is there again, switched off. It goes to every PC."
-    assert D.choose_again(project, here(project.path), q, 0, now=NOW).text.startswith(
+    assert D.choose_again(project, here(project.path), q, 0, 1, now=NOW).text.startswith(
         "The procedure “X” stays deleted")
 
 
@@ -294,7 +325,7 @@ def test_a_layout_that_is_gone_or_broken(project):
     path.unlink()
     d = choose(project, q, 0)
     assert (d.ok, d.text, d.question) == (False, "This layout is not there any more.", None)
-    assert D.choose_again(project, here(project.path), q, 0).text == d.text
+    assert D.choose_again(project, here(project.path), q, 0, 1).text == d.text
     assert D.keep_all(project, here(project.path), [q])[q.id].text == d.text
 
 
@@ -370,7 +401,7 @@ def test_a_layout_is_only_deleted_as_it_was_seen(project):
     names = []
     d = choose(project, d.question, pick(q, "Delete"), delete_layout=names.append)
     assert names == ["Bakeout"] and not d.ok and "another program has “Bakeout” open" in d.text
-    d = D.choose_again(project, here(project.path), d.question, pick(q, "Delete"))
+    d = D.choose_again(project, here(project.path), d.question, pick(q, "Delete"), pick(q, "Keep"))
     assert not d.ok and (Path(project.path) / MAIN).exists()
 
 
@@ -441,10 +472,25 @@ def test_who_has_decided_it(project):
     title, gauge = sorted(every, key=lambda q: bool(q.item))
     assert choose(project, title, 0, "Cleo").ok and choose(project, gauge, pick(gauge, "Keep")).ok
     assert D.ended(me, every) == {
-        title.id: "Cleo · CLEO-PC has chosen “Main chamber”.",
-        gauge.id: "You have kept the gauge “Chamber”."}
-    (Path(project.path) / MAIN).unlink()
-    assert D.ended(me, every) == {}
+        title.id: "✓  Cleo · CLEO-PC has chosen “Main chamber”.",
+        gauge.id: "✓  You have kept the gauge “Chamber”."}
+
+
+def test_a_question_that_ended_because_the_thing_is_gone(project):
+    """Nobody has to have decided that: no tick. The layout can have another name."""
+    every = two(project, TITLES, (without("gauge-8"), state("gauge-8", max=10.0)))
+    me = here(project.path)
+    title, gauge = sorted(every, key=lambda q: bool(q.item))
+    whole_file = doc(project)
+    put(Path(project.path), MAIN, {k: v for k, v in changed(
+        whole_file, without("gauge-8"), without("chart-1")).items() if k != CONFLICTS})
+    assert D.ended(me, every) == {title.id: "This is not there any more.",
+                                  gauge.id: "The gauge “Chamber” is not there any more."}
+    put(Path(project.path), MAIN, {k: v for k, v in whole_file.items() if k != CONFLICTS})
+    assert D.ended(me, every) == {}, "they are there, and nobody knows how it ended"
+    project.rename_layout("Bakeout", "Survey")
+    assert D.ended(me, every) == dict.fromkeys(
+        (title.id, gauge.id), "This layout is not there any more.")
 
 
 # --- Project.change_file ----------------------------------------------------------------------------------

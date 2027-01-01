@@ -78,10 +78,13 @@ class Deciding(QObject):
     TRY_MS = 5000                   # to save again what could not be saved
     LINE_MS = 12000                 # a line in the status bar
 
+    chip: DecideChip
+    changed: ChangedChip
+
     def __init__(self, app: Any) -> None:
         super().__init__(app)
         self._app = app
-        self.chip, self.changed = DecideChip(app), ChangedChip(app)
+        self.chip, self.changed = app.signs
         self.chip.clicked.connect(self.open_window)
         self.changed.clicked.connect(self._show_clicked)
         self.window: "DecideWindow | None" = None
@@ -161,15 +164,29 @@ class Deciding(QObject):
         # (the screen can show another layout by now: the next look knows)
         self.news = got.news if got.seen is self._app._seen else self.news
         self.changed.show_changes(self.news)
-        if self._say_open and got.seen is self._app._seen:
-            self._say_open = False
+        if got.seen is self._app._seen:
             self._say_what_waits(got)
 
     def _say_what_waits(self, got: _Look) -> None:
         rel = got.here.open_layout
-        if rel and not self._window_open() and any(q.rel == rel for q in got.lists.mine):
+        opened, self._say_open = self._say_open, False
+        if not any(q.rel == rel for q in got.lists.mine):
+            self._over(self._line)              # (decided on another PC by now)
+        elif opened and not self._window_open():
             name = os.path.basename(rel)[:-len(".json")]
             self._say(f"Layout “{name}” has values to decide (click “to decide”, below right)")
+
+    def _was_read(self) -> None:
+        """The person is where the lines in the status bar lead to. They do not come back after
+        what is said next, when all may have been decided."""
+        self._over(self._line, self._app._question_line)
+
+    def _over(self, *lines: LastingLine) -> None:
+        bar = self._app.statusBar()
+        for line in lines:
+            line.over()
+            if line.text and bar.currentMessage() == line.text:
+                bar.clearMessage()
 
     def _say(self, text: str) -> None:
         self._line.due(text, self.LINE_MS)
@@ -203,6 +220,7 @@ class Deciding(QObject):
         p = self._project()
         self._at = (p.id, p.path) if p is not None else ("", "")
         self.lists, self.news = None, ""
+        self._over(self._line)
         self._shown()
         self.chip.show_lists(None)
         self.changed.show_changes("")
@@ -235,6 +253,7 @@ class Deciding(QObject):
                 self.window.show_looking(p.id, p.name)
             else:
                 self.window.set_lists(Lists())
+        self._was_read()
         self.window.open_beside(self._app)
 
     def opened(self) -> None:
@@ -269,8 +288,9 @@ class Deciding(QObject):
         return self._choose(q, lambda p, here, how: decisions.choose(p, here, q, n, **how),
                             session)
 
-    def choose_again(self, q: Question, n: int) -> Decided:
-        return self._choose(q, lambda p, here, how: decisions.choose_again(p, here, q, n, **how))
+    def choose_again(self, q: Question, n: int, was: int) -> Decided:
+        return self._choose(
+            q, lambda p, here, how: decisions.choose_again(p, here, q, n, was, **how))
 
     def _choose(self, q: Question, decide: Callable[..., Decided],
                 session: "dict | None" = None) -> Decided:
@@ -313,6 +333,7 @@ class Deciding(QObject):
         """It is in the files. The views of them follow, the hub and the history, and the
         screen when it has to."""
         app = self._app
+        self._was_read()
         app._on_project_files(p.id, sorted({q.rel for q in questions}))
         app._refresh_explorer()
         try:

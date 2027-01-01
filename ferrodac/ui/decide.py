@@ -32,9 +32,9 @@ class Actions(Protocol):
     application looks at the folder again and hands the window new ``Lists``."""
 
     def choose(self, q: Question, n: int) -> Decided: ...
-    def choose_again(self, q: Question, n: int) -> Decided:
+    def choose_again(self, q: Question, n: int, was: int) -> Decided:
         """Another choice for a question that was answered in this window. ``q``: as it was
-        before the answer."""
+        before the answer, ``was``: the number of what was chosen then."""
         ...
     def keep_all(self, questions: "list[Question]") -> "dict[str, Decided]":
         """Everything stays as it is now: one write per file. By the id of the question."""
@@ -263,8 +263,8 @@ class DecideWindow(QDialog):
 
     def set_lists(self, lists: Lists, ended: "dict[str, str] | None" = None) -> None:
         """A new look at the open project; ``Lists()`` when none is open. ``ended``: how
-        questions that are not in it any more came to their end, by id ("Anna · LAB-PC-2 chose
-        “Main chamber”."), where that is known."""
+        questions that are not in it any more came to their end, by id ("✓  Anna · LAB-PC-2 has
+        chosen “Main chamber”."), where that is known."""
         self._lists, self._looking = lists, False
         self._ended.update(ended or {})
         self._news = True
@@ -476,7 +476,8 @@ class DecideWindow(QDialog):
             self._choose(card, q, n, again)
 
     def _choose(self, card: Card, q: Question, n: int, again: bool) -> None:
-        d = self._act(self._do.choose_again if again else self._do.choose, q, n)
+        d = self._act(self._do.choose_again, q, n, card.in_use()) if again \
+            else self._act(self._do.choose, q, n)
         if card in self._cards:
             card.take(n, d)
             self._tally()

@@ -663,8 +663,10 @@ def taken_back(mine: list, docs: Files, files: Files) -> "tuple[list, list]":
     say which, so nothing is repaired: the bench only notes it down.
 
     -> (the rows still in force, the undone ones as (file, path, value, what is there now)).
-    A row whose value is simply another one by now, an ordinary next edit, is in neither. Nor
-    is the channel of a gauge that is there again itself: that is one change to a person."""
+    A row whose value is simply another one by now, an ordinary next edit, is in neither; but if
+    the question about the two can only come by git, later, it stays, to know ours again then
+    (``typed_here``), and nothing undoes it any more. Nor is the channel of a gauge that is there
+    again itself among them: that is one change to a person."""
     left, undone = [], []
     for row in mine:
         rel, path, new, was, _at = row
@@ -676,6 +678,8 @@ def taken_back(mine: list, docs: Files, files: Files) -> "tuple[list, list]":
             left.append(row)
         elif (is_item(path) or said in was) and value(files, rel, path) == said:
             undone.append((rel, path, new, said))
+        elif not is_layout(rel):            # (a record has the questions of layouts only)
+            left.append([rel, path, new, [], _at])
     things: dict = {}
     for rel, path, *_ in filter(lambda u: is_item(u[1]), undone):
         things.setdefault(rel, set()).add(path[-1].partition(" ")[2])
