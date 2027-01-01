@@ -699,25 +699,9 @@ def test_a_file_that_was_open_when_the_app_was_closed(qapp, tmp_path, monkeypatc
 
 # -- files that were missing ------------------------------------------------------------
 
-def _button(r):
-    from ferrodac.ui.projectsync import PutBackButton
-    return PutBackButton(r.svc, lambda: "p1")
+# (The window "Changes to decide" asks: tests/test_deciding_in_the_app.py, test_decide_window.py.)
 
-
-def _answer(monkeypatch, text):
-    """The next question of the app is answered with the button ``text``."""
-    from qtpy.QtWidgets import QMessageBox
-    asked = []
-
-    def execute(box):
-        asked.append(box.text())
-        button = next(b for b in box.buttons() if b.text() == text)
-        monkeypatch.setattr(QMessageBox, "clickedButton", lambda _box: button)
-    monkeypatch.setattr(QMessageBox, "exec", execute)
-    return asked
-
-
-@pytest.mark.parametrize("answer", ["Delete for everybody", "Keep them", "Later"])
+@pytest.mark.parametrize("answer", ["delete", "keep", "later"])
 def test_a_file_that_went_missing_comes_back_and_the_user_can_delete_it(
         qapp, tmp_path, monkeypatch, git_isolated, answer):
     r = _rig(qapp, tmp_path, monkeypatch)
@@ -727,22 +711,24 @@ def test_a_file_that_went_missing_comes_back_and_the_user_can_delete_it(
     assert r.svc.sync("p1", "test")
     r.runner.complete_all()
     _colleague_pushes(r, "notes.txt", "n\n")
-    button = _button(r)
+    changed = []
+    r.svc.changed.connect(changed.append)
     lost.unlink()                     # with the file manager
     r.synced.clear()
-    assert button.isHidden() and r.svc.sync("p1", "test")
+    assert not r.svc.put_back("p1") and r.svc.sync("p1", "test")
     r.runner.complete_all()
     assert lost.read_text() == "{}\n"
     assert [sorted(files) for _pid, files in r.synced] == [["layouts/Main.json", "notes.txt"]]
     assert r.notices == ["Project One: A file was missing in the project's folder, and nobody "
                          "deleted it in ferroDAC: layouts/Main.json. It is put back."]
-    assert not button.isHidden() and button.text() == "1 missing file put back…"
-    asked = _answer(monkeypatch, answer)
-    button.click()
-    assert len(asked) == 1 and "layouts/Main.json" in asked[0]
-    assert button.isHidden() == (answer != "Later")
+    assert r.svc.put_back("p1") == ["layouts/Main.json"] and not r.svc.put_back("p2")
+    changed.clear()
+    if answer != "later":
+        {"delete": r.svc.delete_put_back, "keep": r.svc.keep_put_back}[answer]("p1")
+        assert changed[:1] == ["p1"]                      # (the chip looks again)
+    assert bool(r.svc.put_back("p1")) == (answer == "later")
     r.runner.complete_all()
-    deleted = answer == "Delete for everybody"
+    deleted = answer == "delete"
     assert lost.exists() != deleted
     r.svc.sync("p1", "test")                              # and it does not come back
     r.runner.complete_all()
@@ -807,9 +793,8 @@ def test_a_sync_that_did_not_get_to_its_end_says_what_it_has_done(
 def test_files_that_were_put_back_wait_together_for_an_answer(qapp, tmp_path, monkeypatch,
                                                               git_isolated):
     r = _rig(qapp, tmp_path, monkeypatch)
-    button = _button(r)
     _results(r, monkeypatch, *((True, "Up to date.", {"missing": m}) for m in (["b"], [], ["a"])))
-    assert r.svc.put_back("p1") == ["a", "b"] and button.text() == "2 missing files put back…"
+    assert r.svc.put_back("p1") == ["a", "b"]
 
 
 @pytest.mark.parametrize("kind, again", [("name", False), ("twin", True), ("held", True)])

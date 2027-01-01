@@ -988,8 +988,7 @@ def test_a_question_is_said_once(qapp, pc, hub):
     retitle_here(it, 0, "mine")
     hub.colleague(PID, retitle(0, "by a colleague"))
     text = ("Project “n0”: 1 change meets a colleague's. One of the two counts now, the other "
-            "one is kept (see the Log). Whoever wants that one sets it; in a layout, after "
-            "opening it again")
+            "one is kept. To choose: Project ▸ Changes to decide…")
     connected(qapp, hub, it)
     assert pump(qapp, lambda: text in it.said)
     hub.colleague(PID, retitle(1, "something else"))
@@ -1042,8 +1041,8 @@ def test_what_there_is_to_say_of_many_projects_is_one_line(qapp, pc, hub):
     assert pump(qapp, lambda: any("colleague's" in m for m in it.said))
     pump(qapp, lambda: False, timeout=0.5)
     (line,) = [m for m in it.said if "colleague's" in m or "set aside" in m]
-    assert line.startswith("7 projects: changes meet a colleague's, and both versions are kept "
-                           "(see the Log): ")
+    assert line.startswith("7 projects: changes meet a colleague's, and both versions are kept"
+                           ". To choose, open each project: Project ▸ Changes to decide…: ")
     assert " and 2 more. Project “n0”: a damaged version of layouts/Second.json" in line
 
 

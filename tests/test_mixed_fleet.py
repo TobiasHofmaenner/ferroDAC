@@ -1001,7 +1001,8 @@ def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache)
             said = [m for m in x.state()["messages"] if any(t in m for t in TOLD)]
             assert len(said) == 1 and said[0].startswith(
                 "Project “Shared bench”: 1 change meets a colleague's. One of the two counts "
-                "now, the other one is kept (see the Log)."), (x.name, said)
+                "now, the other one is kept. To choose: Project ▸ Changes to decide…"), (
+                x.name, said)
         sent = len(world.hub.published())
         _meet(a, b, *others, sync=False)    # and that was that
         assert len(world.hub.published()) == sent

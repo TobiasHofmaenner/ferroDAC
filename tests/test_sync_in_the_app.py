@@ -447,30 +447,28 @@ def test_a_file_that_is_open_elsewhere_follows(qapp, pc, hub, shared, repo, tmp_
     assert len([m for m in a.said if "is open in another program" in m]) == 1
 
 
-def test_a_layout_that_went_missing_and_was_deleted_on_purpose(qapp, pc, hub, shared, repo,
-                                                               monkeypatch):
-    """With the file manager. It comes back, since a virus scanner does the same; the button in
-    the status bar deletes it for everybody: in git, on the hub and on the other PC."""
-    from qtpy.QtWidgets import QMessageBox
+def test_a_layout_that_went_missing_and_was_deleted_on_purpose(qapp, pc, hub, shared, repo):
+    """With the file manager. It comes back, since a virus scanner does the same; the chip in
+    the status bar leads to the window, which deletes it for everybody: in git, on the hub and
+    on the other PC."""
     a, b = pc("a").open(), None
     a.synced()
     b = pc("b").open()
     b.synced()
     second = a.folder / "layouts" / "Second.json"
-    button = a.w._put_back_button
-    assert button.isHidden() and button.parent() is a.w.statusBar()
+    chip = a.w._deciding.chip
+    assert chip.isHidden() and chip.parent() is a.w.statusBar()
     second.unlink()
     a.synced()
-    assert second.exists() and not button.isHidden()
+    assert second.exists() and pump(qapp, lambda: not chip.isHidden())
+    assert chip.text() == "Look at changes" and "missing" in chip.toolTip()
     assert len(lines(a.said, "layouts/Second.json")) == 1
-
-    def answer(box):
-        delete = next(x for x in box.buttons() if x.text() == "Delete for everybody")
-        monkeypatch.setattr(QMessageBox, "clickedButton", lambda _box: delete)
-    monkeypatch.setattr(QMessageBox, "exec", answer)
-    button.click()
+    chip.click()
+    (line,) = a.w._deciding.window._lines
+    assert line.row.title == "1 file" and "layouts/Second.json" in line.row.sub
+    press(qapp, a.w._deciding.window, line, "Delete for everybody…", "Delete")
     assert pump(qapp, lambda: "Second" not in hub.record(PID)["layouts"])
-    assert pump(qapp, a.idle, 20.0) and button.isHidden() and not second.exists()
+    assert pump(qapp, a.idle, 20.0) and pump(qapp, chip.isHidden) and not second.exists()
     assert "layouts/Second.json" not in repo.git("ls-tree", "-r", "--name-only", "main")
     b.synced()
     a.synced()
@@ -478,18 +476,48 @@ def test_a_layout_that_went_missing_and_was_deleted_on_purpose(qapp, pc, hub, sh
     assert "Second" not in hub.record(PID)["layouts"]
 
 
-def test_the_button_is_about_the_open_project(qapp, pc, hub, shared, repo):
+def test_the_files_that_are_back_stay_when_somebody_says_so(qapp, pc, hub, shared, repo):
+    a = pc("a").open()
+    a.synced()
+    second, chip = a.folder / "layouts" / "Second.json", a.w._deciding.chip
+    second.unlink()
+    a.synced()
+    assert pump(qapp, lambda: not chip.isHidden())
+    chip.click()
+    (line,) = a.w._deciding.window._lines
+    press(qapp, a.w._deciding.window, line, "Delete for everybody…", "Cancel")
+    assert second.exists() and a.s.put_back(PID) and not line.ended
+    press(qapp, a.w._deciding.window, line, "Keep them")
+    assert pump(qapp, chip.isHidden) and second.exists() and not a.s.put_back(PID)
+    a.synced()
+    assert second.exists() and "Second" in hub.record(PID)["layouts"]
+
+
+def press(qapp, window, line, text, answer=None):
+    """A button of a row, and what is answered when it asks."""
+    from ferrodac.ui.decide import SETTLE_S
+    pump(qapp, lambda: False, timeout=SETTLE_S)         # (too soon after it was filled: nothing)
+    next(b for b in line.buttons() if b.text() == text).click()
+    if answer is not None:
+        box = window._box
+        next(b for b in box.buttons() if b.text() == answer).click()
+        assert pump(qapp, lambda: window._box is None)
+
+
+def test_the_chip_is_about_the_open_project(qapp, pc, hub, shared, repo):
     a = pc("a").open()
     a.synced()
     (a.folder / "layouts" / "Second.json").unlink()
     a.synced()
-    button = a.w._put_back_button
-    assert not button.isHidden()
+    chip = a.w._deciding.chip
+    assert pump(qapp, lambda: not chip.isHidden())
     here = next(p.id for p in a.w._project_mgr.projects() if p.id != PID)
     a.w._switch_project(here)
-    assert button.isHidden()
+    assert chip.isHidden()
+    pump(qapp, lambda: False, timeout=0.6)
+    assert chip.isHidden()
     a.w._switch_project(PID)
-    assert not button.isHidden() and "1 missing file" in button.text()
+    assert pump(qapp, lambda: chip.text() == "Look at changes" and not chip.isHidden())
 
 
 def test_the_next_start_puts_in_what_was_open_elsewhere(qapp, pc, hub, shared, repo, tmp_path,

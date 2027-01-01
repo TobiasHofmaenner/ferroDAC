@@ -38,16 +38,15 @@ def test_several_copies_and_questions_are_one_line():
         "Both sides had changed docs/note 0.md, docs/note 1.md, docs/note 2.md and 1 more. This "
         "PC's versions stay; the others are in conflicts/.",
         "In layout Main both sides had changed: title of the chart Pressure, unit. One value is "
-        "in force, the other is kept. Whoever wants that one opens the layout again and sets "
-        "it."]
+        "in force, the other is kept. To choose: Project ▸ Changes to decide…"]
     assert all(len(line) < BAR for line in lines)       # (the end of both is in the log)
     assert say(copies=[(n, f"conflicts/{n}", None) for n in names[:2]]) == [
         "There were other versions of docs/note 0.md, docs/note 1.md already. They stay; this "
         "PC's are in conflicts/."]
     [line] = say(asked=[(f"layouts/{n}.json", "unit") for n in "ABCDE"])
     assert line == ("In layout A, layout B, layout C and 2 more both sides had changed the same "
-                    "values. One of each is in force, the others are kept. Whoever wants one "
-                    "of those sets it; in a layout, after opening it again.")
+                    "values. One of each is in force, the others are kept. To choose: Project ▸ "
+                    "Changes to decide…")
     # of the two kinds there is one line each
     assert len(say(copies=copies + [(n, f"conflicts/{n}", None) for n in names[4:]])) == 2
 
@@ -93,14 +92,13 @@ def test_what_a_save_says_of_the_questions_it_has_raised():
     assert asked_at_save("Main", []) == []
     assert asked_at_save("Main", [title, unit]) == [
         'In layout “Main” others had changed the same: Chart "P" > title, Chart "P" > unit. What '
-        "you set counts now, the other value is kept. Whoever wants that one opens the layout "
-        "again and sets it."]
+        "you set counts now, the other value is kept. To choose: Project ▸ Changes to decide…"]
     assert asked_at_save("Main", [there]) == [
         'Others had deleted this in layout “Main”: Chart "Q". You have changed it, so it is in '
         "the layout again."]
     assert asked_at_save("Main", [here]) == [
-        'Others had changed what you deleted in layout “Main”: Chart "R". So it stays. Whoever '
-        "does not want it opens the layout again and deletes it."]
+        'Others had changed what you deleted in layout “Main”: Chart "R". So it stays. To '
+        "choose: Project ▸ Changes to decide…"]
     assert asked_at_save("Main", [gone]) == [
         "Others had deleted layout “Main”, or given it another name. You have changed it, so it is "
         "there again."]
