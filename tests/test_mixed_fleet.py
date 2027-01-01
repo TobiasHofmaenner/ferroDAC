@@ -947,6 +947,31 @@ def test_an_open_layout_leaves_a_colleague_s_changes(world, fleet_cache, what):
     assert after == before - {"Temperature"} | {"by B"}
 
 
+def test_back_to_1_4_6_with_a_file_that_has_more_than_the_screen(world, fleet_cache):
+    """A's change is in B's layout file and not on B's screen, and B has saved an edit since.
+    1.4.6 on B's PC has to show the file: it writes its whole screen with every save, so the
+    next edit would take A's change back."""
+    _need(fleet_cache, "1.4.6")
+    world.seed({"Main": SEED})
+    a, b = (_start(world, name, fleet.CURRENT)[0] for name in "AB")
+    _meet(a, b, sync=False)
+    _edit(a, chart_1="by A")
+    _meet(a, b, sync=False)
+    _edit(b, chart_2="by B")
+    assert fleet.titles(b.state())["chart-1"] != "by A"
+    _meet(a, b, sync=False)
+    b, st = _restart(world, b, "1.4.6")
+    want = {"chart-1": "by A", "chart-2": "by B"}
+    assert want.items() <= fleet.titles(st).items() and not st["kept_aside"], st["messages"]
+    _edit(b, chart_3="by 1.4.6")
+    _meet(a, b, sync=False)
+    want["chart-3"] = "by 1.4.6"
+    assert want.items() <= _in_record(world).items()
+    b, st = _restart(world, b, fleet.CURRENT)
+    assert want.items() <= fleet.titles(st).items() and not st["kept_aside"], st["messages"]
+    assert not _asked(world.record_layout("Main"))
+
+
 def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache):
     """Two benches of this version give the same chart another title at the same time. The
     newer one is in force everywhere, a 1.4.6 included, both of them say once that the

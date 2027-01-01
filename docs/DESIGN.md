@@ -1658,15 +1658,8 @@ where the rules are; `ui/recordintake.py` is the Qt part around it.
 *What stays open.* Between benches of this version, on a normal link or with outages, the
 hub loses next to nothing: 3 of 11,600 edits in the simulated fleets (`tests/fleet`; three
 benches of 1.4.6 lose 12 % of theirs). There a bench edits what is in the file, not what is
-on a screen. This version is not released before the first of these limits is gone:
-- *An open layout of this version puts a colleague's changes back*, as in 1.4.6. The record
-  is merged into the file, and the screen shows it at the next reopen (1.4.3). An autosave
-  before that writes the whole screen: the title that a colleague gave a chart is the old
-  one again, for everybody, and a chart that they added is gone. They are told that changes made
-  here were put back, if the bench can tell (not when both had added a chart with the same
-  id). That is the normal case, two people with the same layout open, so saves have to merge
-  as well (`test_an_open_layout_leaves_a_colleague_s_changes` is expected to fail until
-  then). They need to know which panels got a new id in a merge (`Done.renamed`).
+on a screen. What a screen does, which is as old as its last opening, is §8.5.4, "A save
+merges"; `tests/test_screens_fleet.py` simulates that with real windows. The limits:
 - *Old screens of 1.4.x.* 1.4.0 and 1.4.1 write their whole screen over a layout when they
   open it, and any 1.4.x whose screen is older than the file does it with its next edit.
   That puts old values back over what came meanwhile, for everybody. The benches of this
@@ -1694,10 +1687,28 @@ on a screen. This version is not released before the first of these limits is go
 - *A 1.4.x that stays different.* When the hub refuses its publish it does not try again, so
   now and then it shows another layout than everybody else. It does so among its own kind
   too.
-- *Opening a layout that came merged* still says that it was changed on another bench and
-  keeps this bench's screen aside (the rule of 1.4.2 below), although the change made here
-  is in it. The copy is not needed then.
-- *Questions have no dialog yet.* Who edits the field answers it.
+- *Questions have no dialog yet.* Who has opened the layout with a question in it and then
+  sets the value answers it. Setting the value that counts already is no edit, so that does
+  not close it.
+- *The screen does not follow* what colleagues change while a layout is open. It is shown when
+  the layout is opened again.
+- *Taking back one's own edit is an edit.* Somebody changes a title that a colleague has changed
+  too, without having seen that, and types the old one again: now the old one counts, the
+  colleague's is kept beside it, and it is asked.
+- *Two 1.4.x that add a panel in the same moment* give it the same number, and one of the two
+  gets a new id in the merge. A screen that shows it under the old one goes on, and its edits
+  find the panel (`sharedstate/ids.renumbered`), with one exception: somebody has changed that
+  very panel since, and this screen as well. Then the next edit of it lands on the other panel
+  of that number, and is asked. The channel of a slider, a toggle or a button, a cursor and a
+  virtual instrument have their new name only when the layout is opened again. The user is told
+  once (`syncnews.renumbered`): until then this PC records under the old one, as in 1.4.6.
+- *A plugin's panel with a live value in its settings* (`state()` returns a reading) is an edit
+  at every autosave, as in 1.4.6, and two benches ask each other about it. Ours have none.
+- *A project without a repository on this PC* (no git, or a hub without it): a record replaces
+  the files, as in 1.4.6. A save here merges all the same. What a record has replaced is kept
+  beside the project when the layout is opened again.
+- *The order of a panel's channels* (`panel_order`) is not merged and not asked: this bench's
+  counts where it has changed it, else the file's (§8.5.9).
 
 `tests/test_mixed_fleet.py` (`-m fleet`) has real windows of 1.4.0 and 1.4.6 beside this
 version: edits on both sides, a question and its answer, a bench that comes back after a
@@ -1812,10 +1823,12 @@ The shared files keep their format (`version`, `devices`, `layout`, `dock`; the
 note lives only in `working.json`), so 1.4.0/1.4.1 benches read and write them as
 before; 1.4.1 rewrites `working.json` without the note, which then counts as
 absent. Not covered here: a colleague's version arriving while the project is
-OPEN (after the first record) is still shown only at the next reopen (live
-re-apply, 1.4.3), an edit made here on top of the stale view still wins
-(until 1.5.0 merges saves), and a local clone of a hub project
-restores its session as a local project does.
+OPEN (after the first record) is still shown only at the next reopen. Since 1.5.0 a
+save merges (§8.5.4), which changes three things above: an edit made here on top of a
+stale view leaves what came meanwhile; "changed on both sides" merges this machine's edit
+into the file before that is shown, and keeps a session aside only where a record may have
+replaced something; and a project that is not a hub's but has a git remote opens in the same
+way.
 
 `Project.apply_record` (which the hub uses to write its project folders) is
 unchanged: the decisions are `ProjectManager.apply_hub_record`'s. Still open until R1
@@ -2577,7 +2590,7 @@ atomic replace, and every value not named below is kept, unknown keys included.
 
 | Event | `layout` | group `state["dock"]` | `arrangement` | `dock.workspace` | `devices`, `dock.geometry`, `dock.window` | `panel_order` | Publish |
 |---|---|---|---|---|---|---|---|
-| Autosave after a content change here | live | the file's for a group the file has, live for a new group; the record's with a restore | the file's, or a restore (below) | the file's; the record's with a restore | the file's | live, known entries, plus the file's for panels this bench does not decide; a key that is not an object stays as found (as built, §8.5.9, §8.5.17) | yes (1.4.2 rule) |
+| Autosave after a content change here | what was changed on this screen, merged into the file's (1.5.0, below) | the file's for a group the file has, live for a new group; the record's with a restore | the file's, or a restore (below) | the file's; the record's with a restore | the file's | live, known entries, plus the file's for panels this bench does not decide; a key that is not an object stays as found (as built, §8.5.9, §8.5.17) | yes (1.4.2 rule) |
 | Autosave without a content change | no write | | | | | | no |
 | Share arrangement | the file's | live | this bench's arrangement, stamped | live | the file's | the file's | yes, plus a commit |
 | A new layout: Add layout, Save arrangement as new layout, a first "Default", "Working layout <host>", sharing a project | live (a project shared while not open: its `working.json`'s) | live | the arrangement on screen, stamped | live | `[]`, no geometry or window | live | as in 1.4.2 |
@@ -2632,11 +2645,81 @@ publish of its own.
 - **A shared layout file is never built from `_session_data()`,** on any path, so a
   failure can never write this bench's window, devices or blobs into it.
 
-**Writes wait for a running sync.** While a sync of the project is running, a layout write
-(content, Share, a new layout) is postponed and runs from the sync's end (`running(pid)`;
-`in_flight` also counts a queued sync). Up to 1.4.6 a write between the merge's write and its
-commit reverted the merge, for everybody. It is only found now, but it makes the merge begin
-again, and a sync is over in a moment.
+**What waits for a running sync.** A Share, a new layout: they answer to a click, and say that
+they wait. The autosave does not wait any more (1.5.0): a git merge and a record look at each
+file again before they replace it, and begin again when it has changed; a save does the same.
+
+**A save merges (1.5.0, decided 2026-12-31).** Up to 1.4.6 a save wrote the whole screen. But
+a screen does not follow the file, so the title that a colleague had given a chart was the old
+one again for everybody, and a chart they had added was gone: with two people on one layout, at
+nearly every save. Now a save puts into the file what was changed on this screen and leaves the
+rest (`core/layoutsave.py`, without Qt; the merge is §8.6's).
+
+- *What was changed here* is what differs between the screen now and the **base**: the screen as
+  it was when it last met the file (`Seen`). The base is the screen and not the file. Had it
+  been the file, then what a colleague has added would look like something deleted here at the
+  next save.
+- *The base moves* when a layout is opened and when a save is written. It does not when a
+  colleague's change arrives, when a write fails, or with an arrangement (its undo and redo
+  included). It belongs to one file: another layout or another project has its own, a rename or
+  the move of a shared project takes it along, and a new layout begins with the screen.
+- *The result goes into the file, not onto the screen.* The screen shows it when the layout is
+  opened again. So a chart does not move or vanish under somebody's hand.
+- *Without an edit nothing is written*, whatever has arrived: no file, no record, no question.
+  Opened layouts of 1.4.0 to 1.4.6 export something else than they hold (keys that are new, or
+  old), and that is no edit either, because the base is the export.
+- *Both changed the same value:* this screen's counts, for it was typed last, and the other one is
+  kept beside it as an open question (§8.6.4). The user is told once, by the save. The question
+  is answered by whoever sets that value having seen it: on a screen that was opened with it,
+  and only as long as it is open in the file as well. The base therefore has the questions, too,
+  from the very bytes that were shown. Somebody who types on without having opened the layout
+  again answers nothing.
+- *Beside `layout`* everything stays the file's: the arrangement and its restore (above),
+  devices, unknown keys. `cursors`, from before 0.39, goes into `processors`, where the import
+  puts it: it is read last, so a renamed cursor got its old name back at every opening.
+  `markers` stays, because the import does not read it.
+- *The order of a panel's channels* is the file's when a colleague has changed it and this bench
+  has not (`panelorder.changed_elsewhere`; the store's `order_seen` is the base).
+- *The lock is not waited for* longer than `brief()` does (50 ms). So the file is compared with
+  what was merged just before it is replaced, and if it is another one by then, it is merged
+  again: three times, then the save has failed, and the next one comes 1.5 s later. Only the
+  second failure in a row is told.
+- *The file is gone.* If another layout of the project holds what it held, somebody has renamed
+  it: the dashboard goes on with that one and says so. Else it was deleted: without an edit here
+  it stays deleted, with one it is written again, and asked about. In a solo project nobody can
+  have said that it was deleted, so it is written again without a question, as before.
+
+*Over a restart* the base is in the note of `working.json` (`shared_layout_base`, §8.2). When all
+is saved it is the session's own layout. After a failed write the note has it in full
+(`screen`), with the questions of the screen (`marks`). When the session has an edit that is not
+in the file and nobody else has changed that, the session is shown and the next autosave puts the
+edit in. When somebody has, it is merged first and the file is shown, so that one sees what one
+works on; `working.json` is written between the two, because after a crash at that point the
+edit would go in a second time, over what a colleague may have decided by then.
+
+A crash between any two writes loses nothing: the layout file first (then the edit is in it, and
+`working.json` has the old base: the next start finds the file changed, and the session not),
+then the record (the next start compares the folder with the last record), then `working.json`.
+
+*Back to 1.4.6.* After a save the file can hold more than the screen. A 1.4.6 that finds the file
+as this machine wrote it shows its session, and its next edit would take the colleagues' changes
+back. So the note says then that this machine last saw its own screen in the file (`shared`), and
+1.4.6 finds the file changed elsewhere and shows it. What was really written is in `file`, beside
+`merges`: whether records are merged into this project, and `missing`: a record has replaced or
+put back something that was written here. Then, and when the project's records are not merged,
+the session is kept beside the project before the file is shown, as since 1.4.2.
+
+*Without a base* the whole screen is written, as up to 1.4.6: a new layout, one that the user
+replaces, one that was unreadable and is kept aside, the first save of a solo project after a
+1.4.x. Solo projects merge as well: their folder may be shared through a sync program.
+"Add layout" with the name of the open one is a save that also shares the arrangement; the
+question says that.
+
+*An edit that is in no file* and would leave the screen with the next layout that is opened is
+kept beside the project (`hub_cache`, or `kept` in the data folder for a project that is not a
+hub's), and the notice names it. When that fails, the other layout is not opened.
+
+*What it costs*: @@COST@@
 
 **Solo projects (Q-A6).** Nobody shares them, so they have no chip and no Share. The
 autosave writes the open layout when the content changed **or** a gesture changed
