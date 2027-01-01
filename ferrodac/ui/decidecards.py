@@ -235,20 +235,6 @@ class Button(QPushButton):
         self.setDefault(False)
         self.setToolTip(tip)
         self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        self._mouse = False
-
-    @property
-    def held(self) -> bool:
-        """Pressed and not yet let go, also while the mouse is beside it."""
-        return self._mouse or self.isDown()
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        self._mouse = True
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        self._mouse = False
-        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         event.accept()
@@ -329,7 +315,7 @@ class Card(_Held):
     OPEN, CLOSED, DONE, AGAIN, ENDED = "open", "closed", "done", "again", "ended"
 
     picked = Signal(object, int)            # (this card, the number of the choice)
-    changed = Signal()                      # other buttons than before
+    changed = Signal()                      # other buttons than before, by a click here
 
     def __init__(self, q: Question):
         super().__init__()
@@ -346,6 +332,7 @@ class Card(_Held):
         self._v.setContentsMargins(12, 10, 12, 10)
         self._v.setSpacing(2)
         self._title = Text(q.title, size=1, bold=True, lines=6)
+        self._title.setFocusPolicy(Qt.FocusPolicy.ClickFocus)       # (see ``anchor``)
         self._where = Text(q.where, GREY, size=-1, lines=6)
         self._v.addWidget(self._title)
         self._v.addWidget(self._where)
@@ -373,6 +360,12 @@ class Card(_Held):
         """The values are on screen and the one in use can be kept."""
         return self.state == self.OPEN and any(c.in_use and c.possible for c in self.q.choices)
 
+    @property
+    def anchor(self) -> QWidget:
+        """Takes the focus when there is no button for it, and Tab goes on from there. (Qt
+        puts only what can have the focus into the order of the Tab key.)"""
+        return self._title
+
     def in_use(self) -> int:
         if self.chosen >= 0:
             return self.chosen
@@ -392,7 +385,8 @@ class Card(_Held):
             old.hide()
             old.deleteLater()
         self._v.insertWidget(3, body)
-        self.changed.emit()
+        body.show()                         # now: a button that is not up yet takes no focus
+        self._v.activate()
 
     def _show_values(self) -> None:
         q, used = self.q, self.in_use()
@@ -461,7 +455,7 @@ class Card(_Held):
 
     def _opened_value(self) -> None:
         # not to the button beside it: a second Space would choose
-        self.setFocus()
+        self.anchor.setFocus(Qt.FocusReason.OtherFocusReason)
         self.changed.emit()
 
     def _close(self, text: str, button: str, small: str = "") -> None:
@@ -491,14 +485,14 @@ class Card(_Held):
         self._put(body)
 
     def _focus_here(self) -> None:
-        """To the button that has come up, or to the card itself: else Qt gives it to the next
+        """To the button that has come up, or to the card's title: else Qt gives it to the next
         button there is, and Space would decide another question."""
         b = next(iter(self.buttons()), None) if self.state not in (self.OPEN, self.AGAIN) \
             else self._rows.get(self.in_use(), (None, None, None))[2]
         if b is not None and b.isVisibleTo(self):
             b.setFocus(Qt.FocusReason.OtherFocusReason)
         else:
-            self.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.anchor.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def has_focus(self) -> bool:
         at = QApplication.focusWidget()
@@ -510,6 +504,7 @@ class Card(_Held):
             self.state = self.DONE          # the same once more: nothing to write
             self._close(*self._note, self._small)
             self._focus_here()
+            self.changed.emit()
             return
         self.picked.emit(self, n)
 
@@ -522,6 +517,7 @@ class Card(_Held):
             self.state = self.OPEN
         self._show_values()
         self._focus_here()
+        self.changed.emit()
 
     def _leave(self, q: Question) -> None:
         if q.id != self.q.id:
@@ -541,6 +537,8 @@ class Card(_Held):
         elif self.state == self.AGAIN and d.question is None:
             self.state = self.DONE          # the first choice stands; one can try again
             self._close(d.text, CHOOSE_AGAIN, small)
+        elif self.state == self.ENDED and d.question is None:
+            self._close(d.text, "", small)  # (it ended while the person was asked)
         else:
             self._why = "" if d.question is not None else d.text
             self._next = d.question
@@ -647,6 +645,7 @@ class Line(_Held):
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
         self._title = Text(row.title, lines=6, parent=self)
+        self._title.setFocusPolicy(Qt.FocusPolicy.ClickFocus)       # (see ``Card.anchor``)
         self._sub = Text(row.sub, FAINT, size=-1, lines=6, parent=self)
         self._buttons = []
         for key, text in actions:
@@ -655,6 +654,10 @@ class Line(_Held):
             b.setAccessibleName(in_one_line(f"{text} {row.title}"))
             b.clicked.connect(lambda _=False, k=key: self.clicked.emit(self, k))
             self._buttons.append(b)
+
+    @property
+    def anchor(self) -> QWidget:
+        return self._title
 
     def buttons(self) -> list:
         return [] if self.ended else list(self._buttons)
@@ -667,7 +670,7 @@ class Line(_Held):
         if ended and not self.ended:
             self.ended = True
             if focus:                       # (not to the next row's buttons)
-                self.setFocus(Qt.FocusReason.OtherFocusReason)
+                self.anchor.setFocus(Qt.FocusReason.OtherFocusReason)
             for b in self._buttons:
                 b.hide()
         self._arrange(self.width(), True)

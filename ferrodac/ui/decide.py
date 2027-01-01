@@ -11,6 +11,7 @@ up. And news wait while a button is pressed, so that a click hits what it was ai
 
 from __future__ import annotations
 
+import time
 from typing import Callable, Protocol
 
 from qtpy.QtCore import QEvent, QRect, QSize, Qt, QTimer
@@ -85,6 +86,9 @@ SIZE_KEY = "decide/size"        # "640x700"; only what the person has set
 SIZE, LEAST = QSize(640, 700), QSize(480, 260)
 EDGE, BELOW_TOP = 12, 62        # from the main window's right edge; below its menu and tools
 LATER_MS = 50                   # how often to ask whether the button is let go
+#: Filled anew while it is open (another project, the first question in an empty window), a
+#: click that soon after was aimed at what stood there before: it does nothing.
+SETTLE_S = 0.6
 
 QSS = f"""
 QFrame#card {{ background:#171c26; border:1px solid #263042; border-radius:8px; }}
@@ -215,6 +219,7 @@ class DecideWindow(QDialog):
         self._lines: "list[Line]" = []
         self._heads: "list[_Head]" = []
         self._own_size = QSize()                # the size it was opened with
+        self._filled = -SETTLE_S                # when it was last filled while it was open
         self._polls = 0
 
         self.setModal(False)
@@ -302,7 +307,7 @@ class DecideWindow(QDialog):
         """A click is under way, or the application is at work on one."""
         return bool(self._acting
                     or QApplication.mouseButtons() != Qt.MouseButton.NoButton
-                    or any(b.held for b in self.findChildren(Button)))
+                    or any(b.isDown() for b in self.findChildren(Button)))
 
     def _take_news(self) -> None:
         if not self._news or not self.isVisible():
@@ -363,6 +368,7 @@ class DecideWindow(QDialog):
             old.deleteLater()
         self._tally()
         if self.isVisible():
+            self._filled = time.monotonic()
             if focus:
                 self._scroll.setFocus()
             if self._own_size == self.size() and not self._size_set():
@@ -376,7 +382,7 @@ class DecideWindow(QDialog):
                 card = Card(q)
                 card.set_waiting(self._waiting.get(q.id, ""))
                 card.picked.connect(self._pick)
-                card.changed.connect(self._tab_order)
+                card.changed.connect(self._tally)
                 self._cards.append(card)
                 self._append(card)
         for r in rows:
@@ -389,6 +395,7 @@ class DecideWindow(QDialog):
 
     def _append(self, w: QWidget) -> None:
         self._v.insertWidget(self._v.count() - 1, w)        # (above the stretch)
+        w.show()
 
     def _head_of(self, kind: str) -> None:
         """The heading for a card or row of this kind, when the last one is another's."""
@@ -437,7 +444,7 @@ class DecideWindow(QDialog):
             if isinstance(w, _Head) and w.all is not None:
                 order.append(w.all)
             elif isinstance(w, (Card, Line)):
-                order += [w, *w.buttons()]
+                order += [w.anchor, *w.buttons()]
         order.append(self._close_button)
         for a, b in zip(order, order[1:]):
             QWidget.setTabOrder(a, b)
@@ -452,7 +459,12 @@ class DecideWindow(QDialog):
         finally:
             self._acting -= 1
 
+    def _too_soon(self) -> bool:
+        return time.monotonic() - self._filled < SETTLE_S
+
     def _pick(self, card: Card, n: int) -> None:
+        if self._too_soon():
+            return
         q, again = card.q, card.state == Card.AGAIN
         c = next(c for c in q.choices if c.n == n)
         if c.does == DELETE and n != card.in_use():
@@ -469,6 +481,8 @@ class DecideWindow(QDialog):
         self._later.start()                 # (news that came while the application was at it)
 
     def _keep_all(self) -> None:
+        if self._too_soon():
+            return
         cards = self._keepable()
         done = self._act(self._do.keep_all, [c.q for c in cards])
         for card in cards:
@@ -479,6 +493,8 @@ class DecideWindow(QDialog):
         self._later.start()
 
     def _row_clicked(self, line: Line, key: str) -> None:
+        if self._too_soon():
+            return
         r = line.row
         name = in_one_line(r.title, 120)
         if key == OPEN_COPY:
@@ -578,7 +594,7 @@ class DecideWindow(QDialog):
         have = (geo.left() - frame.left(), geo.top() - frame.top(),
                 frame.right() - geo.right(), frame.bottom() - geo.bottom())
         bar = self.style().pixelMetric(QStyle.PixelMetric.PM_TitleBarHeight)
-        return have if any(have) else (1, max(bar, 28), 1, 1)
+        return have if any(have) else (5, max(bar, 28), 5, 5)
 
     def _resize_to(self, size: QSize) -> None:
         self._fit(QRect(self.geometry().topLeft(), size))
@@ -595,9 +611,8 @@ class DecideWindow(QDialog):
             return
         over = main.geometry()
         screen = QApplication.screenAt(main.frameGeometry().center()) or main.screen()
-        left, top, right, _bottom = self._margins()
-        at = QRect(over.right() + 1 - EDGE - right - size.width(),
-                   over.top() + BELOW_TOP + top, size.width(), size.height())
+        at = QRect(over.right() + 1 - EDGE - size.width(),
+                   over.top() + BELOW_TOP + self._margins()[1], size.width(), size.height())
         self.setGeometry(fit_rect(at, screen.availableGeometry(), self._margins(), LEAST))
         self._own_size = self.size()
 
