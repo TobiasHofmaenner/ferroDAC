@@ -88,7 +88,8 @@ def asked_at_save(name: "str | None", asked: list) -> list:
     return [line for rows, line in (
         (both, f"In {layout} others had changed the same: {some(both)}. What you set counts now, "
                f"the other value is kept. {_SET_IT[True]}"),
-        (there, f"Others had deleted {layout}. You have changed it, so it is there again."
+        (there, f"Others had deleted {layout}, or given it another name. You have changed it, so "
+         "it is there again."
          if there == [f'Layout "{name}"'] else
          f"Others had deleted this in {layout}: {some(there)}. You have changed it, so it is in "
          "the layout again."),

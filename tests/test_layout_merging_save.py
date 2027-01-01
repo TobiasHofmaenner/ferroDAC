@@ -8,8 +8,10 @@ screen does not show it: that is what every open screen is like until the layout
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -204,6 +206,55 @@ def test_whose_own_value_counts_answers_after_an_open(benches, how):
     b.reopen() if how == "opened again" else b.restart()
     b.title("chart-1", "B2")
     assert not b.asked() and b.filed()["chart-1"] == "B2"
+
+
+def test_the_open_layout_is_opened_again_in_the_navigator(benches, qapp):
+    """What every message about a question says to do."""
+    from qtpy.QtCore import Qt
+    hub, a, b = benches(2, {"Main": layout_doc([chart(1), chart(2)]), "Two": layout_doc([chart(3)])})
+    a.title("chart-1", "A1")
+    a.title("chart-2", "A2")
+    meet(a, b)
+    b.title("chart-1", "B1")
+    nav = b.w.navigator
+    rows = {i.data(0, Qt.UserRole)["path"]: i for i in nav._tree.findItems(
+        "", Qt.MatchContains | Qt.MatchRecursive) if i.data(0, Qt.UserRole).get("t") == "layout"}
+    assert [nav._actions_for(rows[b.path(n)].data(0, Qt.UserRole))[0][0] for n in ("Main", "Two")] \
+        == ["↗ Open again", "↗ Open"]
+    nav._on_double_clicked(rows[b.path()])
+    assert pump(qapp, cond=lambda: b.shown()["chart-2"] == "A2", timeout=5)
+    b.title("chart-1", "B2")
+    assert not b.asked() and b.filed() == {"chart-1": "B2", "chart-2": "A2"}
+
+
+@pytest.mark.parametrize("then", ["Add layout", "Share", "another project"])
+def test_a_question_is_still_said_after_what_the_same_action_says(benches, monkeypatch, then):
+    """The save belongs to an action that has lines of its own for the status bar, and a commit
+    that has another one. The question comes back when they are gone."""
+    hub, a, b = benches()
+    a.title("chart-1", "A1")
+    meet(a, b)
+    b.title("chart-1", "B1", save=False)
+    b.w._schedule_autosave()
+    if then == "Add layout":
+        monkeypatch.setattr(app.QInputDialog, "getText", lambda *a, **k: ("Main", True))
+        monkeypatch.setattr(app.QMessageBox, "question", lambda *a: app.QMessageBox.Yes)
+        b.w._on_add_layout()
+    elif then == "Share":
+        b.w._arr_actions.share(ask=False)
+    else:
+        b.w._switch_project(next(q.id for q in b.w._project_mgr.projects() if q.id != PID))
+    b.idle()
+    bar, said = b.w.statusBar(), "others had changed the same"
+    assert b.asked() and said not in bar.currentMessage()
+    bar.clearMessage()                         # (its time is over)
+    assert said in bar.currentMessage() and said in bar.toolTip()
+    bar.showMessage("Something else", 1000)
+    bar.clearMessage()
+    assert said in bar.currentMessage()
+    b.w._question_line._since -= app.QUESTION_MS / 1000
+    bar.clearMessage()                         # it was there for its time
+    assert not bar.currentMessage()
 
 
 def test_an_answer_over_a_detour(benches):
@@ -549,10 +600,38 @@ def test_killed_while_a_late_edit_is_shown(benches, full, monkeypatch):
     assert a.filed()["chart-1"] == "B old"
     a.reopen()
     a.title("chart-1", "A new")
+    Path(b.path()).write_bytes(a.raw())        # (B's git or its records have brought it)
     b.start()
     b.save()
     meet(a, b)
     assert a.filed()["chart-1"] == "A new" == b.shown()["chart-1"] and not a.asked()
+
+
+@pytest.mark.parametrize("clone", [True, False], ids=["merged", "no repository"])
+def test_an_edit_that_goes_in_at_the_start_reaches_the_others(benches, full, clone):
+    """And when it meets a colleague's, the line that says so fits into the status bar."""
+    hub, a, b = benches(2, clone=clone)
+    full(True)
+    b.title("chart-1", "B late")
+    full(False)
+    b.stop(killed=True)
+    a.title("chart-1", "A1")
+    b.told.clear()
+    b.start()
+    b.save()
+    meet(a, b)
+    assert a.filed()["chart-1"] == "B late" == b.shown()["chart-1"]
+    said, = [t for t in b.told if "others had changed the same" in t]
+    assert said.startswith("A change made here is saved only now. In layout “Main”")
+    assert len("Project “Shared” — " + said) < 268
+
+
+def test_a_damaged_layout_file_was_deleted_by_nobody(benches):
+    hub, b = benches(1)
+    Path(b.path()).write_text("{ half", encoding="utf-8")
+    b.title("chart-1", "B1")
+    assert b.filed()["chart-1"] == "B1" and not b.asked()
+    assert [f for f in os.listdir(os.path.dirname(b.path())) if "restore-failed" in f]
 
 
 def test_an_edit_that_1_4_6_could_not_save(benches, full):
@@ -655,6 +734,31 @@ def test_a_change_that_an_older_version_puts_back_is_kept(benches):
     assert len(b.kept_aside()) == 1
 
 
+@pytest.mark.parametrize("closed", [False, True], ids=["app open", "app closed"])
+def test_a_change_is_put_back_while_another_project_is_open(benches, closed):
+    """Nothing of the layout is on the screen then. The copy is made all the same, when the
+    project is opened again."""
+    hub, b = benches(1)
+    stale = hub.record["layouts"]
+    b.title("chart-1", "B1")
+    meet(b)
+    b.w._switch_project(next(q.id for q in b.w._project_mgr.projects() if q.id != PID))
+    if closed:
+        b.stop()
+    hub.publish({**hub.record, "version": hub.record["version"] + 1, "layouts": stale})
+    if closed:
+        b.start()
+    meet(b)
+    assert b.w._project_mgr.active.id != PID and b.filed()["chart-1"] == "t1"
+    b.w._switch_project(PID)
+    kept, = b.kept_aside()
+    assert b.shown()["chart-1"] == "t1" and "B1" in Path(kept).read_text(encoding="utf-8")
+    assert os.path.basename(kept) in b.told[-1]
+    b.save()
+    b.reopen()
+    assert len(b.kept_aside()) == 1
+
+
 def test_another_layout_and_back(benches):
     hub, a, b = benches(2, {"Main": layout_doc([chart(1), chart(2)]),
                             "Other": layout_doc([chart(1, "o1"), chart(3, "o3")])})
@@ -687,6 +791,17 @@ def test_an_unsaved_edit_is_kept_when_another_layout_is_opened(benches, full):
     assert b.shown()["chart-1"] == "typed"
 
 
+def test_a_live_value_in_a_panel_s_settings_is_no_failure(benches, monkeypatch):
+    """A plugin's panel can have one: then the screen is another one at every look (DESIGN §8.2,
+    What stays open). It was saved all the same, so no copy is made and nothing is said."""
+    hub, b = benches(1, {"Main": layout_doc([chart(1)]), "Other": layout_doc([chart(9)])})
+    panel, n = b.d.panel("chart-1"), itertools.count()
+    monkeypatch.setattr(panel, "state", lambda real=panel.state: {**real(), "reading": next(n)})
+    b.told.clear()
+    b.w._open_layout(b.path("Other"))
+    assert b.told == ["Loaded Other.json"] and not b.kept_aside()
+
+
 def test_an_unsaved_edit_that_cannot_be_kept_stays_on_the_screen(benches, full, monkeypatch):
     hub, b = benches(1, {"Main": layout_doc([chart(1)]), "Other": layout_doc([chart(9)])})
     full(True)
@@ -700,23 +815,31 @@ def test_an_unsaved_edit_that_cannot_be_kept_stays_on_the_screen(benches, full, 
     assert b.filed() == {"chart-1": "typed"}
 
 
-def test_renamed_while_the_other_one_has_it_open(benches, monkeypatch):
+@pytest.mark.parametrize("behind", [False, True], ids=["in step", "behind"])
+def test_renamed_while_the_other_one_has_it_open(benches, monkeypatch, behind):
+    """``behind``: A has changed something first. That is in B's file then and not on the screen,
+    and the renamed layout holds what the file did."""
     hub, a, b = benches()
     b.title("chart-4", "B4")                   # (A is behind, and the base goes along)
     meet(a, b)
+    if behind:                                 # (a copy of before is not the renamed one)
+        a.w._navigator_edit("duplicate_layout", {"path": a.path()})
+        a.title("chart-2", "A2")
+        meet(a, b)
     monkeypatch.setattr(app.QInputDialog, "getText", lambda *a, **k: ("Pumps", True))
     a.w._navigator_edit("rename_layout", {"path": a.path()})
     a.idle()
     meet(a, b)
-    assert b.project.layouts() == ["Pumps"]
+    layouts = b.project.layouts()
+    assert "Pumps" in layouts and "Main" not in layouts
     b.told.clear()
     b.title("chart-1", "B1")
     a.title("chart-3", "A3")
     meet(a, b)
-    assert a.project.layouts() == b.project.layouts() == ["Pumps"]
+    assert a.project.layouts() == b.project.layouts() == layouts
     assert "“Main”" in b.told[0] and "“Pumps”" in b.told[0]
     assert a.filed("Pumps") == b.filed("Pumps") == {
-        "chart-1": "B1", "chart-2": "t2", "chart-3": "A3", "chart-4": "B4"}
+        "chart-1": "B1", "chart-2": "A2" if behind else "t2", "chart-3": "A3", "chart-4": "B4"}
     assert not a.asked("Pumps")
 
 
@@ -731,13 +854,17 @@ def test_deleted_elsewhere(benches):
     assert not os.path.exists(b.path())
     b.save()
     assert not os.path.exists(b.path())
+    b.told.clear()
     b.title("chart-1", "B1")
-    assert b.filed()["chart-1"] == "B1" and b.asked()
+    assert b.filed()["chart-1"] == "B1" and b.asked() == {"": ["deleted", "kept"]}
+    assert "“Main”, or given it another name" in b.told[-1]
     b.title("chart-1", "B2")
-    b.restart()
-    b.title("chart-1", "B3")
     meet(a, b)
-    assert a.filed()["chart-1"] == "B3"
+    b.restart()
+    assert a.asked() and b.asked()
+    b.title("chart-1", "B3")                   # B has seen the question, and goes on
+    meet(a, b)
+    assert a.filed()["chart-1"] == "B3" and not a.asked() and not b.asked()
 
 
 def test_a_record_finishes_the_open(benches):
@@ -809,9 +936,6 @@ def test_the_name_of_the_open_layout_is_a_save(benches, monkeypatch):
     b.save()
     assert b.filed() == {"chart-1": "A1", "chart-2": "B2", "chart-3": "t3", "chart-4": "t4"}
     assert b.doc()["arrangement"]["shared_by"] and not b.asked()
-    b.title("chart-1", "B1", save=False)       # the save raises a question: that is what is said
-    b.w._on_add_layout()
-    assert b.asked() and "others had changed the same" in b.told[-1]
 
 
 def test_an_arrangement_does_not_move_the_base(benches):
@@ -831,6 +955,102 @@ def test_an_arrangement_does_not_move_the_base(benches):
     meet(a, b)
     assert a.filed()["chart-1"] == "A1" and a.filed()["chart-2"] == "B2" and not a.asked()
     assert a.doc()["arrangement"]["shared_by"]
+
+
+# -- projects that are not a hub's -----------------------------------------------------------------
+
+class Solo:
+    """The project of a fresh data folder, in a window; with a ``remote``, one that colleagues
+    have as well."""
+
+    def __init__(self, make_window, folder, qapp, *layouts, remote=False):
+        self.make_window, self.folder, self.qapp, self.told = make_window, folder, qapp, []
+        self.start()
+        if remote:
+            for args in (["init", "-q", "-b", "main"], ["remote", "add", "origin", "/nowhere.git"]):
+                subprocess.run(["git", "-C", self.p.path, *args], check=True)
+        for name in layouts:
+            self.w._add_layout_now(self.p.id, name, self.path(name), False)
+            self.add(name)
+
+    def start(self):
+        w = self.w = self.make_window(app_dir=self.folder)
+        assert pump(self.qapp, cond=lambda: w._autosave_on)
+        w._autosave_timer.setInterval(10 ** 8)
+        w.statusBar().messageChanged.connect(lambda m: self.told.append(m) if m else None)
+        self.p = w._project_mgr.active
+
+    def path(self, name):
+        return self.p.layout_path(name)
+
+    def add(self, title):
+        self.w.dashboard.add_panel("chart", title=title)
+        self.w._do_autosave()
+
+    def titles(self, name):
+        doc = json.loads(Path(self.path(name)).read_text(encoding="utf-8"))
+        return [p["title"] for p in doc["layout"]["panels"]]
+
+    def kept(self):
+        folder = self.folder / "kept"
+        return [str(folder / f) for f in os.listdir(folder)] if folder.exists() else []
+
+
+@pytest.mark.parametrize("remote", [True, False], ids=["with a remote", "alone"])
+def test_a_layout_that_the_user_deletes_is_not_kept(make_window, tmp_path, qapp, monkeypatch, remote):
+    """It is still on the screen, and nothing has failed. What is changed there after that is
+    in no layout, and is kept where colleagues have the project."""
+    s = Solo(make_window, tmp_path / "solo", qapp, "One", "Two", "Three", remote=remote)
+    monkeypatch.setattr(s.w, "_confirm", lambda *a: True)
+    for name, edit in (("Three", False), ("Two", True)):
+        s.w._open_layout(s.path(name))
+        s.w._navigator_edit("delete_layout", {"path": s.path(name)})
+        if edit:
+            s.add("added after that")
+        s.told.clear()
+        s.w._open_layout(s.path("One"))
+        if not (edit and remote):
+            assert s.told == ["Loaded One.json"] and not s.kept()
+    if remote:
+        kept, = s.kept()
+        assert "added after that" in Path(kept).read_text(encoding="utf-8")
+        assert s.told[-1].startswith("The dashboard on screen was in no layout.")
+
+
+@pytest.mark.parametrize("remote", [True, False], ids=["with a remote", "alone"])
+def test_a_kept_copy_is_opened_as_a_layout_of_the_project(make_window, tmp_path, qapp, full, remote):
+    """The copy itself stays as it is, and what is changed from then on is in the project."""
+    s = Solo(make_window, tmp_path / "solo", qapp, "One", "Two", remote=remote)
+    full("Two")
+    s.add("mine")
+    s.w._open_layout(s.path("One"))
+    full(False)
+    copy, = s.kept()
+    assert "could not be saved" in s.told[-1] and os.path.basename(copy) in s.told[-1]
+    before = Path(copy).read_bytes()
+    s.w._open_layout(copy)
+    new = s.w._active_layout_stem()
+    assert new not in (None, "One", "Two") and f"“{new}”" in s.told[-1]
+    assert ("colleagues" in s.told[-1]) == remote
+    s.add("more")
+    assert s.titles(new)[-2:] == ["mine", "more"] and Path(copy).read_bytes() == before
+    s.w.close()
+    s.start()
+    assert s.w._active_layout_stem() == new and len(s.kept()) == 1
+
+
+def test_opening_the_open_layout_again_leaves_window_and_instruments(make_window, tmp_path, qapp,
+                                                                    monkeypatch):
+    """Another layout of a project without colleagues brings its own. What the file says of this
+    one's can be older than what the user has switched off since."""
+    s = Solo(make_window, tmp_path / "solo", qapp, "One", "Two")
+    asked = []
+    monkeypatch.setattr(s.w.manager, "request_devices", asked.append)
+    monkeypatch.setattr(s.w, "restoreGeometry", asked.append)
+    s.w._open_layout(s.path("Two"))
+    assert not asked
+    s.w._open_layout(s.path("One"))
+    assert len(asked) == 2
 
 
 # -- a folder that another program syncs --------------------------------------------------------

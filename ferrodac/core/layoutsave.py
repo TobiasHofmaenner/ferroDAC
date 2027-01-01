@@ -106,13 +106,19 @@ def merged(path: str, doc: "dict | None", seen: "Seen | None", layout: dict,
     now = Seen.of(path, layout)
     if seen is None or not same_file(seen.path, path):
         return Saved(now.layout, [*marks_of(doc)], replace(now, marks=marks_of(doc)), [])
-    doc = without_legacy_keys(doc)
+    doc, known_marks = without_legacy_keys(doc), seen.marks
+    kept = [m for m in known_marks if m.get("field") == ""] if now.key != seen.key else []
+    if kept:
+        # Somebody had deleted the layout, somebody else went on with it. That has no value to
+        # set, so whoever has seen the question and changes anything in the layout answers it.
+        known_marks = tuple(m for m in known_marks if m not in kept)
+        doc = doc and with_marks(doc, [m for m in marks_of(doc) if m not in kept])
     # Everything beside the layout is the file's. In all three documents alike, so it cannot
     # differ; what a save changes there is not this function's (core/arrangement.py).
     rest = {k: v for k, v in (doc or {"version": 1, "devices": []}).items()
             if k not in ("layout", CONFLICTS)}
-    if seen.marks:
-        rest[CONFLICTS] = [*seen.marks]
+    if known_marks:
+        rest[CONFLICTS] = [*known_marks]
     screen = {**rest, "layout": now.layout}
     got = merge3(SCHEMA, {**rest, "layout": _ordered_as(doc, seen.layout)}, screen, doc, sides,
                  title=KIND.label.replace("{}", title))

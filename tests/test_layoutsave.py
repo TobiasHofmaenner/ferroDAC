@@ -179,6 +179,47 @@ def test_a_deleted_layout_comes_back_only_with_an_edit(file):
     assert not b.save(at=NOW + 2, written=NOW).asked
 
 
+def test_who_has_seen_that_a_layout_was_deleted_and_goes_on_with_it_keeps_it(file):
+    """That question has no value to set: any change of the layout answers it."""
+    a, b = Screen(file), Screen(file)
+    file["doc"] = None
+    b.panel(1)["title"] = "B1"
+    b.save()
+    b.panel(1)["title"] = "B2"                  # b has not seen it
+    b.save(at=NOW + 2, written=NOW)
+    assert asked(file) == {"": ["deleted", "kept"]}
+    b.open().save(at=NOW + 4, written=NOW + 2)
+    assert asked(file), "looking at it is no answer"
+    a.open()
+    for screen, n in ((b, 2), (a, 3)):          # a has opened it too, and says the same later
+        screen.panel(n)["title"] = "kept"
+        got = screen.save(at=NOW + 6, written=NOW + 4)
+        assert asked(file) == {} and not got.asked and got.seen.marks == ()
+    # deleted once more, which nobody has seen: a question of its own
+    a.open()
+    file["doc"] = None
+    b.panel(1)["title"] = "B3"
+    assert len(b.save(at=NOW + 8, written=None).asked) == 1
+    b.panel(1)["title"] = "B4"
+    b.save(at=NOW + 9, written=NOW + 8)
+    assert asked(file) == {"": ["deleted", "kept"]}
+
+
+def test_a_later_question_about_the_whole_layout_stays(file):
+    b = Screen(file)
+    file["doc"] = None
+    b.panel(1)["title"] = "B1"
+    b.save()
+    b.open()
+    file["doc"] = copy.deepcopy(file["doc"])    # (deleted again, and again somebody went on)
+    file["doc"][CONFLICTS][0]["values"][0]["at"] = "2027-02-01T00:00:00Z"
+    b.panel(1)["title"] = "B2"
+    assert not b.save(at=NOW + 2, written=NOW).asked and asked(file) == {"": ["deleted", "kept"]}
+    b.open().panel(1)["title"] = "B3"
+    b.save(at=NOW + 4, written=NOW + 2)
+    assert asked(file) == {}
+
+
 def test_without_a_base_the_file_gets_the_whole_screen(file):
     """As up to 1.4.6. Another file's base is none."""
     marks = [{"field": "f"}]

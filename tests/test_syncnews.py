@@ -102,7 +102,8 @@ def test_what_a_save_says_of_the_questions_it_has_raised():
         'Others had changed what you deleted in layout “Main”: Chart "R". So it stays. Whoever '
         "does not want it opens the layout again and deletes it."]
     assert asked_at_save("Main", [gone]) == [
-        "Others had deleted layout “Main”. You have changed it, so it is there again."]
+        "Others had deleted layout “Main”, or given it another name. You have changed it, so it is "
+        "there again."]
     assert len(asked_at_save("Main", [title, there, here])) == 3
     assert asked_at_save(None, [{"field": "x", "values": 5}]), "never raises"
 
