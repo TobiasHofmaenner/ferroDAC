@@ -56,9 +56,10 @@ from ..core.sharedstate import CONFLICTS, Side
 from ..core.tag import curated_device_ids
 from ..datafolder import default_data_folder
 from ._common import (LastingLine, app_settings, color_for, colors_to_fix, export_theme, fmt,
-                      recording_refusal)
+                      recording_refusal, your_name)
 from .arrangement import Arranger
 from .arrangement_actions import ArrangementActions, existing_layout
+from .deciding import Deciding
 from .hubclient import ConnectHubDialog, HubController
 from .interactions import HubReasks, PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
@@ -930,7 +931,8 @@ class MainWindow(QMainWindow):
         projmenu = self.menuBar().addMenu("&Project")
         projmenu.addAction("Checkpoint…", self._checkpoint)
         projmenu.addAction("History…", self._open_history)
-        projmenu.addAction("Git identity…", self._set_git_identity)
+        projmenu.addAction("Changes to decide…", lambda: self._deciding.open_window())
+        projmenu.addAction("Your name…", self._set_your_name)
         projmenu.addAction("Campaign…", self._edit_campaign)   # the span (DESIGN §8.3)
 
         view = self.menuBar().addMenu("&View")
@@ -1314,12 +1316,12 @@ class MainWindow(QMainWindow):
         self._refresh_explorer()
         self._on_project_files(pid, files)
 
-    def _procedures_switched_on(self, path: str, ids: list, off: bool) -> list:
+    def _procedures_switched_on(self, path: str, ids: list, off: bool, *why: str) -> list:
         """Which of the procedures ``ids`` of the project at ``path`` are switched on on this
-        PC; ``off``: and no more from now on. For a sync, on its worker."""
+        PC; ``off``: and no more from now on. For a sync, on its worker, and for a choice."""
         host = getattr(self, "procedures", None)
         if host is not None:
-            return host.runner.switched_on(path, ids, off)
+            return host.runner.switched_on(path, ids, off, *why)
         return _switched_on(path, ids, off)         # at the start, before there are any
 
     def _on_project_files(self, pid: str, files: list) -> None:
@@ -1332,6 +1334,7 @@ class MainWindow(QMainWindow):
         mgr = self._project_mgr
         if mgr.active is None or mgr.active.id != pid:
             return
+        self._deciding.look()
         if "project.json" in files:                   # its name, its campaign
             self._update_project_title()
         rel = self._open_layout_file(pid)
@@ -2279,12 +2282,11 @@ class MainWindow(QMainWindow):
         # project's sync is failing; an open History dialog follows the state too
         self._sync_chip = projectsync.ProjectSyncChip(
             self._project_sync, self._active_project_id, self)
-        self._put_back_button = projectsync.PutBackButton(
-            self._project_sync, self._active_project_id, self)
-        bar = self.statusBar()
-        if bar is not None:
-            bar.addPermanentWidget(self._put_back_button)
-            bar.addPermanentWidget(self._sync_chip)
+        # what there is to decide in the open project, and whether its open layout has
+        # changed since it was opened (DESIGN §8.6.8)
+        self._deciding = Deciding(self)
+        for w in (self._deciding.changed, self._deciding.chip, self._sync_chip):
+            self.statusBar().addPermanentWidget(w)
         # …and its record comes from the hub, beside that (opt-in): merged into the
         # folder by a worker, which publishes what the hub's lacks (DESIGN §8.2)
         self._hub_records = recordintake.RecordIntake(
@@ -2305,6 +2307,8 @@ class MainWindow(QMainWindow):
         self._project_sync.changed.connect(self._on_project_sync_changed)
         self._project_sync.changed.connect(self._schedule_colour_pins)
         self._project_sync.changed.connect(self._on_sync_state)   # waiting layout writes
+        self._project_sync.changed.connect(self._deciding.look)   # files that are back
+        self.hub.remote_available_changed.connect(self._deciding.look)   # a PC's version
         self._probe_git()
         self._project_sync.look_for_rests()
         self._hub_records.start()
@@ -3748,6 +3752,7 @@ class MainWindow(QMainWindow):
         nav = getattr(self, "navigator", None)
         if nav is not None:
             nav.refresh()
+        self._deciding.look()                      # (whoever changes a file calls this)
 
     def _on_hub_projects_changed(self, *pids: str) -> None:
         """Hub projects arrived / changed / went offline (sync or disconnect) —
@@ -4015,21 +4020,8 @@ class MainWindow(QMainWindow):
                 was_open = bool(self._active_layout_path and os.path.abspath(
                     self._active_layout_path) == os.path.abspath(pay["path"]))
                 session = self._session_data() if was_open else None
-                if was_open:
-                    self._active_layout_path = self._layout_on_disk = None
                 p.delete_layout(name)
-                self._sweep_arrangements(p)        # its record: missing_since
-                if was_open and getattr(p, "is_hub", False):
-                    # a hub project's dashboard stays bound to a shared layout: the next
-                    # one opens at once (a new "Default" when none is left), inside this
-                    # machine's session — the deleted one never comes back renamed
-                    problems = self._open_first_layout(p, session=session)
-                    shown = self._active_layout_stem()
-                    self.statusBar().showMessage(
-                        f"Deleted layout “{name}” — "
-                        + (f"showing “{shown}”." if shown else self._unbound_text())
-                        + (f" {self._restore_problems_text(problems)}" if problems
-                           else ""), 20000 if problems else 6000)
+                self._layout_deleted(p, pay["path"], session)
                 self._refresh_explorer()
                 self._republish_active_if_hub()
         elif verb == "rename_doc":
@@ -4060,6 +4052,25 @@ class MainWindow(QMainWindow):
             self._apply_source_lens()
             self._refresh_explorer()
             self._republish_active_if_hub()
+
+    def _layout_deleted(self, p, path: str, session: "dict | None") -> None:
+        """The user has just deleted the layout file ``path`` of the active project ``p``.
+        ``session``: the dashboard as it was, when that layout was the open one (None: it was
+        not)."""
+        if session is not None:
+            self._active_layout_path = self._layout_on_disk = None
+        self._sweep_arrangements(p)                # its record: missing_since
+        if session is not None and getattr(p, "is_hub", False):
+            # a hub project's dashboard stays bound to a shared layout: the next
+            # one opens at once (a new "Default" when none is left), inside this
+            # machine's session — the deleted one never comes back renamed
+            problems = self._open_first_layout(p, session=session)
+            shown = self._active_layout_stem()
+            self.statusBar().showMessage(
+                f"Deleted layout “{self._layout_name(path)}” — "
+                + (f"showing “{shown}”." if shown else self._unbound_text())
+                + (f" {self._restore_problems_text(problems)}" if problems
+                   else ""), 20000 if problems else 6000)
 
     def _sample_edit(self, verb: str, sid: str) -> None:
         """The navigator's sample verbs: edit (the sample dialog) and remove
@@ -4149,8 +4160,8 @@ class MainWindow(QMainWindow):
             sync.touch(pid, "activate")            # a hub project catches up with its repo
         chip = getattr(self, "_sync_chip", None)
         if chip is not None:
-            chip.refresh()                         # the chip follows the active project
-            self._put_back_button.refresh()
+            chip.refresh()                         # the chips follow the active project
+        self._deciding.switched()
         self._update_project_title()
         self._refresh_explorer()                   # show the new project's contents
         if self._docs_view is not None:
@@ -6005,6 +6016,7 @@ class MainWindow(QMainWindow):
         self._seen = saved.seen
         self._layout_on_disk = (path, self._canonical_layout(data["layout"]))
         self._layout_wrote = True
+        self._deciding.look()                      # (what others changed is in the file now)
         self._note_layout_file(path, data)
         said = self._questions_raised(path, saved)
         if said:
@@ -7871,6 +7883,8 @@ class MainWindow(QMainWindow):
         except Exception:                           # noqa: BLE001 — reported; no base
             report(logging.getLogger("ferrodac"), "layout base", key=path)
             self._seen = None
+            return
+        self._deciding.layout_opened(self._held(path), self._seen)
 
     def _report_restore_problems(self, path: str, problems: list) -> None:
         """Log one WARNING per restore problem of `path` and show them in the status
@@ -7950,7 +7964,7 @@ class MainWindow(QMainWindow):
             return False
         return (layoutsave.same_file(seen.path, path)
                 and self._canonical_layout(doc.get("layout")) == seen.key
-                and layoutsave.marks_of(doc) == seen.marks
+                and layoutsave.asked_in(doc) == seen.marks
                 and self._arr_actions.status()["newer"] is None
                 and not panelorder.changed_elsewhere(
                     doc, self.dashboard.export_panel_order(), store.order_seen(stem)))
@@ -8072,34 +8086,28 @@ class MainWindow(QMainWindow):
         return ProjectRepo(p.path) if p is not None else None
 
     def _git_identity(self):
-        """(name, email) for project commits — the user's, if set, else None (the
-        repo's default identity is used)."""
-        s = app_settings()
-        name = (s.value("git/name", "", type=str) or "").strip()
-        email = (s.value("git/email", "", type=str) or "").strip()
-        return (name, email) if name and email else None
+        """(name, email) for project commits — the user's, if a name is set, else None
+        (the repo's default identity is used). git wants an address as well: without one
+        it is this bench's."""
+        from ..core.projectgit import bench_id
+        name = your_name()
+        email = (app_settings().value("git/email", "", type=str) or "").strip()
+        return (name, email or bench_id()) if name else None
 
     def _this_side(self) -> Side:
         """Who works here, on which bench, as the marks a merge leaves name them."""
         ident = self._git_identity()
-        name = ident[0] if ident else app_settings().value("collab/name", "", type=str)
-        return Side(by=(name or "").strip(), bench=bench_label())
+        return Side(by=ident[0] if ident else "", bench=bench_label())
 
-    def _set_git_identity(self) -> None:
-        """Project ▸ Git identity… — who project-history commits are attributed to."""
-        s = app_settings()
-        name, ok = QInputDialog.getText(self, "Git identity",
-                                        "Your name (for project history):",
-                                        text=s.value("git/name", "", type=str) or "")
-        if not ok:
-            return
-        email, ok2 = QInputDialog.getText(self, "Git identity", "Your email:",
-                                          text=s.value("git/email", "", type=str) or "")
-        if not ok2:
-            return
-        s.setValue("git/name", name.strip())
-        s.setValue("git/email", email.strip())
-        self.statusBar().showMessage("Git identity saved — used for project commits.", 5000)
+    def _set_your_name(self) -> None:
+        """Project ▸ Your name…: whom the others see beside what was changed here."""
+        from .yourname import ask_your_name
+        if ask_your_name(self):
+            name = your_name()
+            self.statusBar().showMessage(
+                f"Your name is “{name}” from now on, in the history and beside what you change."
+                if name else "Others see the name of this PC only.", 6000)
+            self._deciding.look()
 
     def _commit_project(self, message: str, say: "str | None" = None) -> None:
         """Commit the active project's folder at a boundary (recording, layout,
@@ -8642,6 +8650,7 @@ class MainWindow(QMainWindow):
             ("phone companion", optional("_companion", "stop")),   # its LAN port
             ("video capture", optional("_video_capture", "stop")),  # commit segments
             # the writer's stop below flushes it
+            ("changes to decide", optional("_deciding", "stop")),
             ("recording marker", optional("_recording", "close_open_marker")),
             ("session autosave", when_autosaving(session_autosave)),
             ("tag catalog", when_autosaving(lambda: self._save_global_tags())),

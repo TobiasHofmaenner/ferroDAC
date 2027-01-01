@@ -86,7 +86,7 @@ from typing import Any
 
 from qtpy.QtCore import QObject, QTimer
 from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — qtpy re-export
-from qtpy.QtWidgets import QLabel, QMessageBox, QPushButton
+from qtpy.QtWidgets import QLabel
 
 from ..core import gitnotes
 from ..core.channelcolors import FILE_NAME as COLOURS_FILE
@@ -821,45 +821,3 @@ class ProjectSyncChip(QLabel):
         self.setText(f"⚠ {text}" if text else "")
         self.setToolTip(tip)
         self.setVisible(bool(text))
-
-
-class PutBackButton(QPushButton):
-    """In the status bar while files of the open project were missing and are put back
-    (``ProjectSyncService.put_back``): whoever has deleted them with another program can say so
-    here. Else they would come back each time."""
-
-    def __init__(self, service: ProjectSyncService, active_id, parent=None):
-        super().__init__(parent)
-        self._svc, self._active_id = service, active_id     # () -> the active project's id
-        self.setFlat(True)
-        self.setStyleSheet("color:#4dabf7; padding:0 6px;")
-        self.clicked.connect(self._ask)
-        service.changed.connect(self.refresh)
-        self.hide()
-
-    def refresh(self, _pid: str = "") -> None:
-        files = self._svc.put_back(self._active_id() or "")
-        self.setText(f"{len(files)} missing file{'s' if len(files) != 1 else ''} put back…")
-        self.setToolTip(some(files, 10))
-        self.setVisible(bool(files))
-
-    def _ask(self) -> None:
-        pid = self._active_id() or ""
-        files = self._svc.put_back(pid)
-        if not files:
-            return
-        box = QMessageBox(QMessageBox.Icon.Question, "Files were put back",
-                          "These files were missing in the project's folder, and nobody had "
-                          "deleted them in ferroDAC. So they were put back:\n\n"
-                          + "\n".join(files[:12])
-                          + (f"\n… and {len(files) - 12} more" if len(files) > 12 else "")
-                          + "\n\nWere they deleted on purpose?", parent=self.window())
-        delete = box.addButton("Delete for everybody", QMessageBox.ButtonRole.DestructiveRole)
-        keep = box.addButton("Keep them", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(keep)
-        box.exec()
-        if box.clickedButton() is delete:
-            self._svc.delete_put_back(pid)
-        elif box.clickedButton() is keep:
-            self._svc.keep_put_back(pid)

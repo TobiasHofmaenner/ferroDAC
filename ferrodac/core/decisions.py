@@ -11,6 +11,7 @@ ones another program holds open.
     ended(here, questions) -> {id: sentence}        what became of questions; on a worker
     choose(project, here, question, n, ...)         a click, on the window's thread, which
     choose_again(...)   keep_all(...)               takes as long as a save
+    delete_copy(project, here, row)                 a row's button, likewise
     looked(folder, lists)                           somebody has the window open
 
 Plain data, no Qt. A row is never changed: a new look at the folder gives new rows. ``id`` is
@@ -39,7 +40,7 @@ from .decisionwords import DELETE, KEEP, USE, Words, day, one_line, when
 from .gitmerge import _short, copy_of
 from .gitobjects import Git, GitFailed, old
 from .projectlock import project_lock
-from .projects import put_file
+from .projects import deleting, put_file
 from .recordmerge import PROJECT, SOURCES, VERSION, is_layout
 from .recordstate import RecordStore
 from .sharedstate import Side, answer, classify, conflicts, dump, open_conflicts, to_switch_off
@@ -236,6 +237,12 @@ class Cache:
                 log.info("whose version of %s waits: %s", rel, exc)
             have = self._waits[rel] = (has, now, whose)
         return have[1:]
+
+
+def document(here: Here, cache: Cache, rel: str) -> "dict | None":
+    """What a file of the project held at the last look; None: nothing that can be read."""
+    raw = cache.read(_path(here, rel)) if rel else None
+    return None if raw is None else cache.questions(rel, raw)[0] or read(raw)[0]
 
 
 def _questions(rel: str, raw: "bytes | None") -> tuple:
@@ -647,6 +654,17 @@ AGAIN = "Somebody has just changed this. Please look again."
 NO_LAYOUT = "This layout is not there any more."
 NOT_SAVED = "Not done: your last change could not be saved. Try again."
 NEWER = "This needs a newer ferroDAC."
+ELSEWHERE = "This belongs to another project. Open that one first."
+
+
+def belongs(here: Here, q: Question) -> bool:
+    """Whether the question is one of this project and folder. Only the open project can be
+    decided in: what is typed is saved first, and the screen has to follow, and both are of
+    the open one."""
+    try:
+        return q.id == _id(here, q.rel, answer.token(answer.mark_of(q.entry)))
+    except answer.NotHere:
+        return False
 
 
 def choose(project: Any, here: Here, q: Question, n: int, *,
@@ -714,6 +732,31 @@ def keep_all(project: Any, here: Here, questions: Iterable[Question], *,
             else:
                 out[q.id] = _refused(here, q, q.id in was_open)
     return out
+
+
+def delete_copy(project: Any, here: Here, row: Row) -> str:
+    """A kept copy goes, for everybody: "" or why not. Who deletes a file in ferroDAC says so
+    first (``projects.deleting``); without that it would count as missing and come back."""
+    if row.kind != COPY or row.id != _id(here, COPY, row.rel) or not copy_of(row.rel):
+        return ELSEWHERE
+    path = _path(here, row.rel)
+    with project_lock(here.folder).brief():
+        deleting(project.path, path)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass                            # somebody else was faster
+        except OSError as exc:
+            gitnotes.unmark(project.path, [row.rel])
+            log.warning("%s cannot be deleted: %s", row.rel, exc)
+            return _not_written(row.rel, exc)
+    return ""
+
+
+def is_back(here: Here, row: Row) -> bool:
+    """Whether the row names exactly the files that are back now: the buttons are for all of
+    them, also for one that the person has not read."""
+    return row.kind == BACK and any(row.id == r.id for r in _back(here))
 
 
 def _keeping(schema: Any, questions: list, who: Any, done: list) -> Callable:

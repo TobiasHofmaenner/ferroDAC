@@ -25,7 +25,7 @@ from .. import net
 from ..core.reserved import (LAB_LABEL, is_reserved_project_id, is_reserved_tag,
                              is_reserved_tag_kind, lab_refusal)
 from ..net import convert
-from ._common import app_settings
+from ._common import app_settings, your_name
 
 log = logging.getLogger("ferrodac.hubclient")
 
@@ -137,6 +137,7 @@ class HubController(QObject):
         # remote device addition: other clients' AVAILABLE devices (agent_id -> {iid ->
         # display DeviceDescriptor}), and whether WE advertise ours (opt-out, default on).
         self._remote_available: dict = {}
+        self._versions: dict = {}        # {PC: the ferroDAC version it runs}
         self._remote_active: dict = {}   # uuid -> (agent_id, display DeviceDescriptor) — active remotes
         self._requested_adds: set = set()  # (agent_id, instance_id) WE asked to onboard,
         #                                    until it turns up active (remote_device_added)
@@ -282,8 +283,7 @@ class HubController(QObject):
         self._update_local()
         aid = f"ferrodac@{socket.gethostname()}"
         self._aid = aid
-        name = (app_settings().value("collab/name", "", type=str) or "").strip()
-        self._collab_actor = name or aid          # presence/cursor label
+        self._collab_actor = your_name() or aid   # presence/cursor label
         if as_agent:
             self._agent = HubAgent(addr, agent_id=aid,
                                    on_state=self._state_cb("agent"),
@@ -570,6 +570,7 @@ class HubController(QObject):
         if self._remote_available:               # drop other clients' available devices
             self._remote_available = {}
             self.remote_available_changed.emit()
+        self._versions = {}
         self._requested_adds.clear()             # an add in flight is not ours to finish
         self._link = {}
         if self.addr:
@@ -1315,6 +1316,7 @@ class HubController(QObject):
                 hardware_id=dev.hardware_id, agent_id=dev.agent_id)
             self._remote_active[dev.uuid] = (dev.agent_id or "?",
                                              self._display_descriptor(dev))
+            self._note_version(dev)
             self.remote_available_changed.emit()   # refresh the Devices panel's remote list
             requested = (dev.agent_id or "?", dev.instance_id)
             if requested in self._requested_adds:  # the device WE asked for is active:
@@ -1339,7 +1341,20 @@ class HubController(QObject):
         else:
             self._remote_available.setdefault(agent, {})[dev.instance_id] = \
                 self._display_descriptor(dev)
+            self._note_version(dev)
         self.remote_available_changed.emit()
+
+    def _note_version(self, dev) -> None:
+        """A PC says its version with each of its devices. One that is off now has said what
+        it had then; but it may have been updated since, and its last commit tells as much."""
+        pc = (dev.agent_id or "").partition("@")[2]
+        if pc and dev.software_version and dev.online and dev.agent_id != self._aid:
+            self._versions[pc] = dev.software_version
+
+    def versions(self) -> dict:
+        """{PC: the ferroDAC version it runs} of the other PCs this hub has named since we are
+        connected (a copy)."""
+        return dict(self._versions)
 
     @staticmethod
     def _display_descriptor(dev):

@@ -44,7 +44,7 @@ from ..core.recordmerge import FOLLOWERS, PROJECT, SOURCES, is_layout
 from ..core.recordstate import Closed, Done, ProjectRecords, RecordStore, reason
 from ..core.reserved import is_reserved_project_id
 from ..core.sharedstate import Side
-from .syncnews import renumbered
+from .syncnews import CHOOSE, renumbered
 
 log = logging.getLogger("ferrodac.recordintake")
 
@@ -332,6 +332,11 @@ class RecordIntake(QObject):
         """Whether the records of ``pid`` are merged. (Any thread: it only looks it up.)"""
         p = self._projects.get(pid)
         return p is not None and p.looked
+
+    @property
+    def up(self) -> bool:
+        """The connection to the hub is there."""
+        return self._up
 
     def sending(self, pid: str) -> bool:
         """An edit made here is on its way to the hub, or waits for its turn. A git sync that
@@ -654,12 +659,12 @@ class RecordIntake(QObject):
             self.put_back.emit(p.pid, rel)
         if done.undone:
             self._tell_user(p, _UNDONE, "a colleague's version has put back "
-                            f"{_n(len(done.undone), 'change', 'changes')} made here (see the "
-                            "Log)")
+                            f"{_n(len(done.undone), 'change', 'changes')} made here "
+                            f"({_LISTED})")
         elif done.gone:
             self._tell_user(p, _GONE, "a colleague's version has closed "
-                            f"{_n(len(done.gone), 'open question', 'open questions')} (see "
-                            "the Log)")
+                            f"{_n(len(done.gone), 'open question', 'open questions')} "
+                            f"({_LISTED})")
         if done.went_back and new([["the hub went back", self._link]]):
             self._tell_user(p, _BACK, "the hub is back at an older state. What it lacks goes "
                             "up again from here")
@@ -736,13 +741,14 @@ class RecordIntake(QObject):
                              f"{len(names)} projects: {WAITING}: {why}: {_some(names)}")
 
 
+_LISTED = "listed in Project ▸ Changes to decide…"
 #: what is said of several projects at once; the last three must not be missed
-_KEPT = ("One of the two counts now, the other one is kept (see the Log). Whoever wants that one "
-         "sets it; in a layout, after opening it again")
-_ASKED = "changes meet a colleague's, and both versions are kept (see the Log)"
+_KEPT = f"One of the two counts now, the other one is kept. {CHOOSE}"
+_ASKED = ("changes meet a colleague's, and both versions are kept. To choose, open each project: "
+          "Project ▸ Changes to decide…")
 _RENAMED = "channels have new names (see the Log)"
-_UNDONE = "a colleague's version has put back changes made here (see the Log)"
-_GONE = "a colleague's version has closed open questions (see the Log)"
+_UNDONE = f"a colleague's version has put back changes made here ({_LISTED})"
+_GONE = f"a colleague's version has closed open questions ({_LISTED})"
 _BACK = "the hub is back at an older state. What it lacks goes up again from here"
 _ABSENT = "this PC cannot store some layouts, colleagues keep them (see the Log)"
 _ASIDE = "damaged files were set aside (see the Log)"
