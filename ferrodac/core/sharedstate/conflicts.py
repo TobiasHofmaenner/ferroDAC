@@ -110,6 +110,12 @@ def add(claims: dict, claim: Claim) -> None:
         claims[claim.key] = claim
 
 
+def asks(mark: "Mark | None") -> "Mark | None":
+    """The mark, if it is a question: one value is left of it when somebody has answered it
+    (answer.py)."""
+    return mark if mark is not None and len(mark.claims) > 1 else None
+
+
 def weigh(base: "Claim | None", base_mark: "Mark | None", older: Stand,
           newer: Stand) -> dict:
     """The claims on a field after a merge; two or more are a conflict. ``base``: the
@@ -118,7 +124,9 @@ def weigh(base: "Claim | None", base_mark: "Mark | None", older: Stand,
     A mark merges like a set of claims: what a side added is added, and what a side
     decided is decided for the claims it had before it. (Not for the same value, claimed
     again since: that is somebody's answer.) A side that decided, by an edit or by
-    dropping the mark, claims its value against whatever is new."""
+    dropping the mark, claims its value against whatever is new. (Not when the question of
+    the base was answered already, see ``asks``: who dropped that has decided nothing.)"""
+    base_mark = asks(base_mark)
     claims: dict[str, Claim] = {}
     settled = base_mark.claims if base_mark is not None else {}
     both_open = bool(older.mark and newer.mark)

@@ -61,6 +61,7 @@ class Verb:
     params: dict                       # {pname: {type, required, description, enum?}}
     returns: str
     destructive: bool                  # needs scope=admin AND confirm=true
+    with_scope: bool = False           # its handler gets the caller's scope as "_scope"
 
 
 class ControlSurface:
@@ -90,12 +91,15 @@ class ControlSurface:
     def register(self, name: str, handler: Callable[[dict], Any], *,
                  kind: str = "command", scope: str = "control", description: str = "",
                  params: Optional[dict] = None, returns: str = "",
-                 destructive: bool = False) -> None:
+                 destructive: bool = False, with_scope: bool = False) -> None:
+        """``with_scope``: what the verb is about decides whether ``scope`` is enough, so its
+        handler has to know the caller's (``dispatch``)."""
         if scope not in SCOPES:
             raise ValueError(f"bad scope {scope!r}")
         with self._lock:
             self._verbs[name] = Verb(name, handler, kind, scope, description,
-                                     dict(params or {}), returns, bool(destructive))
+                                     dict(params or {}), returns, bool(destructive),
+                                     bool(with_scope))
 
     def query(self, name: str, handler, *, scope: str = "read", **kw) -> None:
         """Convenience: register a read-only query (default scope 'read')."""
@@ -123,7 +127,8 @@ class ControlSurface:
         scope is too low (or a destructive verb wasn't confirmed) and ControlError on
         an unknown verb / bad params / handler failure. `caller` (the connector name, when
         known) is injected as the reserved, un-spoofable payload key ``_caller`` so a verb
-        can attribute an action to WHO invoked it (e.g. device.respond's provenance tag)."""
+        can attribute an action to WHO invoked it (e.g. device.respond's provenance tag).
+        ``_scope`` likewise, for a verb registered ``with_scope``."""
         with self._lock:
             v = self._verbs.get(name)
         if v is None:
@@ -134,8 +139,11 @@ class ControlSurface:
             raise ScopeError(f"{name} is destructive — pass confirm=true")
         payload = dict(payload or {})
         payload.pop("_caller", None)            # reserved — never accept it from the wire
+        payload.pop("_scope", None)
         if caller:
             payload["_caller"] = caller         # trusted, set by the transport (localapi/hub)
+        if v.with_scope:
+            payload["_scope"] = scope
         for pname, spec in v.params.items():
             if spec.get("required") and pname not in payload:
                 raise ControlError(f"{name}: missing required param {pname!r}")

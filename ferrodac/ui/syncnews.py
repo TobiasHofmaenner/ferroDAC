@@ -56,16 +56,13 @@ def _asked(asked: list) -> list:
         files.setdefault(rel, []).append(what)
     if len(files) > 1:                              # (one line, as above)
         return [f"In {some([_called(rel) for rel in files])} both sides had changed the same "
-                "values. One of each is in force, the others are kept. Whoever wants one "
-                "of those sets it; in a layout, after opening it again."]
+                f"values. One of each is in force, the others are kept. {CHOOSE}"]
     return [f"In {_called(rel)} both sides had changed: {some(what)}. One value is in force, the "
-            f"other is kept. {_SET_IT[rel.startswith('layouts/')]}" for rel, what in files.items()]
+            f"other is kept. {CHOOSE}" for rel, what in files.items()]
 
 
-#: how the other value comes into force, by whether it is one of a layout: that is on screen as
-#: it was when it was opened, and only who has seen a question can answer it
-_SET_IT = {True: "Whoever wants that one opens the layout again and sets it.",
-           False: "Whoever wants that one sets it."}
+#: how the other value comes into force (ui/decide.py)
+CHOOSE = "To choose: Project ▸ Changes to decide…"
 
 
 def asked_at_save(name: "str | None", asked: list) -> list:
@@ -87,14 +84,14 @@ def asked_at_save(name: "str | None", asked: list) -> list:
     layout = f"layout “{name}”"
     return [line for rows, line in (
         (both, f"In {layout} others had changed the same: {some(both)}. What you set counts now, "
-               f"the other value is kept. {_SET_IT[True]}"),
+               f"the other value is kept. {CHOOSE}"),
         (there, f"Others had deleted {layout}, or given it another name. You have changed it, so "
          "it is there again."
          if there == [f'Layout "{name}"'] else
          f"Others had deleted this in {layout}: {some(there)}. You have changed it, so it is in "
          "the layout again."),
         (here, f"Others had changed what you deleted in {layout}: {some(here)}. So it stays. "
-               "Whoever does not want it opens the layout again and deletes it."))
+               f"{CHOOSE}"))
         if rows]
 
 

@@ -23,13 +23,14 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cached_property
 from typing import Any
 
 from .layoutbase import BASE_KEY, base_note, read_base, safe_canonical, signature
+from .projectlock import project_lock
 from .projects import layout_lock, put_file
 from .recordmerge import VERSION
 from .sharedstate import CONFLICTS, Side, classify, merge3, open_conflicts
@@ -54,10 +55,15 @@ class Seen:
     """The base of the next save of the layout file ``path``, and of no other: the screen as
     it was exported when the layout had just been opened from it, or saved into it.
     ``marks``: the questions of the file (``_conflicts``) that somebody at this screen can
-    have seen."""
+    have seen. Only open ones, wherever they come from: one that was decided stands in the file
+    for a moment more, with what was chosen and by whom (``sharedstate/answer.py``). Taken for a
+    question here, the next save of this screen would take that as answered once more."""
     path: str
     layout: dict
     marks: tuple = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "marks", tuple(m for m in self.marks if not _decided(m)))
 
     @classmethod
     def of(cls, path: str, layout: dict, marks: Any = ()) -> "Seen":
@@ -68,15 +74,31 @@ class Seen:
     def key(self) -> "str | None":
         return safe_canonical(self.layout)
 
+    def without(self, places: Iterable[str]) -> "Seen":
+        """The questions about these places were decided on this PC, in the window for that."""
+        gone = {*places}
+        return replace(self, marks=tuple(m for m in self.marks if m.get("field") not in gone))
+
 
 def _entries(marks: Any) -> tuple:
     return tuple(m for m in marks if isinstance(m, dict)) if isinstance(marks, (list, tuple)) \
         else ()
 
 
+def _decided(mark: dict) -> bool:
+    """One value is left of it: nothing is asked any more."""
+    values = mark.get("values")
+    return isinstance(values, list) and len(values) < 2
+
+
 def marks_of(doc: Any) -> tuple:
     """The questions in a layout file, open or not."""
     return _entries(doc.get(CONFLICTS)) if isinstance(doc, dict) else ()
+
+
+def asked_in(doc: Any) -> tuple:
+    """Of those the ones that a ``Seen`` of the file has."""
+    return tuple(m for m in marks_of(doc) if not _decided(m))
 
 
 # --- the merge -------------------------------------------------------------------------------
@@ -209,12 +231,13 @@ class StillChanging(OSError):
     """Somebody else wrote the file again and again while it was merged. Nothing is written."""
 
 
-def replace_file(path: str, make: Callable[[], tuple]) -> Any:
+def replace_file(path: str, make: Callable[[], tuple], folder: str = "") -> Any:
     """``make()`` reads the file at ``path`` and returns ``(its new bytes, or None to leave it;
     anything)``; the latter is returned. The new bytes only replace what they were made from:
     a worker puts colleagues' changes into the folder at any time, and the lock that would keep
-    it out is not waited for longer than ``brief()`` does."""
-    with layout_lock(path).brief():
+    it out is not waited for longer than ``brief()`` does. ``folder``: of the project, for a
+    file that is not one folder below it, as a layout is."""
+    with (project_lock(folder) if folder else layout_lock(path)).brief():
         for _ in range(TRIES):
             before = file_bytes(path)
             raw, got = make()

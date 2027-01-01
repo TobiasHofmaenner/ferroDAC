@@ -412,6 +412,24 @@ def test_a_taken_project_is_not_re_sent():
     assert hub.calls == ["p1"] and s._pending == {} and s._taken == {}
 
 
+def test_which_publish_the_hub_has_taken():
+    """For the end of the app: whether our last publish is at the hub, though its record has
+    not come back."""
+    s = _projsync(_ProjectsHub(), [])
+    assert s.took("p1") == 0
+    s.publish(_rec(version=4))
+    assert s.took("p1") == 0 and s.unanswered()
+    _session(s, watch=False)
+    assert s.took("p1") == 4 and s.took("p2") == 0
+    s.publish(_rec(version=5))                          # not answered yet
+    assert s.took("p1") == 0
+    for no in ((True, "stale/duplicate"), (False, "invalid project id")):
+        s = _projsync(_ProjectsHub(ack=no), [])
+        s.publish(_rec(version=4))
+        _session(s, watch=False)
+        assert s.took("p1") == 0 and not s.unanswered()
+
+
 def test_a_refused_project_is_said_by_name():
     said: list = []
     s = _projsync(_ProjectsHub(ack=(False, "invalid project id")), said)

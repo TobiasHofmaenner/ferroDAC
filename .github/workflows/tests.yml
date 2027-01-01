@@ -91,7 +91,7 @@ jobs:
     # Linux — and grpc.aio's asyncio teardown can deadlock on the Windows runner).
     name: data plane (Windows)
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 30       # 52 s on a Linux PC, 8 to 15 min there: small files are slow
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
@@ -101,7 +101,8 @@ jobs:
       - name: Install locked environment
         run: uv sync --locked --group dev
       - name: Run data-plane suite (store/path layer; gRPC e2e covered on Linux)
-        run: uv run pytest -n logical -m "not ui and not integration" -ra
+        # worksteal: the slow tests stand together, and one worker was left with them
+        run: uv run pytest -n logical --dist worksteal -m "not ui and not integration" -ra --durations=40
 
   ui:
     # Heavier: PySide6 offscreen smoke tests (window build, replay, the time-axis

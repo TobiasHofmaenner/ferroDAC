@@ -350,6 +350,38 @@ class Project:
     def set_meta(self, **fields) -> None:
         self._change_meta(lambda doc: doc.update(fields))
 
+    def change_file(self, rel: str, change) -> bool:
+        """One edit of a typed file of the project, ``rel`` with "/" between folders:
+        ``change(doc)`` gets the file as it is now and gives back the whole new document, or
+        None to leave the file as it is (False is returned then). It may be called again, when
+        somebody else has written the file in between. Raises what it raises, OSError when the
+        file cannot be written (``layoutsave.StillChanging``: somebody else writes it again and
+        again), and ValueError when it cannot be read or is no typed file."""
+        from .layoutsave import replace_file        # (they import this module)
+        from .sharedstate import classify, dump
+        from .sharedstate.text import crlf, read
+        kind, path = classify(rel), self.file_path(rel)
+        if kind.schema is None:
+            raise ValueError(f"{rel} is not a file with fields")
+        if rel == _META:
+            def edit(doc: dict):
+                new = change(copy.deepcopy(doc))
+                if new is None:
+                    return False
+                doc.clear()
+                doc.update(new)
+            return self._change_meta(edit)
+
+        def make() -> tuple:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            doc, why = read(raw)
+            if doc is None:
+                raise ValueError(f"{rel} cannot be read: {why}")
+            new = change(doc)
+            return (None, False) if new is None else (dump(kind, new, crlf=crlf(raw)), True)
+        return replace_file(path, make, self.path)
+
     # -- folders (scanned; the folder IS the list) ---------------------------
     def subdir(self, name: str) -> str:
         d = os.path.join(self.path, name)

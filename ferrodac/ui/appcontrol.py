@@ -30,6 +30,7 @@ from ..core.tag import (RECORDING, REF_DIMS, REF_PROJECT, SAMPLE_KIND, SEVERITIE
                         marker_to_dict)
 from .arrangement_actions import Refused as ArrangementRefused
 from .arrangement_chip import API_RESET_REACH, API_SAVE_AS_REACH, API_SHARE_REACH
+from .decideverbs import register_decide_verbs
 from .tasks import GuiTimeout
 
 
@@ -1373,6 +1374,7 @@ def build_control_surface(app) -> ControlSurface:
     _register_procedure_verbs(s, app, gui, on_gui)
     # -- samples (DESIGN §18.2): the lab-wide catalog + the mounted one ------
     _register_sample_verbs(s, app, gui, on_gui)
+    register_decide_verbs(s, app, on_gui)
 
     # -- docs (project lab-journal + docs/ references; file-as-truth) --------
     # NOT gui()-wrapped: no Qt objects, just (possibly-blocking) disk I/O — like

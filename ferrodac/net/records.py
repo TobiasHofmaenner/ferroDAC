@@ -165,6 +165,7 @@ class RecordSync(ReconnectingClient):
         # id -> wire the hub took, not yet seen held after a reconnect: re-sent
         # quietly at the next replay (_reassert_taken kinds only)
         self._taken: dict = {}
+        self._took: dict = {}                  # id -> version the hub has last taken of ours
         self._hub_copy: dict = {}              # id -> wire: the hub's copy, from the
         #                                        watch (loop thread only; per session)
         self._kind = report_as or self._disconnect_label.replace(" sync", "")
@@ -187,12 +188,18 @@ class RecordSync(ReconnectingClient):
             if old is not None and wire.version > old[0].version:
                 del self._contested[wire.id]   # a newer edit of ours replaces it
             self._taken.pop(wire.id, None)     # …and replaces what was taken before
+            self._took.pop(wire.id, None)
         self._schedule(self._send_one(wire, live))
 
     def unanswered(self) -> bool:
         """Whether something published is still without the hub's answer."""
         with self._lock:
             return bool(self._pending)
+
+    def took(self, record_id: str) -> int:
+        """The version of our last publish of a record, if the hub has taken it; else 0."""
+        with self._lock:
+            return self._took.get(record_id, 0)
 
     def refused(self) -> dict:
         """``{id: (version, reason)}`` — the edits the hub did not keep (said)."""
@@ -250,6 +257,8 @@ class RecordSync(ReconnectingClient):
                 del self._pending[wire.id]
             elif cur is not None:
                 return                         # superseded by our own newer publish
+            if taken:
+                self._took[wire.id] = int(wire.version)
             if self._reassert_taken:
                 if taken:
                     self._taken[wire.id] = wire          # not on the hub's disk yet

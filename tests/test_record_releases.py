@@ -107,15 +107,19 @@ def test_an_old_screen_of_1_4_6(fleet):
 @pytest.mark.parametrize("n, period", [(2, 10), (5, 60)])
 def test_a_1_4_0_that_knows_no_questions(fleet, n, period):
     """It writes its layout without them, again and again for two hours. Nobody answers it, and
-    every bench of ours keeps both values for the user."""
+    every bench of ours keeps both values for the user. (It knows the order of the channels as
+    little, and that it is gone as well shows who has written the layout.)"""
     w, *benches, z = fleet(*["1.5"] * n, "1.4.0")
+    change(z, lambda ps, doc: doc.update(panel_order={ps[0]["id"]: ["u/ch2", "u/ch1"]}))
+    w.sim.wait(60)
     title(benches[0], 0, "from A")
     title(benches[1], 0, "from B")
     w.sim.wait(60)
     (question,) = questions(w)
     sent, saved, stop = w.count["sent"], 0, w.sim.now + 7200
     while w.sim.now < stop:
-        change(z, lambda _ps, doc: doc.pop("_conflicts", None), tell=False)
+        change(z, lambda _ps, doc: [doc.pop(k, None) for k in ("_conflicts", "panel_order")],
+               tell=False)
         z.app.republish()
         saved += 1
         w.sim.wait(period)

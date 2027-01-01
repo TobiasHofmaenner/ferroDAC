@@ -44,7 +44,7 @@ from ..core.recordmerge import FOLLOWERS, PROJECT, SOURCES, is_layout
 from ..core.recordstate import Closed, Done, ProjectRecords, RecordStore, reason
 from ..core.reserved import is_reserved_project_id
 from ..core.sharedstate import Side
-from .syncnews import renumbered
+from .syncnews import CHOOSE, renumbered
 
 log = logging.getLogger("ferrodac.recordintake")
 
@@ -73,6 +73,7 @@ class _Project:
         self.no_backup = ""             # why the backup could not be made
         self.told: tuple = ("", False)  # what ``changed`` was last sent for: why, busy
         self.said: set = set()          # what the user was told already
+        self.put_back: set = set()      # changes of ours that a record has undone, to be told
 
 
 @dataclass
@@ -333,6 +334,11 @@ class RecordIntake(QObject):
         p = self._projects.get(pid)
         return p is not None and p.looked
 
+    @property
+    def up(self) -> bool:
+        """The connection to the hub is there."""
+        return self._up
+
     def sending(self, pid: str) -> bool:
         """An edit made here is on its way to the hub, or waits for its turn. A git sync that
         comes first would bring colleagues a state that they then hear of again as a record."""
@@ -385,11 +391,19 @@ class RecordIntake(QObject):
         for t in (self._timer, self._tell_timer, self._why_timer, self._news_timer):
             t.stop()
         cut_off = self._running
+        late = [p for p in self._projects.values() if _EDITED in p.inbox
+                or cut_off and cut_off.p is p and _EDITED in cut_off.events]
+        for p in late:
+            self._note_unsent(p)
+        if not self._up:
+            return
+        self._hub.await_projects_sent(end - time.monotonic())
         for p in self._projects.values():
-            if _EDITED in p.inbox or cut_off and cut_off.p is p and _EDITED in cut_off.events:
-                self._note_unsent(p)
-        if self._up:
-            self._hub.await_projects_sent(end - time.monotonic())
+            # (a turn that was cut off may still be at work in its project)
+            if p.records is not None and not (cut_off and cut_off.p is p):
+                p.records.closing(self._hub.project_taken(p.pid))
+                if p in late:               # (that was about the edit before this one)
+                    self._note_unsent(p)
 
     def _note_unsent(self, p: _Project) -> None:
         """An edit no turn gets to any more: the next start goes by this note."""
@@ -644,14 +658,19 @@ class RecordIntake(QObject):
                      entry.get("field"), rel, entry)
         for rel in {rel for rel, path, *_ in done.undone if path and path[0] == "layout"}:
             self.put_back.emit(p.pid, rel)
-        if done.undone:
-            self._tell_user(p, _UNDONE, "a colleague's version has put back "
-                            f"{_n(len(done.undone), 'change', 'changes')} made here (see the "
-                            "Log)")
+        if done.undone or done.in_question:
+            # (what a later record turned into a question is told as that, and not twice)
+            p.put_back.update((rel, tuple(path)) for rel, path, *_ in done.undone)
+            p.put_back.difference_update(done.in_question)
+            self._news.get(_UNDONE, {}).pop(p, None)
+        if p.put_back and p not in self._news.get(_UNDONE, {}):
+            n = len(p.put_back)     # (by an older version, or by somebody who meant it)
+            self._tell_user(p, _UNDONE, f"{_n(n, 'change', 'changes')} made here "
+                            f"{'is' if n == 1 else 'are'} gone again ({_LISTED})")
         elif done.gone:
             self._tell_user(p, _GONE, "a colleague's version has closed "
-                            f"{_n(len(done.gone), 'open question', 'open questions')} (see "
-                            "the Log)")
+                            f"{_n(len(done.gone), 'open question', 'open questions')} "
+                            f"({_LISTED})")
         if done.went_back and new([["the hub went back", self._link]]):
             self._tell_user(p, _BACK, "the hub is back at an older state. What it lacks goes "
                             "up again from here")
@@ -681,13 +700,17 @@ class RecordIntake(QObject):
             self._news_timer.start(self.TOGETHER_MS)
             return
         news, self._news = self._news, {}
+        for p in news.get(_UNDONE, ()):
+            p.put_back.clear()
+        if not any(news.values()):
+            return                          # (it was no news in the end)
         lines = []
         for what in filter(news.get, _KINDS):
             names = [self._name(p) for p in news[what]]
             lines.append(f"{len(names)} projects: {what}: {_some(names)}" if len(names) > 1 else
                          f"Project “{names[0]}”: {'; '.join(*news[what].values())}")
         (self.notice if news.keys() & {_BACK, _ABSENT, _ASIDE} else self.status).emit(
-            ". ".join(lines))
+            ". ".join(lines).replace("…. ", "… "))
 
     def _hold_up(self, p: _Project, why: str) -> None:
         if not why:
@@ -728,13 +751,14 @@ class RecordIntake(QObject):
                              f"{len(names)} projects: {WAITING}: {why}: {_some(names)}")
 
 
+_LISTED = "listed in Project ▸ Changes to decide…"
 #: what is said of several projects at once; the last three must not be missed
-_KEPT = ("One of the two counts now, the other one is kept (see the Log). Whoever wants that one "
-         "sets it; in a layout, after opening it again")
-_ASKED = "changes meet a colleague's, and both versions are kept (see the Log)"
+_KEPT = f"One of the two counts now, the other one is kept. {CHOOSE}"
+_ASKED = ("changes meet a colleague's, and both versions are kept. To choose, open each project: "
+          "Project ▸ Changes to decide…")
 _RENAMED = "channels have new names (see the Log)"
-_UNDONE = "a colleague's version has put back changes made here (see the Log)"
-_GONE = "a colleague's version has closed open questions (see the Log)"
+_UNDONE = f"changes made here are gone again ({_LISTED})"
+_GONE = f"a colleague's version has closed open questions ({_LISTED})"
 _BACK = "the hub is back at an older state. What it lacks goes up again from here"
 _ABSENT = "this PC cannot store some layouts, colleagues keep them (see the Log)"
 _ASIDE = "damaged files were set aside (see the Log)"

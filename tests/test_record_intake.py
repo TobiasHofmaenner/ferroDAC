@@ -464,10 +464,40 @@ def test_closed_right_after_an_edit(qapp, pc, hub):
     assert "the last moment" in bookmarks(hub.record(PID))
 
 
+@pytest.mark.parametrize("more", [False, True])
+def test_closed_before_the_record_of_the_last_edit_came_back(qapp, pc, hub, monkeypatch, more):
+    """The hub has answered that it has it. So what a colleague makes of it later is no second
+    opinion. ``more``: and there was an edit after that one."""
+    it = connected(qapp, hub, pc())
+    monkeypatch.setattr(it.w.hub, "_on_project_gui", lambda _rec: None)     # the record is late
+    retitle_here(it, 0, "ours")
+    assert pump(qapp, lambda: it.w.hub.project_taken(PID) == hub.record(PID)["version"])
+    if more:
+        monkeypatch.setattr(it.r, "_start", lambda edits=False: False)
+        retitle_here(it, 1, "the last moment")
+    it.w.close()
+    assert not os.path.exists(note(it, "sent")) and os.path.exists(note(it, "offline")) is more
+    hub.colleague(PID, retitle(0, "theirs, knowing ours"))
+    again = connected(qapp, hub, pc())
+    assert pump(qapp, lambda: titles(read(again, MAIN))[0] == "theirs, knowing ours")
+    assert again.settled() and not read(again, MAIN).get("_conflicts")
+    if more:
+        assert pump(qapp, lambda: "the last moment" in hub.record(PID)["layouts"]["Main"])
+        assert not json.loads(hub.record(PID)["layouts"]["Main"]).get("_conflicts")
+
+
 @pytest.mark.parametrize("at", ["busy", "no link", "no answer"])
 def test_closed_before_an_edit_could_go_up(qapp, pc, hub, monkeypatch, at):
-    """It is noted, the close does not take longer than it may, and the next start sends it."""
+    """It is noted, the close does not take longer than it may, and the next start sends it.
+    What the hub has answered is only noted where no worker can still be writing."""
     it = connected(qapp, hub, pc())
+    told: list = []
+    closing = ProjectRecords.closing
+
+    def tells(self, taken):
+        told.append(self.store.folder)
+        closing(self, taken)
+    monkeypatch.setattr(ProjectRecords, "closing", tells)
     if at == "busy":
         gate = Gate(monkeypatch, RecordStore, "put")
         hub.colleague(PID, retitle(0, "by a colleague"))
@@ -481,6 +511,7 @@ def test_closed_before_an_edit_could_go_up(qapp, pc, hub, monkeypatch, at):
     it.r.close()
     assert time.monotonic() - t0 < 1.3
     assert "the last moment" not in bookmarks(hub.record(PID))
+    assert (it.folder in told) is (at == "no answer")
     if at == "busy":
         assert os.path.exists(note(it, "offline"))
         gate.open.set()                 # (else the worker is waited for)
@@ -966,8 +997,7 @@ def test_a_question_is_said_once(qapp, pc, hub):
     retitle_here(it, 0, "mine")
     hub.colleague(PID, retitle(0, "by a colleague"))
     text = ("Project “n0”: 1 change meets a colleague's. One of the two counts now, the other "
-            "one is kept (see the Log). Whoever wants that one sets it; in a layout, after "
-            "opening it again")
+            "one is kept. To choose: Project ▸ Changes to decide…")
     connected(qapp, hub, it)
     assert pump(qapp, lambda: text in it.said)
     hub.colleague(PID, retitle(1, "something else"))
@@ -1020,8 +1050,8 @@ def test_what_there_is_to_say_of_many_projects_is_one_line(qapp, pc, hub):
     assert pump(qapp, lambda: any("colleague's" in m for m in it.said))
     pump(qapp, lambda: False, timeout=0.5)
     (line,) = [m for m in it.said if "colleague's" in m or "set aside" in m]
-    assert line.startswith("7 projects: changes meet a colleague's, and both versions are kept "
-                           "(see the Log): ")
+    assert line.startswith("7 projects: changes meet a colleague's, and both versions are kept"
+                           ". To choose, open each project: Project ▸ Changes to decide…: ")
     assert " and 2 more. Project “n0”: a damaged version of layouts/Second.json" in line
 
 
@@ -1047,7 +1077,7 @@ def test_a_change_of_ours_that_a_colleague_put_back(qapp, pc, hub, caplog):
     assert pump(qapp, lambda: hub.came and it.settled()
                 and not os.path.exists(note(it, "offline")))
     hub.colleague(PID, retitle(0, "tMain1"))
-    assert pump(qapp, lambda: any("has put back 1 change made here" in m for m in it.said))
+    assert pump(qapp, lambda: any("1 change made here is gone again" in m for m in it.said))
     assert "a record has put back" in caplog.text and "Main.json" in caplog.text
 
 

@@ -136,8 +136,11 @@ class GitMerge:
     def _compared(self, plan: Plan, before: Files, after: Files) -> Plan:
         plan.changed = {r: (before.get(r), after.get(r)) for r in sorted(before.keys() | after)
                         if before.get(r) != after.get(r)}
-        plan.gone = R.unanswered(*(self._typed(self.git, files, plan.changed)
-                                   for files in (before, after)))
+        ours = {r: raw for r, raw in self._typed(self.git, before, plan.changed).items()
+                if b"_conflicts" in raw}
+        if ours:                            # (theirs as it came, without the repairs)
+            plan.gone = R.unanswered(ours, *(self._typed(self.git, files, ours) for files in (
+                after, self.git.tree(plan.theirs))))
         return plan
 
     def _repaired(self, past: "_Past") -> tuple:
@@ -635,6 +638,19 @@ def copy_name(rel: str, mark: str) -> str:
         path.pop()                              # (the first ones say more about where it was)
     room = NAME_MAX - _size("/".join(path) + "/" + tail)
     return "/".join((*path, (_short(stem, room) or "-") + tail))
+
+
+def copy_of(rel: str) -> "tuple | None":
+    """``copy_name`` read back: (the file it is a copy of, whose version it is, from which day
+    as 2026-12-31); None for another file. The first is a guess: a name that is too long, or
+    not possible everywhere, stands in the copy's name only in part."""
+    *folders, name = rel.rstrip("~").split("/")
+    found = list(_COPY.finditer(name))
+    if folders[:1] != [COPIES] or not found:
+        return None
+    last = found[-1]
+    whose, when, _id = last[0][2:-1].rsplit(" ", 2)
+    return "/".join((*folders[1:], name[:last.start()] + name[last.end():])), whose, when
 
 
 def _short(text: str, most: int) -> str:

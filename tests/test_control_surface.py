@@ -54,6 +54,17 @@ def test_destructive_needs_admin_and_confirm():
                       confirm=True) == {"deleted": "p1"}
 
 
+def test_a_verb_that_asks_for_the_scope_of_its_caller():
+    """What the caller says himself never counts, for any verb."""
+    s, log = _surface()
+    s.register("decide", lambda p: p, with_scope=True)
+    assert s.dispatch("decide", {"id": 1}, scope="control") == {"id": 1, "_scope": "control"}
+    assert s.dispatch("decide", {"_scope": "admin"}, scope="control") == {"_scope": "control"}
+    mine = {"value": 5, "_scope": "admin"}
+    s.dispatch("device.set", mine, scope="control")
+    assert log[-1] == ("set", {"value": 5}) and mine["_scope"] == "admin"
+
+
 def test_missing_param_and_unknown_verb_and_handler_error():
     s, _ = _surface()
     with pytest.raises(ControlError):

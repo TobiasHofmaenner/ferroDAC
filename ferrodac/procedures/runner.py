@@ -608,20 +608,21 @@ class ProcedureRunner:
     def set_enabled(self, pid: str, flag: bool) -> None:
         self._post(lambda: self._set_enabled(pid, bool(flag), ""))
 
-    def switched_on(self, project_path: str, pids: list, off: bool = False) -> list:
+    def switched_on(self, project_path: str, pids: list, off: bool = False,
+                    why: str = "changed by a sync") -> list:
         """Those of ``pids`` that are switched on in the project's folder, whether it is open or
-        not. ``off``: and are not any more, when this returns: a sync is about to make other
-        procedures of them. (Any thread.)"""
+        not. ``off``: and are not any more, when this returns: a sync, or what somebody has
+        chosen (``why``), is about to make other procedures of them. (Any thread.)"""
         rl = self._log(project_path)
         on = rl.switched_on(pids, off)
         for pid in on if off else ():
-            self._post(lambda pid=pid: self._changed_by_a_sync(rl, pid))
+            self._post(lambda pid=pid: self._changed_elsewhere(rl, pid, why))
         return on
 
-    def _changed_by_a_sync(self, rl: RunLog, pid: str) -> None:
+    def _changed_elsewhere(self, rl: RunLog, pid: str, why: str) -> None:
         inst = self._insts.get(pid)
         if inst is not None and self._log(inst.spec.project_path) is rl:
-            self._set_enabled(pid, False, "changed by a sync")
+            self._set_enabled(pid, False, why)
 
     def set_bindings(self, pid: str, mapping: dict) -> None:
         mapping = dict(mapping)

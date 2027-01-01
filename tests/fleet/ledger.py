@@ -131,7 +131,10 @@ class Ledger:
 
     def false_question(self, alternatives) -> bool:
         """Whether one alternative was made knowing the other: nothing to ask then."""
+        return bool(self.older(alternatives))
+
+    def older(self, alternatives) -> set:
+        """Those of them that the author of another one knew."""
         tokens = [json.loads(t) for t in alternatives if t[0] == '"']
-        return len(tokens) > 1 and any(
-            token in tokens and any(o != token and o in self.known(slot, before) for o in tokens)
-            for (slot, token), before in self.sees.items())
+        return {o for (slot, token), before in self.sees.items() if token in tokens
+                for o in tokens if o != token and o in self.known(slot, before)}

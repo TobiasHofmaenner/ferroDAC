@@ -378,6 +378,15 @@ class LastingLine:
             self._bar.showMessage(self.text, self._ms)
 
 
+def your_name() -> str:
+    """Who works on this PC, as Project ▸ Your name… has it: for the history, beside a value
+    somebody else has changed as well, at the cursor in a shared document. "" when nobody has
+    said so. (``collab/name`` is where an installation could have it before.)"""
+    s = app_settings()
+    return next(filter(None, (str(s.value(key, "", type=str) or "").strip()
+                              for key in ("git/name", "collab/name"))), "")
+
+
 def app_settings():
     """The app's persistent settings store (user scope, ``ferroDAC``/``ferroDAC``).
 

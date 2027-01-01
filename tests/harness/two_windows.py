@@ -89,7 +89,7 @@ class Bench:
     # -- the app
     def start(self, online: bool = True) -> None:
         w = self.w = self.make_window(app_dir=self.dir)
-        w._this_side = lambda: Side(by=self.name, bench=self.name)
+        w._this_side = w._hub_records._me = lambda: Side(by=self.name, bench=self.name)
         w.statusBar().messageChanged.connect(lambda m: self.told.append(m) if m else None)
         w._autosave_timer.setInterval(10 ** 8)          # the test says when
         assert pump(self.qapp, cond=lambda: w._autosave_on)

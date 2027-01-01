@@ -12,9 +12,18 @@ from sharedstate_files import file_of
 
 from ferrodac.core import recordmerge as R
 from ferrodac.core.projects import Project, _safe, canonical_layout
-from ferrodac.core.sharedstate import Side, open_conflicts
+from ferrodac.core.sharedstate import (
+    Side,
+    classify,
+    conflicts,
+    dump,
+    merge_file,
+    open_conflicts,
+)
+from ferrodac.core.sharedstate.answer import keep
+from ferrodac.core.sharedstate.conflicts import Claim
 from ferrodac.net import convert
-from tests.fleet.contents import first_record, iso, layout_doc, open_marks, panel, slider
+from tests.fleet.contents import T0, first_record, iso, layout_doc, open_marks, panel, slider
 from tests.fleet.sim import wire
 
 ME = Side(1_766_000_000.0, "", "Anna", "Durga", R.VERSION)
@@ -383,43 +392,209 @@ def test_a_whole_layout_that_was_kept_stays_in_the_base_too():
     assert R.next_base(R.documents(base), R.documents(gone), clean.files) == R.documents(gone)
 
 
-def test_an_edit_from_before_a_question_is_no_answer_to_it():
+@pytest.mark.parametrize("ours, theirs", [(("a", "mine"), "open"), (("mine", "b"), "open"),
+                                          (("mine", "b"), "answered"), (("a", "mine"), "answered")])
+def test_an_edit_from_before_a_question_is_no_answer_to_it(ours, theirs):
+    """Nor does it ask again what has been answered by the time our edit is heard: an edit of
+    the very chart does, as it may be news to whoever has deleted it; one of another does not,
+    nor does any when the chart stays."""
     base, gone = (record(v, layouts={"X": text(*t)}) for v, t in (
         (5, ["a", "b"]), (6, ["a"])))
     got = R.take_in({**R.documents(base), X: text("a", "kept").encode()},
                     R.documents(base), gone, ME)
     asks = R.record_of(got.files, gone, 7)          # the hub's record with the question
-    # another bench has an unsent edit of another chart when that arrives
-    here = R.take_in({**R.documents(base), X: text("mine", "b").encode()},
-                     R.documents(base), asks, ME)
-    assert titles(here.files) == ["mine", "kept"] and open_marks(here.files)
+    # another bench has an unsent edit when that arrives
+    here = R.take_in({**R.documents(base), X: text(*ours).encode()}, R.documents(base), asks, ME)
+    assert titles(here.files)[0] == ours[0] and open_marks(here.files)
     after = R.next_base(R.documents(base), R.documents(asks), here.files)
-    assert "_conflicts" not in after[X].decode() or not open_marks(after)
-    # its next merge must not see the question as answered
-    later = R.record_of(here.files, asks, 8)
-    again = R.take_in(here.files, after, {**later, "name": "x"}, ME)
-    assert open_marks(again.files)
+    assert bool([m for _rel, m in open_marks(after) if m["field"].endswith("]")]) == \
+        (ours[1] == "b")
+    # its next merge must not see the question as answered by its edit
+    if theirs == "open":
+        later = {**R.record_of(got.files, asks, 8), "description": "by somebody else"}
+        assert open_marks(R.take_in(here.files, after, later, ME).files)
+    else:                                           # they have kept the chart, and are heard first
+        doc = json.loads(got.files[X])
+        who = Claim(None, iso(T0 + 50), "", "Ada", "ADA-PC")
+        for trace in (1, 0) if ours[1] == "b" else (1,):    # (gone with the next merge there)
+            answered = keep(classify(X).schema, doc, doc["_conflicts"], who)
+            if not trace:
+                answered.pop("_conflicts")
+            files = {**got.files, X: json.dumps(answered).encode()}
+            for sent in None, R.record_of(here.files, asks, 8):     # (ours was on its way, too)
+                again = R.take_in(here.files, after, R.record_of(files, asks, 8), ME, sent)
+                assert not [m for _rel, m in open_marks(again.files) if m["field"].endswith("]")]
+                assert titles(again.files)[ours.index("mine")] == "mine"
+
+
+@pytest.mark.parametrize("then", ["kept", "and typed into"])
+def test_an_answer_stands_however_often_somebody_else_is_faster(then):
+    """We have answered that a chart stays, and may have gone on to work in it. Two records in a
+    row come before ours, both with the question: their PCs have not heard of the answer. It is
+    not asked again."""
+    base, gone = (record(v, layouts={"X": text(*t)}) for v, t in ((5, ["a", "b"]), (6, ["a"])))
+    kept = R.take_in({**R.documents(base), X: text("a", "kept").encode()},
+                     R.documents(base), gone, ME)
+    asks = R.record_of(kept.files, gone, 7)
+    doc = json.loads(kept.files[X])
+    (mark,) = doc["_conflicts"]
+    who = Claim(None, iso(T0 + 50), "", "Ada", "ADA-PC")
+    files = {**kept.files, X: json.dumps(keep(classify(X).schema, doc, [mark], who)).encode()}
+    assert open_marks(kept.files) and not open_marks(files)
+    if then != "kept":
+        doc = json.loads(files[X])
+        doc["layout"]["panels"][1]["title"] = then
+        files[X] = json.dumps(doc).encode()
+    last = R.documents(asks)
+    for version in (8, 9):
+        sent = R.record_of(files, asks, version)
+        faster = {**asks, "version": version, "description": f"by somebody else {version}"}
+        got = R.take_in(files, last, faster, ME, sent)
+        assert not open_marks(got.files) and titles(got.files) == ["a", then]
+        last, files = R.next_base(last, R.documents(faster), got.files), got.files
+
+
+def test_two_who_answer_differently_whether_a_chart_stays_are_asked():
+    """We delete it, and Ada keeps it. Ours reaches the hub as a question once more, because a
+    title had been typed into the chart meanwhile; then her answer comes, which is the later one.
+    She has answered the question of before, and not that somebody has deleted it again."""
+    base, gone = (record(v, layouts={"X": text(*t)}) for v, t in ((5, ["a", "b"]), (6, ["a"])))
+    both = R.take_in({**R.documents(base), X: text("a", "kept").encode()},
+                     R.documents(base), gone, ME)
+    asks = R.record_of(both.files, gone, 7)
+    ours = {**both.files, X: text("a").encode()}                            # (chosen: deleted)
+    doc = json.loads(both.files[X])
+    doc["layout"]["panels"][1]["title"] = "more"
+    for m in doc["_conflicts"]:
+        m["in_force"] = doc["layout"]["panels"][1]
+        m["values"][-1]["at"] = iso(T0 + 40)
+    typed = R.record_of({**both.files, X: json.dumps(doc).encode()}, asks, 8)
+    me = replace(ME, at=T0 + 50)
+    got = R.take_in(ours, R.documents(asks), typed, me)
+    assert titles(got.files) == ["a", "more"] and open_marks(got.files)
+    who = Claim(None, iso(T0 + 60), "", "Ada", "ADA-PC")
+    answered = keep(classify(X).schema, doc, doc["_conflicts"], who)
+    rec = R.record_of({**both.files, X: json.dumps(answered).encode()}, typed, 9)
+    then = R.next_base(R.documents(asks), R.documents(typed), got.files)
+    (mark,) = [m for _rel, m in open_marks(R.take_in(got.files, then, rec, me).files)]
+    assert [("deleted" in v, v["by"]) for v in mark["values"]] == [(True, "Anna"), (False, "Ada")]
 
 
 # --- what went away -----------------------------------------------------------------------------------------------
 
+SHARED = {"arrangement": {"node": "panel"}, "panel_order": {"chart-1": ["u/ch2", "u/ch1"]}}
+
+
 def asked():
-    got = take({"X": A}, {"X": B}, {"X": C})
+    got = take({"X": text("a", **SHARED)}, {"X": text("b", **SHARED)}, {"X": text("c", **SHARED)})
     (_rel, mark), = open_marks(got.files)
     return got.files, mark
 
 
-def test_a_question_that_went_away_without_an_edit():
+def test_a_question_that_an_older_version_has_dropped():
+    """A 1.4.0-1.4.2 writes a layout without all that it does not know."""
     files, mark = asked()
+
+    def without(*keys, title=None):
+        doc = {k: v for k, v in json.loads(files[X]).items() if k not in keys}
+        if title:
+            doc["layout"]["panels"][0]["title"] = title
+        return {**files, X: json.dumps(doc).encode()}
+    old = without("_conflicts", *SHARED)
+    # (``after`` is what the merge has made of it: what it left out is there again)
+    for after in (without("_conflicts"), old):
+        assert R.unanswered(files, after, old) == [(X, mark)]
+        for one in SHARED:
+            assert R.unanswered(files, after, without("_conflicts", one)) == [(X, mark)]
+        # somebody has chosen the value in force, and the trace of that is gone
+        assert R.unanswered(files, after, without("_conflicts")) == []
+        assert R.unanswered(files, after, without(*SHARED)) == [], "it says what was chosen"
+        assert R.unanswered(files, after, {}) == []
+    assert R.unanswered(files, files, old) == R.unanswered(old, files, old) == []
+    edited = without("_conflicts", *SHARED, title="decided")
+    assert R.unanswered(files, edited, edited) == []
+    assert R.unanswered(files, {r: v for r, v in files.items() if r != X}, old) == []
+    assert R.unanswered(files, {**files, X: b"{half"}, {**files, X: b"{half"}) == []
+
+
+def test_the_order_of_a_deleted_chart_says_nothing():
+    """1.4.3 and later leave it out as well when the chart is gone."""
+    files, _ = asked()
     doc = json.loads(files[X])
     del doc["_conflicts"]
-    without = {**files, X: json.dumps(doc).encode()}
-    assert R.unanswered(files, without) == [(X, mark)]
-    assert R.unanswered(files, files) == R.unanswered(without, files) == []
-    doc["layout"]["panels"][0]["title"] = "decided"
-    assert R.unanswered(files, {**files, X: json.dumps(doc).encode()}) == []
-    assert R.unanswered(files, {r: v for r, v in files.items() if r != X}) == []
-    assert R.unanswered(files, {**files, X: b"{half"}) == []
+    gone = json.loads(text("other", **SHARED))
+    del gone["panel_order"]
+    gone["layout"]["panels"][0]["id"] = "chart-7"
+    assert R.unanswered(files, {X: json.dumps(doc).encode()}, {X: json.dumps(gone).encode()}) == []
+
+
+# --- whose a value without a name is ------------------------------------------------------------
+
+def nameless(rel, base, one, other):
+    """The question of a merge of two benches, of which nobody knows a name."""
+    kind = classify(rel)
+    got = merge_file(rel, *(None if d is None else dump(kind, d) for d in (base, one, other)),
+                     (Side(T0), Side(T0 + 60)))
+    return got.data, [e for e in got.conflicts if "field" in e]
+
+
+def gauge(**state):
+    return {"id": "gauge-1", "kind": "gauge", "title": "G", "state": {
+        "min": 0.0, "max": 100.0, "step": 0.0, "decimals": 1, "zones": "", "marker": None, **state}}
+
+
+def doc_of(*panels, **routes):
+    doc = layout_doc([*panels])
+    doc["layout"]["routes"] = {k.replace("_", "/"): v for k, v in routes.items()}
+    return doc
+
+
+CHART = panel("chart-1", "b1", "a")
+PROJECT = {"id": "p", "name": "P", "description": "", "favorites": {"windows": [
+    {"name": "Bake", "t0": 1.0, "t1": 2.0}]}}
+
+
+@pytest.mark.parametrize("rel, base, one, other", [
+    (X, doc_of(CHART), doc_of({**CHART, "title": "one"}), doc_of({**CHART, "title": "two"})),
+    (X, doc_of(gauge()), doc_of(gauge(max=10.0)), doc_of(gauge(max=20.0))),
+    (X, doc_of(gauge()), doc_of(gauge(max=10.0)), doc_of(gauge(max=10.0, min=1.0))),
+    (X, doc_of(gauge()), doc_of(gauge(max=10.0, zones="1:2")), doc_of(gauge(max=20.0))),
+    (X, doc_of(gauge(max=5.0)), doc_of(gauge()), doc_of(gauge(max=7.0))),       # a default
+    (X, doc_of(gauge()), doc_of(gauge(marker=5.0)), doc_of(gauge(marker=7.0))),
+    (X, doc_of(gauge(), CHART, u_1=["gauge-1"], u_2=["chart-1"], u_3=["chart-1"]),
+     doc_of(gauge(), CHART, u_2=["chart-1", "gauge-1"], u_3=["chart-1"]),
+     doc_of(gauge(), CHART, u_2=["chart-1"], u_3=["chart-1", "gauge-1"])),
+    (X, doc_of(CHART, gauge()), doc_of(gauge()), doc_of({**CHART, "title": "two"}, gauge())),
+    (X, doc_of(CHART), None, doc_of({**CHART, "title": "two"})),
+    (R.PROJECT, PROJECT, {**PROJECT, "name": "P 1"}, {**PROJECT, "name": "P 2"}),
+    (R.PROJECT, PROJECT, {**PROJECT, "description": "1"}, {**PROJECT, "description": "2"}),
+    (R.PROJECT, PROJECT, {**PROJECT, "span": {"t0": 1.0, "t1": 5.0}},
+     {**PROJECT, "span": {"t0": 1.0, "t1": 7.0}}),
+    (R.PROJECT, PROJECT, {**PROJECT, "favorites": {"windows": []}},
+     {**PROJECT, "favorites": {"windows": [{"name": "Bake", "t0": 1.0, "t1": 3.0}]}}),
+    (R.SOURCES, {"sources": [{"key": "a"}]}, {"sources": []}, {"sources": [{"key": "b"}]}),
+], ids=["title", "range", "half of a range", "and more", "a default", "marker", "channel", "a chart is deleted",
+        "a layout is deleted", "name", "description", "campaign", "bookmark", "all channels"])
+def test_each_bench_finds_its_own_value(rel, base, one, other):
+    """Two benches, and a third one that has merged what the hub had of both of them: it
+    could not say who they are."""
+    raw, entries = nameless(rel, base, one, other)
+    (entry,) = entries
+    claims = {c.key for m in conflicts.read({"_conflicts": [entry]}).values()
+              for c in m.claims.values()}
+    files = [{} if d is None else {rel: json.dumps(d).encode()} for d in (base, one, other)]
+    found = [R.typed_here(rel, raw, entry, [[r, path, new, [], T0] for (r, path), (_old, new)
+                                            in R.changes(files[0], f).items()])
+             for f in files[1:]]
+    assert [len(f) for f in found] == [1, 1] and {*found[0], *found[1]} == claims
+    assert R.typed_here(rel, raw, entry, []) == []
+    assert R.typed_here(rel, raw, entry, [["layouts/Y.json", p, n] for (_r, p), (_o, n)
+                                          in R.changes(files[0], files[1]).items()]) == []
+    named = json.loads(json.dumps(entry))
+    for v in named["values"]:
+        v["by"] = "Ben"
+    assert R.typed_here(rel, raw, named, [[r, path, new] for (r, path), (_old, new)
+                                          in R.changes(files[0], files[1]).items()]) == []
 
 
 def test_changes_one_entry_per_thing():
@@ -463,6 +638,54 @@ def test_what_a_record_has_taken_back():
     # it is noted only when the folder has it so, too
     docs = R.documents(record(layouts={"X": text("one", "made"), "New": A}))
     assert R.taken_back(mine, docs, R.documents(record(layouts=now)))[1] == []
+
+
+def test_what_is_known_of_our_name_after_another_one():
+    """A question about the name of the project only comes by git, later: ours has to be known then.
+    But it is replaced, so that the name of before is there once more is no news about it."""
+    path = next(p for (rel, p) in R.changes(*(R.documents(record(name=n)) for n in "ab"))
+                if rel == "project.json")
+    mine = [["project.json", path, '"ours"', ['"before"'], 1.0]]
+
+    def after(name, mine):
+        docs = R.documents(record(name=name))
+        return R.taken_back(mine, docs, docs)
+    assert after("ours", mine) == (mine, [])
+    assert after("before", mine) == ([], [("project.json", path, '"ours"', '"before"')])
+    left, undone = after("another", mine)
+    assert [row[2] for row in left] == ['"ours"'] and not undone
+    assert after("before", left) == (left, [])
+
+
+def test_a_gauge_and_its_channel_are_one_change():
+    """Whoever deletes a gauge takes its channel off. When a record puts it back, or asks about
+    it, that is one thing for him and not two, with one that no question names."""
+    had = doc_of(gauge(), CHART, u_1=["chart-1", "gauge-1"], u_2=["chart-1"])
+    now = doc_of(CHART, u_1=["chart-1"])
+    a, b = ({X: json.dumps(d).encode()} for d in (had, now))
+    mine = [(rel, path, new, [old], T0) for (rel, path), (old, new) in R.changes(a, b).items()]
+    routes = {row[1]: row for row in mine if row[1][1] == "routes"}
+    item, own, other = (("layout", "panels", "0 gauge-1"), ("layout", "routes", "u/1"),
+                        ("layout", "routes", "u/2"))
+    assert {row[1] for row in mine} == {item, own, other}
+    left, undone = R.taken_back(mine, a, a)
+    assert (left, [u[1] for u in undone]) == ([], [item, other])
+
+    raw, (entry,) = nameless(X, had, now, doc_of(gauge(max=5.0), CHART, u_1=["chart-1", "gauge-1"],
+                                                 u_2=["chart-1"]))
+    assert entry["field"] == "layout/panels[gauge-1]"
+    about = {path for path, (_r, _p, new, (old,), _t) in routes.items()
+             if R.is_about(X, raw, entry, path, (new, old))}
+    assert about == {own} and not R.is_about(X, raw, entry, own)
+
+    # two have given the gauge another channel: a question about that, and about no other channel
+    raw, (entry,) = nameless(X, had, *(
+        doc_of(gauge(), CHART, u_1=["chart-1"], u_2=["chart-1"], **{u: ["gauge-1"]})
+        for u in ("u_3", "u_4")))
+    assert entry["field"] == "layout/routes[~>gauge-1]"
+    assert {path for path, (_r, _p, new, (old,), _t) in routes.items()
+            if R.is_about(X, raw, entry, path, (new, old))} == {own}
+
 
 
 def test_the_same_input_gives_the_same_bytes():

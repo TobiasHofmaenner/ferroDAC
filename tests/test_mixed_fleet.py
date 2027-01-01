@@ -911,7 +911,7 @@ def test_a_1_4_x_bench_is_no_worse_off_beside_this_version(world, fleet_cache, t
         here.close()
     for i, (n, t) in enumerate(zip(now, then, strict=True), 1):
         assert n["a"] or old == "1.4.0" and any(
-            "has put back" in m for m in n["told_a"]), (
+            "gone again" in m for m in n["told_a"]), (
                 i, "an edit of this version is gone", n)
         assert n["b"] >= t["b"] or i == 5, (i, "B lost more than beside a 1.4.6", n, t)
         assert bool(n["told"]) <= bool(n["came"]), (i, "told of a change nobody made", n)
@@ -979,9 +979,12 @@ def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache)
     the title answers it, for everybody.
 
     A 1.4.0 drops the questions of a layout it opens. That counts as an answer, but both
-    benches say so and keep the other value where it can be found."""
+    benches say so and keep the other value where it can be found. (They know it by the order
+    of the channels, which a 1.4.0 drops as well.)"""
     _need(fleet_cache, "1.4.0", "1.4.6")
-    world.seed({"Main": SEED})
+    routes = {"u/ch1": ["chart-1"], "u/ch2": ["chart-1"]}
+    world.seed({"Main": {**SEED, "layout": {**CONTENT, "routes": routes},
+                         "panel_order": {"chart-1": ["u/ch2", "u/ch1"]}}})
     a, b, d = (_start(world, n, v)[0] for n, v in (
         ("A", fleet.CURRENT), ("B", fleet.CURRENT), ("D", "1.4.6")))
     _meet(a, b, d)
@@ -1001,7 +1004,8 @@ def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache)
             said = [m for m in x.state()["messages"] if any(t in m for t in TOLD)]
             assert len(said) == 1 and said[0].startswith(
                 "Project “Shared bench”: 1 change meets a colleague's. One of the two counts "
-                "now, the other one is kept (see the Log)."), (x.name, said)
+                "now, the other one is kept. To choose: Project ▸ Changes to decide…"), (
+                x.name, said)
         sent = len(world.hub.published())
         _meet(a, b, *others, sync=False)    # and that was that
         assert len(world.hub.published()) == sent
@@ -1023,7 +1027,7 @@ def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache)
         assert not _asked(doc)
         assert fleet.titles({"session": doc})["chart-1"] == "P for good"
     for x in (a, b):
-        assert not [m for m in x.state()["messages"] if "closed" in m or "put back" in m]
+        assert not [m for m in x.state()["messages"] if "closed" in m or "gone again" in m]
 
     d.quit()
     for x in (a, b):

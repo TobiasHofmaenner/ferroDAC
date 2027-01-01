@@ -14,7 +14,9 @@ from git_history import T0, History, layout, panels, project
 
 from ferrodac.core import gitbase, gitmerge
 from ferrodac.core import recordmerge as R
-from ferrodac.core.gitmerge import Git, GitMerge, Refused, copy_name
+from ferrodac.core.gitmerge import Git, GitMerge, Refused, copy_name, copy_of
+from ferrodac.core.sharedstate import answer, classify
+from ferrodac.core.sharedstate.conflicts import Claim
 
 MAIN = "layouts/Main.json"
 ONE, TWO, THREE = ("chart-1", "One"), ("chart-2", "Two"), ("chart-3", "Three")
@@ -444,6 +446,14 @@ def test_the_name_of_a_copy_fits_on_every_disk(rel):
     assert all(p and p == p.strip(" ") and not p.endswith(".") for p in name.split("/"))
 
 
+@pytest.mark.parametrize("rel", ["docs/notes.md", "Makefile", "docs/.hidden", "notes (final) (2).md",
+                                 "data.tar.gz"])
+@pytest.mark.parametrize("whose", ["LAB-PC-2", "this bench", "merged"])
+def test_the_name_of_a_copy_is_read_back(rel, whose):
+    assert copy_of(copy_name(rel, f"{whose} 2026-12-31 3dcbad9c")) == (rel, whose, "2026-12-31")
+    assert copy_of(rel) is None and copy_of(f"conflicts/{rel}") is None
+
+
 def test_a_copy_is_changed_on_both_sides(h, start):
     name = "conflicts/docs/notes (A 2026-12-31 3dcbad9c).md"
     o = h.commit({name: NOTES}, start)
@@ -611,6 +621,39 @@ def test_what_an_older_version_left_out_of_a_file_that_only_it_changed(h, start)
     m = h.both(a, b)
     assert json.loads(m.files[MAIN])["layout"]["theme"] == {"mode": "dark"}
     assert m.plan.repaired == [MAIN]
+
+
+@pytest.mark.parametrize("edit", [False, True], ids=["nothing of our own", "an edit beside it"])
+def test_a_question_closed_without_a_choice_is_told_and_a_persons_choice_is_not(h, start, edit):
+    """A person keeps the value in force. A 1.4.0 writes the layout without the question, and
+    somebody with 1.5 has gone on from there, so it is not put back."""
+    shared = {"arrangement": {"node": "panel"}, "panel_order": {"chart-1": ["u/ch2", "u/ch1"]}}
+
+    def full(*charts):
+        return json.dumps({**json.loads(layout(*charts)), **shared}).encode()
+    o = h.commit({MAIN: full(ONE, TWO)}, start)
+    asked_raw = h.both(h.commit({MAIN: full(("chart-1", "A"), TWO)}, o),
+                       h.commit({MAIN: full(("chart-1", "B"), TWO)}, o, by="B")).files[MAIN]
+    doc = json.loads(asked_raw)
+    (entry,) = doc["_conflicts"]
+    # In git both values carry the name of their PC: so each of the two benches finds its own.
+    assert {v["bench"] for v in entry["values"]} == {"A", "B"}
+    asked = h.commit({MAIN: asked_raw}, o)
+    beside = json.loads(asked_raw)
+    beside["layout"]["panels"][1]["title"] = "ours"
+    ours = h.commit({MAIN: json.dumps(beside).encode()}, asked) if edit else asked
+    kept = answer.keep(classify(MAIN).schema, doc, [entry], Claim(None, "", "", "Ben", "B"))
+    bare = {k: v for k, v in doc.items() if k != "_conflicts"}
+    dropped = {k: v for k, v in bare.items() if k not in shared}
+    for what, told in ((kept, False), (bare, False), (dropped, True)):
+        theirs = h.commit({MAIN: json.dumps(what).encode()}, asked, by="B",
+                          version="1.4.0" if told else "1.5.0")
+        if told:
+            theirs = h.commit({"docs/b.md": b"b\n"}, theirs, by="C")
+        plan = h.both(ours, theirs).plan if edit else h.merge(ours, theirs).plan
+        assert plan.how == ("merge" if edit else "fast-forward")
+        assert [(rel, e["field"]) for rel, e in plan.gone] == (
+            [(MAIN, entry["field"])] if told else []), what
 
 
 # --- the hub's records ------------------------------------------------------------------------

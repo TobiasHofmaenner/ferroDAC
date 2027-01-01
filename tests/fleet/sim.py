@@ -409,10 +409,10 @@ class Bench15:
         self._post("edited")
         self.w.changed(self, "edit")
 
-    def synced(self, files):
-        """A git sync put ``files`` there."""
+    def synced(self, files, theirs):
+        """A git sync put ``files`` there; ``theirs`` is what it brought."""
         self._look(files)
-        self.gone += R.unanswered(self.store.files, files)
+        self.gone += R.unanswered(self.store.files, files, theirs)
         self.put(files)
         self._post("synced")
 
@@ -479,7 +479,7 @@ class BenchOld:
     def put(self, files):
         self.app.put(files)
 
-    def synced(self, files):
+    def synced(self, files, theirs):
         self.app.put(files)
         self.app.reread()
 
@@ -683,7 +683,7 @@ class World:
                     tree = gitmodel.merge_146(base.tree, b.head.tree, theirs.tree)
                 b.head = self._as_commit(b, tree, (b.head, theirs))
             if b.head.tree != b.get():
-                b.synced(b.head.tree)
+                b.synced(b.head.tree, theirs.tree)
         self.origin = b.head
 
     # -- edits

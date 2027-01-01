@@ -1227,12 +1227,15 @@ interrupted merge.
   one sentence with the first three files, and so with questions. What still does not fit can be
   read under the mouse. The merge says whose version is in a copy, not the name of the PC: two
   can have the same one. If *History* is closed before its pull ends, the window says it.
-  Another message can take its place, until the questions have a dialog of their own.
+  Another message can take its place, and may: what is to decide, the copies, the missing files
+  and the files that wait stand in "Changes to decide" (§8.6.8) until somebody has dealt with
+  them, and the line names that window.
 - *A file that another program has open* does not stop anything (`behind.json`). It is tried
   again after 5 and 15 seconds and then every minute, without a sync, and at the next start. If
   the disk gives another reason than "refused", the user reads that one.
-- *Missing files that came back* have a button in the status bar until the user has said what he
-  thinks of it: *Delete for everybody*, or *Keep them*.
+- *Missing files that came back* stand in "Changes to decide" until the user has said what he
+  thinks of it: *Delete for everybody*, or *Keep them*. The chip there says so. (A button of
+  their own in the status bar until 2027-01-01.)
 - *A procedure whose entry names another script* after a merge, or that a merge brings back, is
   switched off here before the file goes in (`RunLog.switched_on`), in the run log on the disk
   and in the runner. The switches are per PC, so whoever changed it has it on still. A new
@@ -1618,9 +1621,11 @@ where the rules are; `ui/recordintake.py` is the Qt part around it.
   moment before the power went comes back.
 - *The notes* beside the folder: `.applied` as before (and `app`, the version that wrote
   it), `.offline` for an edit the hub has not got, `.sent` for the last publish until it
-  is answered. Create and share write `.sent` before the note, as all that a colleague adds
-  before the answer is made from it. While an edit is unsent, `project.json` is one version
-  ahead of the note: a 1.4.6 that is installed again publishes it then.
+  is answered, and (2027-01-01) `.asked` for the values of open questions that were typed on
+  this PC and carry no name (§8.6.8). Create and share write `.sent` before the note, as all
+  that a colleague adds before the answer is made from it. While an edit is unsent,
+  `project.json` is one version ahead of the note: a 1.4.6 that is installed again publishes
+  it then.
 - *The backup* (the floor above) is made before the first merge that meets edits of ours;
   records that meet none are taken in before that. One at a time: all projects at once
   would keep every worker busy, and an export waiting. If it fails nothing is merged, it is
@@ -1628,13 +1633,17 @@ where the rules are; `ui/recordintake.py` is the Qt part around it.
   open. While a record waits, edits of ours wait too: they would go up over a record that
   they do not contain. The chip says so.
 - *What the user reads.* Nothing for a merge without a question. Once in the status bar:
-  how many changes meet a colleague's and need a decision, and how many changes made here a
-  record has put back (the Log lists both). A notice for a damaged file that was set aside,
-  with its path, for a layout this PC cannot store, and for a hub that is back at an older
-  state. That the hub had another record when ours came is no news any more: it is merged,
-  and goes up again. The status bar has room for one line, so what comes within a moment
+  how many changes meet a colleague's and need a decision, and how many changes made here are
+  gone again (both are listed in "Changes to decide", §8.6.8). It does not say that somebody
+  has put them back: the record does not tell an older version from a person who has chosen
+  otherwise. A notice for a damaged file that was set aside, with its path, for a layout this
+  PC cannot store, and for a hub that is back at an older state. That the hub had another
+  record when ours came is no news any more: it is merged, and goes up again. The status bar has room for one line, so what comes within a moment
   is said together, and of several projects their number and names.
-- *Closing* gives the last edits one second to go up. Else they are noted as unsent.
+- *Closing* gives the last edits one second to go up. Else they are noted as unsent. When
+  the hub answers within that second, the answer counts although its record is not read any
+  more (2027-01-01, `RecordSync.took`, `ProjectRecords.closing`): `.sent` becomes the note.
+  Not for a project whose last turn was cut off: half of it may not be in the folder yet.
 - *No git sync* while a merge is half in the folder (on Windows another program can hold
   one of the files open).
 - *Git comes later than the hub.* An edit is with everybody by the hub in a moment. In the
@@ -1663,8 +1672,8 @@ merges"; `tests/test_screens_fleet.py` simulates that with real windows. The lim
 - *Old screens of 1.4.x.* 1.4.0 and 1.4.1 write their whole screen over a layout when they
   open it, and any 1.4.x whose screen is older than the file does it with its next edit.
   That puts old values back over what came meanwhile, for everybody. The benches of this
-  version then say that a colleague's version has put changes back, the Log lists them,
-  and `.gone` beside the folder keeps them; about three of four are noticed. They are not
+  version then say that changes made here are gone again, and "Changes to decide"
+  lists them (`.gone` beside the folder); about three of four are noticed. They are not
   put in again by themselves: tried, and it also undid every second change that somebody
   had taken back on purpose. It ends with the last 1.4.x, so all benches of a project
   should be updated within days.
@@ -1687,17 +1696,32 @@ merges"; `tests/test_screens_fleet.py` simulates that with real windows. The lim
 - *A 1.4.x that stays different.* When the hub refuses its publish it does not try again, so
   now and then it shows another layout than everybody else. It does so among its own kind
   too.
-- *Questions have no dialog yet.* Who has opened the layout with a question in it and then
-  sets the value answers it. Setting the value that counts already is no edit, so that does
-  not close it. Whether a layout that somebody has deleted is to stay has no value: whoever has
-  opened it since and changes anything in it has answered that. (Its entry has `field` "" and no
-  `in_force`.) A question that a save raises while the app is closing is in the Log, and is told
-  again with the next record of the project.
-- *The screen does not follow* what colleagues change while a layout is open. It is shown when
-  the layout is opened again. In a project without colleagues whose folder a sync program shares,
-  a start shows this machine's session, as before: there it takes *Open again* in the navigator.
-- *A link that breaks between a publish and the hub's answer*, or an app that is closed in that
-  moment: nobody can tell later whether the hub has taken the record (`sent`). When a colleague
+- *A question is answered* in the window "Changes to decide" (§8.6.8, 2027-01-01), or by
+  setting the value in a layout that was opened with the question in it. Setting the value
+  that counts already is no edit, so that does not close it; the window can. Whether a layout
+  that somebody has deleted is to stay has no value: whoever has opened it since and changes
+  anything in it has answered that, and the window asks it as *Keep* or *Delete*. (Its entry has
+  `field` "" and no `in_force`.) A question that a save raises while the app is closing is in
+  the window at the next start.
+- *Who has found the same question himself asks once more.* Two PCs can find the same two values
+  before one hears of the other, each in a merge of its own. If one has been answered by then,
+  the other PC's is another question: another moment, another PC in it, and the trace of an
+  answer (§8.6.8) does not say which question it was. One click more, and nothing is lost: 46
+  times in the 210 runs of the simulation (§8.6.9). A PC that has an unsent edit of the very item
+  or title can ask again as well, when the answer and its trace have passed meanwhile: twice.
+- *Two who choose differently* are asked about that as long as the first answer can be seen. Its
+  trace goes with the next edit of the layout. If the second one has not heard of the first and
+  answers after that, his counts, and nobody is asked. Nor is anybody when somebody without a link
+  deletes or chooses what the hub has anyway: that is no change, so nobody hears of it, and what
+  another one has chosen counts. Seen in about 1 of 80 runs.
+- *The screen does not follow* what colleagues change while a layout is open. The sign "Changed
+  since you opened it" says so (§8.5.4), and it is shown when the layout is opened again. In a
+  project without colleagues whose folder a sync program shares, a start shows this machine's
+  session, as before: there it takes *Open again* in the navigator, or *Show* on the sign.
+- *A link that breaks between a publish and the hub's answer*, an app that is closed in that
+  moment and does not get the answer within its last second, and one that crashes: nobody can
+  tell later whether the hub has taken the record (`sent`). (Up to 2026-12-31 every app that was
+  closed in that moment, also when the answer came in time.) When a colleague
   has changed the same value after seeing ours, it is asked although there is nothing to ask. And
   a panel with a counted id that was deleted and restored in just that record can come out twice.
   Nothing is lost.
@@ -2678,6 +2702,16 @@ rest (`core/layoutsave.py`, without Qt; the merge is §8.6's).
   the move of a shared project takes it along, and a new layout begins with the screen.
 - *The result goes into the file, not onto the screen.* The screen shows it when the layout is
   opened again. So a chart does not move or vanish under somebody's hand.
+- *The screen says that it is behind* (2027-01-01): "Changed since you opened it · Show" in the
+  status bar, and in its tooltip what it is ("2 values and 1 new chart by colleagues"), counted
+  between the base and the file. A sign that somebody can do nothing about or has lit himself
+  is soon not looked at any more. So it leaves out (`core/layoutnews.py`): what is typed here
+  and not saved yet; what nobody would be asked about either (`Silent`: the place of a dock, a
+  slider, the order of the curves); what was different already when the layout was opened,
+  which an older version can have left behind; what this PC is asked about, for that is what
+  the chip "to decide" is for, and what was decided here and is about to be shown. A question
+  between two others has no chip here. So when this screen shows another value than everybody
+  else's, the sign says so. The new connections of a new chart are part of that chart.
 - *Without an edit nothing is written*, whatever has arrived: no file, no record, no question.
   Opened layouts of 1.4.0 to 1.4.6 export something else than they hold (keys that are new, or
   old), and that is no edit either, because the base is the export.
@@ -4584,11 +4618,11 @@ Until now one side's whole file won, or the sync stopped. `ferrodac/core/shareds
 merges the shared JSON files field by field instead, and asks where two people changed
 the same field. It is pure functions: no git, no disk, no clock, no Qt. The hub records
 are merged with it (§8.2, 2026-12-25), and what git brings (§8.2, "Two commits become one",
-2026-12-31). A layout that is open is not yet. How it is used stands in the
+2026-12-31), and the screen into a layout's file (§8.5.4). How it is used stands in the
 package's docstring, what a schema can say in `types.py`, what a conflict entry looks
 like in `conflicts.py`, which file is what in `table.py`. Here is why it is so: first the
 engine (8.6.1), then the files of a project (8.6.2 to 8.6.6), then what later steps must
-keep (8.6.7).
+keep (8.6.7), and how a person decides (8.6.8).
 
 #### 8.6.1 The engine
 
@@ -4778,7 +4812,8 @@ menus and the names on the screen:
     Procedure "Pump-down" > settings
 
 The channel files hold only the id of an instrument, so its label can say no more. The
-dialog that shows the question knows the instruments, and should put the name there.
+window that shows the question knows the instruments and the names of today, so it makes its
+own title and takes the label only where it does not know the place (8.6.8).
 
 #### 8.6.6 Procedures: a merge must not start anything
 
@@ -4839,10 +4874,9 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   is made of the two it is about, `unique_id("chart-", chart + source)`, and its title of the
   chart's and the unit, "Pressure (V)": all benches make the same. (Up to 1.4.6 each makes its
   own.)
-- **The dialog.** An alternative can name an item that is gone by now: a gauge asked
-  whether it shows `cur/cur1` or a channel, and a third bench has deleted that cursor. The
-  question stays, as nobody has answered it, but that alternative has to be shown as one
-  that is not there any more.
+- **An alternative can name an item that is gone by now**: a gauge asked whether it shows
+  `cur/cur1` or a channel, and a third bench has deleted that cursor. The question stays, as
+  nobody has answered it, but that alternative cannot be chosen (`answer.possible`).
 - **Procedures.** What `to_switch_off` names is switched off before the merged file goes into
   the folder (`ProjectRepo.switches`; hub records carry no procedures). `file` in an entry
   can be any text: that it stays inside `procedures/` is for the app to check, not for the
@@ -4859,7 +4893,14 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   answer (whoever drops the block closes it), and the value in force stays. A bench that
   gets such a layout as a hub record says that a question was closed and keeps the other
   value in the Log and in `.gone` (`recordmerge.unanswered`). The git sync does the same
-  (`SyncResult.gone`, `ProjectRecords.closed`).
+  (`SyncResult.gone`, `ProjectRecords.closed`). Since 2027-01-01 it is only said when the
+  version that arrived shows that one of these wrote it: no `_conflicts` at all, and the
+  arrangement or the order of the channels has gone as well. (A later version drops the order
+  only when its panel has gone or has fewer than two of these channels left.) Before, a person
+  who kept the value in force was reported as well. What is not noticed now: a layout that had
+  neither of the two. There the question is gone and the value in force stays, but nobody is
+  told, and the other value is in no list. With git, an older version of the file has it, if a
+  sync ran while the question was open.
 - **An edit by 1.4.0 to 1.4.2 that meets no other** comes through byte for byte, and so
   without the arrangement. The app deals with that as before (8.5).
 - **A save** (built 2026-12-31, `core/layoutsave.py`, §8.5.4) is a merge as well, of the screen
@@ -4876,7 +4917,166 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   make two charts of that title; the merge keeps both. A processor has no title of its
   own: "Gas composition 2" is counted each time a layout opens, and nothing refers to it.
 
-#### 8.6.8 Tests
+#### 8.6.8 A person decides (built 2027-01-01)
+
+Two people have changed the same value. Both values stand in the file, the newer one counts,
+and nobody loses anything if nobody does anything. The window "Changes to decide" shows them,
+with the channels and instruments by name, and a click chooses. `core/sharedstate/answer.py`
+is what a choice does to a document, `core/decisions.py` makes the rows and writes the files,
+`core/decisionwords.py` has the words. None of them knows Qt.
+
+**An answer goes through the schema,** as the merge does, because a value rarely stands alone.
+The two ends of a range are one alternative. A slider that gets another range stays at the
+output value it had, as its position is counted in steps of the range. Who deletes an item also
+removes what refers to it, as the app does, and questions inside it go too; an alternative of
+another question that names it goes from that question. What the schema does not know cannot be
+answered ("This needs a newer ferroDAC.").
+
+**The trace.** The answered question stays in the file with the chosen value alone, who chose it and
+when. One value asks nothing. It is there so that a second person who chooses otherwise at the same
+time is asked about it, instead of one of the two answers getting lost in the merge. It lives until
+the next merge that works through the file, or the next save by a 1.4.x: **nothing may depend on
+it.** The window uses it for one thing, "Ben · CRYO-PC has chosen …", and says "Decided meanwhile."
+where it is gone. Of a question that went with its layout or its chart it says that this is not
+there any more: nobody has decided it, and in a layout that only has another name it is asked as
+before. The answer's time is at least one second after every alternative, so a PC with a slow clock
+can answer too.
+
+**Only what the person saw can be answered.** The entry travels with the row, and `answer`
+refuses when exactly this one is not open any more (`token`): another value, another one in
+force, already answered. "Choose again" is a new answer to the question as it was before the
+first, as long as the place still holds what was chosen here. When somebody has set anything else
+there since, also if it is another value of the same question, it stays, and the card says so:
+whoever presses the button sees what he chose himself, and not that. There is none after a
+deletion: what referred to the item is gone from the file as well. A procedure is the exception, as
+its deletion counts while it is asked about (8.6.6).
+
+**Whose question it is.** The chip in the status bar counts only questions with a value that was
+typed on this PC. Else five PCs would show a sign for what two people did. Git and a save name both
+sides, or at least this PC. A hub record does not say who made it. So when a colleague's PC merges
+our record with an edit of his, our value comes back to us without a name. This bench can tell it,
+as it knows what it published (`.mine`) until a record has undone it. So the values of ours are
+looked up in that moment and kept in `.asked` beside the folder, as (file, field, key of the value),
+until the question is closed. Two more places can tell what was typed here: `.gone`, when an older
+version had put our value back before the question came, and our last publish, when the link broke
+before the hub's answer and the colleague has merged it all the same. Without a hub there are no
+such notes, and every value of this PC has its name. A question that was there before the update is
+looked up once, with what the notes still know; if they know nothing it stands under "changed on
+other PCs". The PC that merges is always named, so at least one of two PCs has the chip.
+
+Questions about the name of a project, its campaign or its sources are in no record. They are in
+the file of the PC that has merged, and come to the others by git, after the record has replaced
+their value. So in these files a value of ours stays in `.mine` when another one takes its place.
+
+One case is known in which the wrong PC has the chip. A hub record reaches a PC, and its git sync
+commits it. A third PC has changed the same value, has no link to the hub, and pulls by hand in
+the History window. Git then names the PC that made the commit, not the one whose value it is, and
+"You, on this PC" stands there for something nobody has typed there. To leave the name out is no
+cure: such a commit can have edits of that PC as well. Any PC can answer, so nothing is lost by
+it.
+
+**The rows** (`look`) are made on a worker, from whole files: every writer replaces a file at
+once, so this needs no lock and holds nobody up. Only what has changed since the last look is
+read again. A made-up large project (50 layouts, 55 questions, 400 channels; the dev box) takes
+22 ms for the first look, 11 ms after an edit and 0.1 ms if nothing has changed. A choice in its
+largest layout takes 9 ms on the window's thread, and "Keep all" for the 33 questions in it 85 ms.
+- *The title* has the name that the thing has now, not the one it had when it was asked.
+- *Words:* settings are called as in the panel's own dialog, a channel as on the chart. Two values
+  that would read the same get their JSON beside them, so nobody chooses blindly.
+- *Changes of yours that are gone again* come from `.gone`: a value that an old PC has put back, or
+  that somebody has chosen or typed again, and a question that an old PC has dropped. A line goes
+  away when the value is in again, when the file or the item is gone, or after 14 days. Of one file
+  and moment there are five at most.
+- *Versions.* Who works here with less than 1.5.0 is read from the commits of the last 90 days and
+  from the hub, and not asked again until `HEAD` has changed.
+
+**A click** is a save of its own (`Project.change_file`): read, change, and write only if nobody has
+written in between, else from the beginning. What was typed on the screen is saved first, if it
+is that layout: it may be the answer. "Keep all" writes each file once.
+
+**Procedures.** A choice can bring back a procedure, or give it another script, as a merge can
+(8.6.6). What `to_switch_off` names is switched off on this PC *before* the file is written. If
+the file then cannot be written, it stays off, and the window says so. Other PCs do the same
+when it reaches them by git.
+
+**In the app** (`ui/deciding.py`, for the window and the API alike). A click is *save, answer,
+tell*: what was typed goes into the file first, and if that cannot be saved nothing is decided.
+Then the answer, in a write of its own. Then the views, the hub and the history hear of it: one
+record and one commit ("Decided: title of “Pump 1”"), also for "Keep all". Only the open project
+is decided in: a card that was made for another one is refused, as is one whose question is not
+open any more.
+- *The screen* still has the value of before when the other one is chosen. It is built anew as
+  by *Open again*, a second after the last choice or when the window closes, and only if what it
+  shows is not what was chosen. Not while a menu or a dialog is open or a mouse button is down.
+  And not while a recording or a procedure runs: it waits for the end, also when the window was
+  closed meanwhile, and the card says so. Building a screen takes the charts away for a moment,
+  which a person who has clicked expects and a measurement must not see. If others have changed
+  more in the layout than what was decided, the status bar says it then, once.
+- *The base knows what was answered.* The questions of the base (`Seen.marks`) are the open
+  ones; a trace is none. And an answer given here takes its question out of it
+  (`Seen.without`). Else the next save would think that whoever types the same title again had
+  answered a question, and would close a new one that he has never seen.
+- *To delete the layout that is on the screen* is refused during a recording or a procedure. The
+  procedures that a choice affects are switched off before the file is written, with the reason
+  "changed in “Changes to decide”" in the run log.
+- *The looks* have a worker of their own, as exports can keep the others busy for minutes. One
+  look at a time, 0.3 s after the first event and not after the last, since a bench with a
+  record every 0.2 s would never look; and what a look has found is thrown away if something was
+  decided here in the meantime. It also looks when the app gets the focus: of a folder that
+  another program keeps in step nobody hears.
+- *The API* has `project.to_decide` (read), `project.decide` (control) and
+  `project.decide_delete` (admin, destructive): whatever takes something away for everybody, and
+  *use this one* when that is a deletion. A choice about a procedure needs admin as well, as
+  `procedure.*` does. An id is good for one question as it is, and a call with one that has
+  changed is refused.
+- *The lines in the status bar* that lead to the window ("Layout “Main” has values to decide", and
+  what a save says about a value that others had changed as well) come back after other messages
+  until they were on for their time. They are over as soon as the window is opened or something is
+  decided, and the first one also when nothing in this layout waits for this PC any more. Else the
+  line that is there last would say that there is something to decide when there is not.
+- *The two signs* stand left of the hub's state, so that it does not move when they come and go.
+- *Your name.* **Project ▸ Your name…** is one question for what three places had: the history,
+  the value beside somebody else's and the cursor in a shared document. Up to 1.4.6 it was "Git
+  identity…", and who gave no address was nobody in all three. It is stored where it was
+  (`git/name`, `git/email`, `collab/name`), so a 1.4.6 on this PC goes on with it.
+- *Older versions at work* are also known from the hub: each device that a PC announces there
+  carries the version of its ferroDAC.
+- *What it costs the window's thread*, measured with 50 layouts of 30 charts, 120 channels, git and
+  a hub: one choice 10 ms (18 at most), "Keep all" with 40 questions in one file 70 ms (98), in ten
+  files 31 ms (38). To build the screen anew takes 0.6 s, as *Open again* does. The look after a
+  save is 1 ms on its worker and nothing on the window's thread, and the first look, with 33
+  questions, 23 ms on the worker.
+
+**What answers taught the merge (2027-01-01).** The simulation in which people also answer
+(8.6.9) has found five mistakes:
+- *An answered question in the base asks nothing.* A title was decided, and then typed anew. The
+  merge took the trace in the base for an open question that the new title did not know of, and
+  asked. An entry with one value is none (`conflicts.asks`).
+- *An answer must not get lost when somebody is faster twice.* This bench answers, and before its
+  record is up two others come in. For the second merge the base is made anew (`next_base`), and
+  a question about a deleted item was left out of it as long as something here was unsent. So the
+  question that this bench had just answered looked like a new one, and came back. What was
+  answered here stays in the base now.
+- *Three people press "Keep all" in the same moment.* The same rule put a question again that a
+  colleague had answered, because this bench had decided something about another chart and was
+  not heard yet: 34 times in 160 runs. It is there for an edit of the very item, which may be
+  news to whoever has deleted it, and now it is only used for that. Nor is such an edit news to
+  who has answered that the item stays: it goes in, and nobody is asked (`_kept_by_others`). In
+  1,600 random fleets with every trouble at once as many edits are lost as before (3.9 and 3.8 %
+  of 50,700, nearly all of them beside damaged files, restored hubs and the git merges of 1.4.x).
+- *A change that has become a question is not gone.* Somebody deletes a gauge and a colleague
+  changes it: it is there again, with a question. The bench took the record also for one that
+  had put a change of it back, said so, and had a second row for it in the window.
+  (`Done.in_question`) Nor are a gauge and the channel that went with it two changes
+  (`recordmerge.only_connects`).
+- *An item that somebody has kept is an old one.* A chart was deleted, one bench had answered that
+  it stays, and another typed into it offline. The record did not have it, so the merge took the
+  two for new charts that had got one number by accident, and made two of them. The question "kept
+  or deleted" had been the sign that the item is older; its answer is one too. And when the next
+  save has taken the answer away, it is enough that the other side asks: this version gives no
+  new item a counted number (`ids._has_not_added`).
+
+#### 8.6.9 Tests
 
 `test_sharedstate_rules.py` has one small case per rule,
 `test_sharedstate_files.py` the bytes, broken files, odd content and speed (200 KB in
@@ -4894,6 +5094,24 @@ people in every pair of versions from 1.4.0 to 1.4.6, gives the same content and
 three questions. `test_sharedstate_fleet.py` (opt-in, `-m fleet`) lets 1.4.0, 1.4.2,
 1.4.5 and the current app open, show and save merged files. The fixtures were made by
 `python -m tests.harness.sharedstate_fixtures <folder>`, which needs the release tags.
+
+For a person's answer: `test_sharedstate_answer.py` has what an answer does to a document,
+`test_decisions.py` the rows, with every kind of question that the schemas can produce from a
+project with every kind of panel, and `test_deciding.py` a click on real files: refused, written
+in between, held by another program, and the procedures that it has to switch off.
+`test_deciding_in_the_app.py` has the same in real windows: a save that fails, a file held open
+by another program, a recording, a dialog, another project, a procedure that comes back, three
+PCs at one hub, a repository without a hub, and a folder that is shared with neither.
+`test_layoutnews.py` is the sign, `test_decide_verbs.py` the API.
+`test_screens_fleet.py` (opt-in, `-m fleet`) lets three real windows work on one layout at
+random, with links that break and apps that are killed, and people who answer, answer again
+and answer from a list that is a moment old. In the end all files are the same to the byte, no
+value counts that nobody has chosen, nobody is asked again about what was answered, and the sign
+is there where the screen shows something else. Outside the suite the last state ran with 210
+seeds, half of them without the hub's answers arriving: 5,273 edits and 485 rounds of answers.
+The files were the same each time, and no chart stood there twice. What is left is in §8.2: two
+questions that came again, two about nothing after a lost answer, and two deletions of which
+nobody heard.
 
 For the hub records: `test_recordmerge.py` has what a merge makes of the files,
 `test_recordstate.py` what survives a crash at every step on the disk, `test_record_exchange.py`

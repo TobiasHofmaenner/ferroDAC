@@ -12,7 +12,10 @@ record and a folder fit together.
     news(files, rec, own)                  what the files say and the record does not
     take_in(files, base, rec, me, sent)    the merge of an arriving record
     next_base(base, now, got)              the base of the merge after that one
-    unanswered(before, after)              questions that went away, and nobody edited
+    unanswered(before, after, theirs)      questions that an older version has dropped
+    typed_here(rel, raw, entry, typed)     which of its nameless values are this bench's
+    is_about(rel, raw, entry, path, pair)  whether a question is about that place, or what it is in
+    only_connects(path, pair, items)       whether just the connections of these items changed
     changes(before, after)                 what somebody did, one entry per value or thing
     taken_back(mine, docs, files)          what of our published changes a record has undone
 
@@ -27,18 +30,21 @@ which is why two benches that merge the same things do not publish at each other
 from __future__ import annotations
 
 import functools
+import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from .projectgit import strip_credentials
 from .projects import _safe, canonical_layout, span_time
-from .sharedstate import Side, classify, dump, follow_ids, merge_file, open_conflicts
+from .sharedstate import Side, answer, classify, conflicts, dump, follow_ids, merge_file, open_conflicts
+from .sharedstate.conflicts import KEPT
 from .sharedstate.merge3 import followed
+from .sharedstate.schema_layout import _made_by
 from .sharedstate.text import loose, read
-from .sharedstate.types import edited, essence
+from .sharedstate.types import MISSING, Keyed, Map, Record, edited, essence
 
 #: what this code writes, for a merge to know which fields it can have left out on purpose.
 #: Not ``ferrodac.__version__``: a checkout calls itself 1.4.6-12-gabc12 or 0.0.0+dev.
@@ -180,28 +186,27 @@ def facts(rel: str, raw: bytes) -> dict:
     """What a person put into a file, ``{path: text}``, one entry per value. An item of a
     list has its number among equal ids before its id:
     ``("layout", "panels", "0 chart-3", "title")``. Without open questions."""
-    out: dict = {}
-
-    def walk(path: tuple, value: Any) -> None:
-        if isinstance(value, dict) and value:
-            for k, v in value.items():
-                walk((*path, k), v)
-        else:
-            out[path] = loose(value)
     doc = _doc(raw)
-    said = None if doc is None else essence(
-        _schema(rel), {k: v for k, v in doc.items() if k != "_conflicts"})
-    if isinstance(said, dict):              # (else there is nothing of a person in it)
-        walk((), said)
-    return out
+    return {} if doc is None else dict(_flat((), essence(
+        _schema(rel), {k: v for k, v in doc.items() if k != "_conflicts"})))
+
+
+def _flat(path: tuple, said: Any) -> Iterator:
+    """What ``essence`` gives, as (path, text) of every single value."""
+    if isinstance(said, dict) and said:
+        for k, v in said.items():
+            yield from _flat((*path, k), v)
+    elif said is not MISSING:
+        yield path, loose(said)
 
 
 def questions(rel: str, raw: bytes) -> dict:
     """The entries under ``_conflicts``: ``{("_conflicts", field): text}``."""
-    return {("_conflicts", m["field"]): loose(m) for m in _entries(raw)}
+    return {("_conflicts", m["field"]): loose(m) for m in entries(raw)}
 
 
-def _entries(raw: "bytes | None") -> list:
+def entries(raw: "bytes | None") -> list:
+    """The questions in a file, answered ones and those of a later version included."""
     if raw is None or b"_conflicts" not in raw:
         return []
     return [m for m in _list((_doc(raw) or {}).get("_conflicts"))
@@ -304,14 +309,14 @@ def take_in(files: Files, base: Files, rec: dict, me: Side,
     theirs, first = documents(rec), None
     if sent is not None:
         ours = documents(sent)
-        first = merge_trees(base, ours, theirs, (
+        first = merge_trees(_kept_by_others(base, ours, theirs), ours, theirs, (
             Side(_when(sent), str(sent["version"]), me.by, me.bench, VERSION, record=True),
             hub_side(rec)))
         base, theirs = ours, first.files
         for rel, names in first.renamed.items():    # the rest of our edits is about those
             base, files = ({**v, rel: _with_new_ids(rel, v[rel], names)} if rel in v else v
                            for v in (base, files))
-    got = merge_trees(base, files, theirs, (me, hub_side(rec)))
+    got = merge_trees(_kept_by_others(base, files, theirs), files, theirs, (me, hub_side(rec)))
     if first is not None:
         got.renamed = _one_after_the_other(first.renamed, got.renamed)
         got.aside[:0] = first.aside
@@ -319,6 +324,32 @@ def take_in(files: Files, base: Files, rec: dict, me: Side,
     got.files.update({r: v for r, v in {**before, **follow_ids(before, got.renamed)}.items()
                       if r in FOLLOWERS})
     return got
+
+
+def _kept_by_others(base: Files, files: Files, theirs: Files) -> Files:
+    """``next_base`` leaves a question about an item out while we have something unsent in it: if
+    the answer is to delete it, ours is news. But when it arrives and says that the item stays,
+    there is nothing to ask any more, whatever we have typed into it. Then it is an answer to
+    the question that we have, which goes back into the base."""
+    out = dict(base)
+    for rel in filter(is_layout, files.keys() & theirs.keys() & base.keys()):
+        said = {m["field"]: m["values"][0] for m in entries(theirs[rel])
+                if _keeps_an_item(m) and len(m["values"]) == 1}
+        doc = _doc(base[rel]) if said else None
+        if doc is None:
+            continue
+        there = {m["field"] for m in entries(base[rel])}
+        back = []                           # (who has deleted it since has answered, too)
+        for m in entries(files[rel]):
+            kept, item = said.get(m["field"]), _item(doc, m["field"])
+            if kept and item is not None and m["field"] not in there and _keeps_an_item(m) \
+                    and not any(isinstance(v, dict) and v.get("deleted")
+                                and _second(v) >= _second(kept) for v in m["values"]):
+                back.append({**m, "in_force": item})
+        if back:
+            doc["_conflicts"] = [*entries(base[rel]), *back]
+            out[rel] = dump(classify(rel), doc)
+    return out
 
 
 def _with_new_ids(rel: str, raw: bytes, names: dict) -> bytes:
@@ -363,9 +394,12 @@ def next_base(base: Files, now: Files, got: Files) -> Files:
     What we kept stays in the base, as both sides last had it. Else two benches that kept the
     same chart seem to have made a new one each, and then there are two.
 
-    And the question about it is not in the base of a layout in which we have something
-    unsent: whoever changes the item *after* the question was put has answered it, and our
-    change is from before."""
+    And the question about it is not in the base while we have something unsent in that item:
+    whoever changes it *after* the question was put has answered it, and our change is from
+    before. Any other question is there, also while we have changed something else: it can be
+    answered by the time we are heard, and without it in the base we would ask it again. So
+    can one that we have answered ourselves (``got`` does not ask it any more), when somebody
+    else was faster once more."""
     out = dict(now)
     for rel in filter(is_layout, got):
         if rel not in now:
@@ -377,11 +411,14 @@ def next_base(base: Files, now: Files, got: Files) -> Files:
         doc = _doc(now[rel])
         if doc is None:
             continue
-        if any(map(_keeps_an_item, _entries(now[rel]))) and differences(
-                {rel: got[rel]}, {rel: now[rel]}):
-            doc["_conflicts"] = [m for m in _entries(now[rel]) if not _keeps_an_item(m)]
+        if any(map(_keeps_an_item, entries(now[rel]))):
+            asked = {m["field"] for m in entries(got[rel]) if len(_list(m.get("values"))) > 1}
+            ours = [path for _rel, path in changes({rel: now[rel]}, {rel: got[rel]})]
+            doc["_conflicts"] = [m for m in entries(now[rel]) if not (
+                _keeps_an_item(m) and m["field"] in asked
+                and any(is_about(rel, got[rel], m, path) for path in ours))]
             out[rel] = dump(classify(rel), doc)
-        kept = [m["field"] for m in _entries(got[rel]) if _keeps_an_item(m)]
+        kept = [m["field"] for m in entries(got[rel]) if _keeps_an_item(m)]
         had = _doc(base.get(rel)) if kept else None
         if had is None:
             continue
@@ -393,6 +430,17 @@ def next_base(base: Files, now: Files, got: Files) -> Files:
                 _part(doc, part).extend(mine)
         out[rel] = dump(classify(rel), doc)
     return out
+
+
+def _item(doc: dict, field: str) -> "dict | None":
+    """The item of a layout that a question is about."""
+    found = _ITEM.fullmatch(field)
+    return next((i for i in _list(_part(doc, found[1])) if isinstance(i, dict)
+                 and i.get("id") == found[2]), None) if found else None
+
+
+def _second(value: dict) -> str:
+    return str(value.get("at"))[:len("2027-01-01T12:00:00")]
 
 
 def _part(doc: dict, name: str) -> Any:
@@ -407,24 +455,24 @@ def _keeps_an_item(entry: dict) -> bool:
 
 # --- what went away without anybody here having done it ---------------------------------------
 
-def unanswered(before: Files, after: Files) -> list:
+def unanswered(before: Files, after: Files, theirs: Files) -> list:
     """(file, entry) of the questions that were open in ``before`` and are gone in ``after``
-    although the field still holds the same, so nobody has edited it. Either somebody has
-    decided for the value in force, or a 1.4.0-1.4.2 has written the layout without its
-    questions, which counts as an answer (DESIGN 8.6.7). Nothing in the files tells the two
-    apart, so the bench only says so and keeps the other values where they can be found."""
+    without a choice: a 1.4.0-1.4.2 has written the layout without them, which counts as an
+    answer (DESIGN 8.6.7). Nobody has edited the field, it holds the same. ``theirs``: the
+    files that arrived. A person who has chosen the value in force leaves the same picture,
+    so a question is only named when those show that one of these versions wrote them."""
     out = []
     for rel, raw in before.items():
-        if raw == after.get(rel) or not _entries(raw):
+        if raw == after.get(rel) or not entries(raw):
             continue
         was, now = _doc(raw), _doc(after.get(rel))
-        if was is None or now is None:
+        if was is None or now is None or not _dropped(rel, was, _doc(theirs.get(rel))):
             continue
-        still = [m["field"] for m in _entries(after[rel])]
+        still = [m["field"] for m in entries(after[rel])]
         rest = {k: v for k, v in now.items() if k != "_conflicts"}
         touched = facts(rel, raw) != facts(rel, after[rel])
-        for m in open_conflicts(_schema(rel), was):
-            f = m.get("field", "")
+        for m in open_in(rel, was):
+            f = m["field"]
             if _keeps_an_item(m) and touched:
                 continue                    # an edit of that item is the answer
             asked_above = any(f == s or f.startswith(s + "/") or s == "" for s in still)
@@ -434,6 +482,138 @@ def unanswered(before: Files, after: Files) -> list:
     return out
 
 
+def _dropped(rel: str, was: dict, arrived: "dict | None") -> bool:
+    """Whether a 1.4.0-1.4.2 wrote the version of a layout that arrived. It drops all that
+    these do not know: not only the questions, but the arrangement and the order of the
+    channels as well. Nobody else clears those; only the order of a panel goes with the panel,
+    or with the last but one of its channels."""
+    if not is_layout(rel) or arrived is None or "_conflicts" in arrived:
+        return False
+    there = {str(p.get("id")) for p in _list(_part(arrived, "panels")) if isinstance(p, dict)}
+    order = was.get("panel_order")
+    return bool(was.get("arrangement")) and "arrangement" not in arrived or \
+        "panel_order" not in arrived and isinstance(order, dict) and not there.isdisjoint(order)
+
+
+def open_in(rel: str, doc: Any) -> list:
+    """The questions in a document that somebody can answer with one of their values. Not what
+    a rule has found in several files (sharedstate/tree.py), which ends when one of the files
+    is changed: no version writes such an entry yet, but a later one may, beside this one."""
+    return [e for e in open_conflicts(_schema(rel), doc)
+            if isinstance(e.get("field"), str) and not conflicts.is_rule(e)]
+
+
+def open_questions(files: Files) -> list:
+    """(file, entry) of every question that is open in ``files``."""
+    return [(rel, e) for rel, raw in files.items() if entries(raw)
+            for e in open_in(rel, _doc(raw))]
+
+
+def typed_here(rel: str, raw: bytes, entry: dict, typed: list) -> list:
+    """Which alternatives of a question came from this bench, of those that carry no name:
+    their ``Claim.key``. A hub record does not say who made it. So when a colleague merges
+    ours with an edit of his, ours stands in the question without an author, and only here it
+    can be told: ``typed``, rows that begin with (file, path, value) as ``changes`` has them,
+    is what was edited here."""
+    doc, schema = _doc(raw), _schema(rel)
+    nameless = [c for m in conflicts.read({"_conflicts": [entry]}).values()
+                for c in m.claims.values() if not (c.by or c.bench)]
+    rows = [(path, new) for r, path, new, *_ in typed if r == rel] if nameless else []
+    if doc is None or not rows:
+        return []
+    found = _asked_place(schema, doc, entry)
+    if found is None:
+        return []
+    at, above, group = found
+    mark = answer.mark_of(entry)
+    mine: dict = {path[len(above):]: new for path, new in rows if _is_in(path, above, group)}
+    if mine.get((), "") is None:
+        mine = {(): None}                   # deleted here, whatever was edited before
+
+    def texts(said: Any) -> dict:
+        """What stands there with this value: {path below: text}."""
+        if said is MISSING:
+            return {}
+        out = dict(_flat((), essence(at.node if group else answer.node_at(at), said)))
+        things = {path[:n]: _THERE for path in out for n in range(len(path)) if is_item(path[:n])}
+        return {**({(): _THERE} if isinstance(said, dict) else {}), **things, **out}
+
+    def ours(c: Any) -> bool:
+        if c.value is KEPT:                 # anything of it that was edited here, and still is
+            now = _things(rel, raw)
+            return any(new is not None and now.get((*above, *path)) == new
+                       for path, new in mine.items())
+        if isinstance(at.key, tuple) and isinstance(at.node, Map):      # a list of inputs
+            return loose(loose(at.key[0])) in (mine.get((c.value,)) or "")
+        said, was = texts(c.value), texts(mark.base)
+        return bool(mine) and all(
+            said.get(path) == new or said.get(path) == _THERE and new is not None
+            for path, new in mine.items()) and all(
+            any(path[:n] in mine for n in range(len(path) + 1))
+            for path in said.keys() | was.keys()
+            if _THERE not in (said.get(path), was.get(path)) and said.get(path) != was.get(path))
+    return [c.key for c in nameless if ours(c)]
+
+
+def is_about(rel: str, raw: bytes, entry: dict, path: tuple, pair: tuple = ()) -> bool:
+    """Whether the question ``entry`` is about the place ``path``, as ``changes`` has it, or
+    about something that is in. ``pair``: the two texts of it, for a channel that goes into the
+    gauge that is asked about; without it a channel is about nothing else."""
+    doc = _doc(raw)
+    found = _asked_place(_schema(rel), doc, entry) if doc is not None else None
+    if found is None:
+        return False
+    at, above, group = found
+    one_input = isinstance(at.node, Map) and isinstance(at.key, tuple)      # a gauge's channel
+    if pair and (one_input or isinstance(at.node, Keyed)) \
+            and only_connects(path, pair, {at.key[0]}):
+        return True
+    return not one_input and _is_in(path, above, group)
+
+
+def only_connects(path: tuple, pair: tuple, items: set) -> bool:
+    """Whether a difference of ``changes`` is only that a channel goes into one of these
+    ``items`` (ids) or does not, or comes out of one. Whoever deletes a gauge takes its channel
+    off, and that is one thing for him. ``pair``: the two texts, None for nothing."""
+    if path[:2] != ("layout", "routes") or len(path) != 3:
+        return False
+    made = _made_by(path[2])
+    if made is not None and made[1] in items:
+        return True
+    try:                                    # (each entry of the list is a JSON text)
+        a, b = ({s for s in map(str, map(json.loads, json.loads(text or "[]")))
+                 if not items & {s, s.removeprefix("procin/"), s.partition("/")[0]}}
+                for text in pair)
+    except (ValueError, TypeError):         # no list of names: then it is a value
+        return False
+    return a == b
+
+
+def _asked_place(schema: Any, doc: Any, entry: dict) -> "tuple | None":
+    """(The place of a question, its path as ``facts`` writes it, the fields it has in common);
+    None: it is not there. A group of fields and a route have no step of their own in a path."""
+    try:
+        at = answer.place(schema, doc, entry["field"])
+    except answer.NotHere:
+        return None
+    above: tuple = ()
+    up = at
+    while up.up is not None:
+        step: Any = up.key
+        if isinstance(up.node, Keyed):
+            above = (f"{step[1]} {step[0]}", *above)
+        elif isinstance(step, str):
+            above = (step, *above)
+        up = up.up
+    return at, above, at.key if isinstance(at.node, Record) and isinstance(at.key, tuple) else ()
+
+
+def _is_in(path: tuple, above: tuple, group: tuple) -> bool:
+    return path[:len(above)] == above and (
+        not group or len(path) == len(above) or path[len(above)] in group)
+
+
+_THERE = "there"                            # of a thing with parts: no JSON text
 _NTH = re.compile(r"\d+ ")                  # an item of a list, in a path of ``facts``
 
 
@@ -491,7 +671,10 @@ def taken_back(mine: list, docs: Files, files: Files) -> "tuple[list, list]":
     say which, so nothing is repaired: the bench only notes it down.
 
     -> (the rows still in force, the undone ones as (file, path, value, what is there now)).
-    A row whose value is simply another one by now, an ordinary next edit, is in neither."""
+    A row whose value is simply another one by now, an ordinary next edit, is in neither; but if
+    the question about the two can only come by git, later, it stays, to know ours again then
+    (``typed_here``), and nothing undoes it any more. Nor is the channel of a gauge that is there
+    again itself among them: that is one change to a person."""
     left, undone = [], []
     for row in mine:
         rel, path, new, was, _at = row
@@ -503,4 +686,9 @@ def taken_back(mine: list, docs: Files, files: Files) -> "tuple[list, list]":
             left.append(row)
         elif (is_item(path) or said in was) and value(files, rel, path) == said:
             undone.append((rel, path, new, said))
-    return left, undone
+        elif not is_layout(rel):            # (a record has the questions of layouts only)
+            left.append([rel, path, new, [], _at])
+    things: dict = {}
+    for rel, path, *_ in filter(lambda u: is_item(u[1]), undone):
+        things.setdefault(rel, set()).add(path[-1].partition(" ")[2])
+    return left, [u for u in undone if not only_connects(u[1], u[2:], things.get(u[0], set()))]
